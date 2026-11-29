@@ -23,11 +23,18 @@ mix deps.get
 git submodule update --init   # fetch the spec/ conformance submodule
 ```
 
-A local PostgreSQL (15+) reachable at `localhost:5432` is required for the
-test suite. The PostGIS extension must be installed as well — the fixture
+A local PostgreSQL (15+), reachable at `localhost:5432` by default, is
+required for the test suite. The PostGIS extension must be installed as well — the fixture
 chain's `spec/fixtures/04_postgis.sql` depends on it (CI uses the
 `postgis/postgis` images). Connection parameters come from the standard `PG*`
-environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`).
+environment variables (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`,
+`PGPASSWORD`), which default to `localhost`, `5432` and a database named
+`bier_test`. The fixture loader, the conformance instances and the CLI cases
+all read the same variables, so a run can be pointed at another database
+(`PGDATABASE=bier_test_b mix test`) or another server. To run the suite from
+two checkouts at the same time, give each its own **server** (`PGPORT`): a
+separate database on one server keeps the fixture data apart, but the suite
+also creates roles and replication slots, which belong to the whole server.
 
 The WAL change-feed tests (`test/bier/wal/`) additionally need
 `wal_level=logical` on that instance — it defaults to `replica` and cannot

@@ -99,7 +99,8 @@ before writing code. It encodes findings that are expensive to re-derive.
 ## 2. Database wiring (the keystone)
 
 ### 2.1 Target DB & fixtures
-- Local Postgres (running on `localhost:5432`, PostgreSQL 17) with the PostGIS
+- Local Postgres (on `localhost:5432` unless `PGHOST`/`PGPORT` say otherwise;
+  PostgreSQL 17) with the PostGIS
   extension available — `mix bier.fixtures.load` runs the `spec/` submodule's
   numbered fixture chain (`spec/fixtures/01_roles.sql` through
   `07_analyze.sql`, in order, via `psql`), which includes `04_postgis.sql`
@@ -109,7 +110,9 @@ before writing code. It encodes findings that are expensive to re-derive.
   used by `test/bier/geojson_test.exs` (reads, incl. the advanced/embed path)
   and `test/bier/geojson_http_test.exs` (mutations and RPC) to cover
   `application/geo+json` — deliberately excluded from the shared instance's
-  `db_schemas` so the frozen suite never sees it. DB name: **`bier_test`**.
+  `db_schemas` so the frozen suite never sees it. DB name: **`bier_test`**
+  (or `PGDATABASE`; the loader, the conformance instances and the CLI cases
+  all read the same `PG*` variables).
   Connecting user: the local superuser (`milmazz`); roles
   `postgrest_test_anonymous|default_role|author` already exist cluster-wide and
   are also (idempotently) created by the fixtures.

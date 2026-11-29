@@ -214,13 +214,15 @@ defmodule Bier.ConformanceServer do
   `auth_opts/0`. Kept public and auth-free so the existing `test/bier/*` unit
   tests that boot instances from it stay superuser (unchanged). Connection
   params come from the standard `PG*` environment variables (set by CI),
-  defaulting to a local `bier_test`.
+  defaulting to a local `bier_test` — the same variables and defaults as
+  `mix bier.fixtures.load` and `Bier.CliCase.base_pg_env/0`, so the instances
+  connect to the database the fixture chain was loaded into (#165).
   """
   def base_opts do
     [
-      hostname: "localhost",
-      port: 5432,
-      database: "bier_test",
+      hostname: System.get_env("PGHOST") || "localhost",
+      port: String.to_integer(System.get_env("PGPORT") || "5432"),
+      database: System.get_env("PGDATABASE") || "bier_test",
       username: System.get_env("PGUSER") || System.get_env("USER") || "postgres",
       password: System.get_env("PGPASSWORD"),
       pool_size: 10,
