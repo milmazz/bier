@@ -583,7 +583,11 @@ defmodule Bier.Wal.EventsHttpTest do
     [{pid, _}] = Registry.lookup(Bier.Registry, {name, Bier.Wal.Consumer})
     Process.exit(pid, :kill)
 
-    frame = SSETestClient.recv_until(sock, "data: {")
+    # Not the 5s default: this one wait spans the supervisor restart, the
+    # replication reconnect and its backoff, and the creation of a new
+    # LOGICAL slot — the reset is only broadcast once that slot exists, and
+    # slot creation alone can take seconds on a loaded runner.
+    frame = SSETestClient.recv_until(sock, "data: {", "", 15_000)
     assert frame =~ "event: bier:reset\n"
 
     data = decode_frame(frame)
@@ -786,8 +790,7 @@ defmodule Bier.Wal.EventsHttpTest do
     reset = SSETestClient.recv_until(sock2, "data: {")
     assert reset =~ "event: bier:reset\n"
 
-    reset_data =
-      decode_frame(reset)
+    reset_data = decode_frame(reset)
 
     assert reset_data["reason"] == "history_evicted"
   end
