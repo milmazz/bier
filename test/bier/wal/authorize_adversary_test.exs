@@ -20,6 +20,8 @@ defmodule Bier.Wal.AuthorizeAdversaryTest do
 
   use ExUnit.Case, async: false
 
+  import Bier.WalTestHelpers, only: [wait_wal_streaming: 2]
+
   alias Bier.Wal.Authorize
 
   @schema "wal_authz_adv"
@@ -790,29 +792,6 @@ defmodule Bier.Wal.AuthorizeAdversaryTest do
       end)
     end)
     |> Task.await_many(5_000)
-  end
-
-  # Scoped to this instance's own slot, as in `Bier.Wal.PartitionTest`.
-  defp wait_wal_streaming(db, name) do
-    prefix = "bier_#{:erlang.phash2(name)}_%"
-
-    Bier.SSETestClient.wait_until(
-      fn ->
-        %{rows: rows} =
-          Postgrex.query!(
-            db,
-            """
-            SELECT 1 FROM pg_stat_replication sr
-            JOIN pg_replication_slots rs ON rs.active_pid = sr.pid
-            WHERE rs.slot_name LIKE $1 AND sr.state = 'streaming'
-            """,
-            [prefix]
-          )
-
-        rows != []
-      end,
-      500
-    )
   end
 
   describe "the statement_timeout budget stays inside the check" do
