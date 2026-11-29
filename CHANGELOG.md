@@ -6,7 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v0.3.0 — 2026-11-29
+
+The headline is the **WAL change feed**: `GET /events?table=<name>` streams
+typed row changes straight from PostgreSQL's write-ahead log, with cursor
+resume, alongside the existing `NOTIFY` channels (see the
+[Realtime tutorial](docs/tutorials/realtime.md) and the
+[Realtime events guide](docs/guides/realtime_events.md)). The conformance
+target also moves from PostgREST v16.0 to **v16.4**.
+
+**Upgrading from 0.2.** Two changes can break a setup that worked:
+
+- Aggregate functions in `select` are now off by default, as in PostgREST
+  v16. Set `db_aggregates_enabled: true` (or
+  `PGRST_DB_AGGREGATES_ENABLED=true`) to keep using them.
+- `Bier.CLI.run/2` and two `Bier.Embed` functions changed shape. This only
+  matters if you call those modules directly.
+
+One behavior change is worth knowing about as well: an SSE subscription now
+ends when the JWT that opened it expires, instead of living on indefinitely.
+Details for all three are under **Changed** below.
 
 ### Added
 
@@ -15,8 +34,8 @@ and this project adheres to
   a request's `select`. When off, any aggregate — including one inside a spread
   embed — is rejected with 400 `PGRST123`, matching PostgREST v16. When on,
   aggregates on a one-to-many or many-to-many spread are rejected with 400
-  `PGRST127`. Settable from the environment, the config file, the CLI flag and
-  — as upstream's `dbSettingsNames` allows — the in-database config source.
+  `PGRST127`. Settable from the environment, the config file and — as
+  upstream's `dbSettingsNames` allows — the in-database config source.
 - Aggregates inside spread embeds now hoist the enclosing `GROUP BY`, so
   `select=total:amount.sum(),...category(owner)` groups by the spread's columns
   instead of erroring or returning ungrouped rows.
@@ -97,16 +116,15 @@ and this project adheres to
   (`ALTER ROLE … SET pgrst.jwt_cache_max_entries`), matching PostgREST v16.4
   ([PostgREST#5269][pgrst-5269]), whose `dbSettingsNames` previously listed a
   key no parser reads in its place.
-
-PGRST200 ("Could not find a relationship…") errors now carry PostgREST's fuzzy
-`hint`, which was previously always `null`. It is a suggestion computed off the
-schema cache rather than an echo of the request's own `!hint`: a near-miss child
-drawn from the origin's own relationships when the origin participates in any,
-and a near-miss parent drawn from the relationships map's keys when it does not
-(`Error.hs` L320-331). Both sit at fuzzyset's default 0.33 minimum score —
-markedly more permissive than the 0.75 gate PGRST205's table hint uses — with
-the exact-hit short-circuit and `< 1.0` guard reproduced, so an embed naming a
-relation that really is related still yields no hint (cases 1527/1529/1530).
+- PGRST200 ("Could not find a relationship…") errors now carry PostgREST's fuzzy
+  `hint`, which was previously always `null`. It is a suggestion computed off the
+  schema cache rather than an echo of the request's own `!hint`: a near-miss child
+  drawn from the origin's own relationships when the origin participates in any,
+  and a near-miss parent drawn from the relationships map's keys when it does not
+  (`Error.hs` L320-331). Both sit at fuzzyset's default 0.33 minimum score —
+  markedly more permissive than the 0.75 gate PGRST205's table hint uses — with
+  the exact-hit short-circuit and `< 1.0` guard reproduced, so an embed naming a
+  relation that really is related still yields no hint (cases 1527/1529/1530).
 
 ### Changed
 
@@ -120,7 +138,6 @@ relation that really is related still yields no hint (cases 1527/1529/1530).
   the caller a `{:ready, url}` directive to probe. In `Bier.Embed`, `group_by`
   takes a fourth argument and `build_row_select` returns a 4-tuple carrying the
   aggregate metadata.
-
 - SSE subscriptions are now bounded by their JWT's `exp` (with the same 30s
   skew allowance the request path uses) instead of living on indefinitely
   after the token that authorized them expired. The `[:bier, :events,
@@ -230,40 +247,16 @@ relation that really is related still yields no hint (cases 1527/1529/1530).
   all and served as the anonymous role. A `Bearer` scheme with no token is
   now an empty token however it is spelled, as in PostgREST, whose
   `extractBearerAuth` never depended on the trailing space (case 1455).
-
-A nested *empty embed* inside a spread (`...processes(process_costs())`) now
-answers 400 `42703` like PostgREST, instead of silently contributing nothing.
-`generateSpreadSelectFields`'s `JsonEmbed` branch names one spread field per
-embedded relation unconditionally, never consulting the `rsEmptyEmbed` flag the
-non-spread path computes, so the projection references a column the LATERAL
-never projects. The nested empty *spread* spelling
-(`...processes(...process_costs())`) takes the other branch and is unaffected,
-still answering 200 (cases 11139/11140). Spread LATERALs are now named with
-PostgREST's deterministic `<parent>_<relation>_<depth>` `relAggAlias` formula
-(`Plan.hs` L541), which is what the `42703` message quotes back.
-
-Conformance `spec/` bumped to `v16.0.0-suite.5`, which adds the 39
-spread/aggregate cases 11100–11138 and the four `--ready` health-check cases
-1745–1748, then the seven cases the upstream v16.0 → v16.2 re-sync ranked —
-`db-aggregates-enabled` via the in-database config source (1749), the
-resolved-empty spread projections (11139–11140), and PGRST200's fuzzy parent
-hint (1527–1530) — taking the tree to 812 cases. Upstream's own `PIN` stays at
-PostgREST v16.0; the one v16.2 drift the re-sync found (case 1711,
-`jwt-role-claim-key` validation) is recorded upstream, not folded. Cases 1771
-and 11125 are recorded as deliberate divergences (#122, #138); 11125 pins
-upstream's tolerance of an unbalanced trailing `)` in `select`, which Bier
-rejects with 400 `PGRST100`.
-
-Conformance `spec/` bumped to `v16.4.0-suite.2`, which moves the upstream pin
-from PostgREST v16.0 to **v16.4** and takes the tree from 812 to 832 cases:
-the deprecated JSPath `jwt-role-claim-key` (11700–11706, 11819–11821, with
-1711 rewritten to a value neither grammar accepts), `jwt-cache-max-entries`
-via the in-database source (11707), the root document of a mixed-case schema
-(1690 — Bier already compared schema names as text rather than through an
-unquoted `::regnamespace` cast, so it needed only its harness variant), the
-unresolvable empty embeds (11141–11144) and the alias an embedded `42703`
-names (1531–1534). All 827 active cases pass.
-
+- A nested *empty embed* inside a spread (`...processes(process_costs())`) now
+  answers 400 `42703` like PostgREST, instead of silently contributing nothing.
+  `generateSpreadSelectFields`'s `JsonEmbed` branch names one spread field per
+  embedded relation unconditionally, never consulting the `rsEmptyEmbed` flag the
+  non-spread path computes, so the projection references a column the LATERAL
+  never projects. The nested empty *spread* spelling
+  (`...processes(...process_costs())`) takes the other branch and is unaffected,
+  still answering 200 (cases 11139/11140). Spread LATERALs are now named with
+  PostgREST's deterministic `<parent>_<relation>_<depth>` `relAggAlias` formula
+  (`Plan.hs` L541), which is what the `42703` message quotes back.
 - An empty embed (`rel()`) whose relationship does not resolve now answers
   400 `PGRST200`, like any other embed, instead of 200 — or, nested in a
   spread, a phantom-column `42703`. PostgREST resolves every embed before it
@@ -273,7 +266,6 @@ names (1531–1534). All 827 active cases pass.
   embed names the same relation upstream's `42703` does
   (`column factories_1.banana does not exist`) instead of a counter-based
   name that changed with unrelated sibling embeds (cases 1531–1534, #162).
-
 - The in-database config read no longer overshoots its own acquisition
   deadline. Two shapes escaped it. An endpoint that accepts the TCP connection
   but never completes the Postgres handshake ran to ~15s against a 10s budget:
@@ -287,6 +279,29 @@ names (1531–1534). All 827 active cases pass.
   pool down with `:brutal_kill`; both shapes finish in ~10-12s. The error also
   leads with the time actually spent rather than the ~1s queue drop of the last
   checkout (#149).
+
+### Conformance
+
+- `spec/` bumped to `v16.0.0-suite.5`, which adds the 39
+  spread/aggregate cases 11100–11138 and the four `--ready` health-check cases
+  1745–1748, then the seven cases the upstream v16.0 → v16.2 re-sync ranked —
+  `db-aggregates-enabled` via the in-database config source (1749), the
+  resolved-empty spread projections (11139–11140), and PGRST200's fuzzy parent
+  hint (1527–1530) — taking the tree to 812 cases. Upstream's own `PIN` stays at
+  PostgREST v16.0; the one v16.2 drift the re-sync found (case 1711,
+  `jwt-role-claim-key` validation) is recorded upstream, not folded. Cases 1771
+  and 11125 are recorded as deliberate divergences (#122, #138); 11125 pins
+  upstream's tolerance of an unbalanced trailing `)` in `select`, which Bier
+  rejects with 400 `PGRST100`.
+- `spec/` bumped to `v16.4.0-suite.2`, which moves the upstream pin
+  from PostgREST v16.0 to **v16.4** and takes the tree from 812 to 832 cases:
+  the deprecated JSPath `jwt-role-claim-key` (11700–11706, 11819–11821, with
+  1711 rewritten to a value neither grammar accepts), `jwt-cache-max-entries`
+  via the in-database source (11707), the root document of a mixed-case schema
+  (1690 — Bier already compared schema names as text rather than through an
+  unquoted `::regnamespace` cast, so it needed only its harness variant), the
+  unresolvable empty embeds (11141–11144) and the alias an embedded `42703`
+  names (1531–1534). All 827 active cases pass.
 
 [pgrst-5171]: https://github.com/PostgREST/postgrest/pull/5171
 [pgrst-5269]: https://github.com/PostgREST/postgrest/pull/5269
