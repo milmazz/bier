@@ -668,8 +668,9 @@ defmodule Bier.Wal.PartitionTest do
   end
 
   describe "boot warnings never block or fail boot" do
-    # `pg_partition_tree()` and `pg_publication_tables` take AccessShareLock
-    # on the relations they visit, so a long ALTER / VACUUM FULL / ATTACH on
+    # `pg_partition_tree()` and (from PostgreSQL 16) `pg_publication_tables`
+    # take AccessShareLock on the relations they visit, so a long ALTER /
+    # VACUUM FULL / ATTACH on
     # any partition would hold validate! — and so the instance's boot —
     # behind it. The checks read the catalogs only, and still warn.
     test "the checks run while the tree is ACCESS EXCLUSIVE locked", %{db: db} do
