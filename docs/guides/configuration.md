@@ -306,7 +306,16 @@ allowlist. This keeps a public JWK from ever being usable as an HMAC key
 `jwt_role_claim_key` is an [RFC 9535][] JSON Path into the decoded claims,
 e.g. `$.role` (default), `$["https://example.com/roles"][0]`, or
 `$.roles[?search(@, "^app_")]`. Every expression starts with the root
-identifier `$`; anything that does not parse aborts startup.
+identifier `$`.
+
+The syntax PostgREST used before v16 — a leading dot instead of `$`, as in
+`.role`, `."https://example.com/roles"[0]` or `.roles[?(@ ^== "app_")]` — is
+still accepted, as upstream does since v16.2, but it is **deprecated**: a
+value the RFC 9535 parser rejects is retried with the old grammar (keys,
+quoted keys, indexes, and one trailing `==`/`!=`/`^==`/`==^`/`*==` string
+filter), the role is its first match, and boot logs a deprecation `WARNING`
+(also written to stderr by `--dump-config`). A value neither grammar accepts
+aborts startup.
 
 Bier implements the subset those values need — root, dotted and bracketed name
 selectors, integer indexes (negative ones counting from the end), and a single
@@ -552,7 +561,7 @@ what keeps `--dump-config` printing whatever it parsed.
 | `jwt_secret` | A configured secret must be **≥ 32 bytes** (`byte_size/1` — octets, not characters) | `"The JWT secret must be at least 32 characters long."` |
 | `jwt_aud` | Any string is accepted, unless it contains `:`, in which case it must parse as an absolute URI (a scheme is required; a host is not) | `"jwt-aud should be a string or a valid URI"` |
 | `jwt_secret_is_base64` | When `true`, `jwt_secret` must decode as base64 after URL-safe normalization (`-`→`+`, `_`→`/`, `.`→`=`, whitespace stripped) | `"the jwt-secret is not valid base64"` |
-| `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter | `"failed to parse role-claim-key value (<input>)"` |
+| `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter — or, failing that, as the deprecated pre-v16 leading-dot syntax (accepted with a boot warning) | `"failed to parse role-claim-key value (<input>)"` |
 | `db_schemas` | Must be non-empty; no entry may be `pg_catalog` or `information_schema` | `"db-schemas cannot be empty"` / `"db-schemas does not allow schema: '<name>'"` |
 | `server_unix_socket_mode` | The longest leading run of octal digits (Haskell `readOct` semantics — so `"599"` reads as `5`, `"800"` has no octal prefix at all) must fall within `0o600`..`0o777`; checked at boot even with no socket configured | `"...needs to be between 600 and 777"` or `"...not an octal"` |
 | `openapi_server_proxy_uri` | Must be an absolute `http`/`https` URI with a non-empty host | `"Malformed proxy uri, a correct example: https://example.com:8443/basePath"` |
