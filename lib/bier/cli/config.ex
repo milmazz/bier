@@ -304,6 +304,12 @@ defmodule Bier.CLI.Config do
   # https://github.com/PostgREST/postgrest/blob/v16.4/src/library/PostgREST/Config/Database.hs#L43-L68,
   # intersected with the keys Bier implements. The two names not mirrored
   # here are upstream-only: db_pre_config and db_hoisted_tx_settings.
+  #
+  # The conformance submodule carries a version-controlled copy of the same
+  # list — `reloadable_keys` in `spec/spec/config.yaml`, pinned to the same
+  # file — and `Bier.CLI.DbSettableKeysTest` holds this list to it, so a
+  # re-sync of `spec/` that changes upstream's list fails a test here.
+  #
   # jwt_cache_max_entries joined in v16.4 (PostgREST#5269): through v16.3 the
   # list named `jwt_cache_max_lifetime`, a key no parser reads, so the role
   # setting was silently ignored (case 11707).

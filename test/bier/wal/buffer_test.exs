@@ -19,8 +19,6 @@ defmodule Bier.Wal.BufferTest do
   # Real events always carry their relation; the Buffer interns it (one copy
   # per table rather than one per entry) and re-attaches it on replay, so the
   # fixtures have to carry one for the round trip to be exercised at all.
-  defp relation(table_key, columns \\ ["id"])
-
   defp relation({schema, table}, columns) do
     %{
       oid: :erlang.phash2({schema, table}),

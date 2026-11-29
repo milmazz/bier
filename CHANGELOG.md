@@ -8,6 +8,12 @@ and this project adheres to
 
 ## Unreleased
 
+### Changed
+
+- The `Dockerfile` builds the standalone image on Elixir 1.20.5 / OTP 29.1,
+  from the Elixir 1.20 / OTP 29 line the project pins and CI tests with (it
+  was still on Elixir 1.19.5 / OTP 28.5).
+
 ### Fixed
 
 - WAL change feed: a `table=` subscription request no longer waits behind a

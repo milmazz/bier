@@ -67,6 +67,9 @@ docker run -d --name bier-test-pg -p 5432:5432 \
 PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres mix test
 ```
 
+CI runs the same suite on PostgreSQL 15 to 18; the other versions are the
+same image under a `<postgres>-<postgis>` tag (`15-3.5`, `16-3.5`, `18-3.6`).
+
 The image is published for `linux/amd64` only; on an Apple Silicon Mac add
 `--platform linux/amd64` to `docker run`, and expect the suite to take
 roughly twice as long under emulation.

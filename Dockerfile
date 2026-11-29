@@ -9,7 +9,7 @@
 # The image runs `bin/bier start`, which boots ONE Bier instance from PGRST_*
 # env vars (BIER_STANDALONE=1 is baked in). See README "Running standalone".
 
-ARG ELIXIR_IMAGE=hexpm/elixir:1.19.5-erlang-28.5.0.1-debian-bookworm-20260518-slim
+ARG ELIXIR_IMAGE=hexpm/elixir:1.20.5-erlang-29.1.3-debian-bookworm-20261123-slim
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 # ---- build stage ----
