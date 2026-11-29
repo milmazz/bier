@@ -527,7 +527,7 @@ individually so each gate reports separately.)
 
 The test suite runs the `spec/` submodule's numbered fixture chain
 (`spec/fixtures/01_roles.sql` through `07_analyze.sql`) into a local
-`bier_test` database; [`docs/CONFORMANCE_IMPL.md`][conformance-impl] covers
+`bier_test` database by default; [`docs/CONFORMANCE_IMPL.md`][conformance-impl] covers
 the database wiring, and [CONTRIBUTING.md](CONTRIBUTING.md) is the full
 contributor guide.
 

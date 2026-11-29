@@ -29,7 +29,7 @@ mix precommit         # run every CI gate (format/audit/compile/credo/docs/test)
 ```
 
 `mix test` is aliased to `["bier.fixtures.load", "test"]` (`mix.exs`), so it
-drops+recreates a local `bier_test` PostgreSQL database (force-terminating every
+drops+recreates a local `bier_test` PostgreSQL database (or `$PGDATABASE`; force-terminating every
 session still attached to it, e.g. a killed run or an open `psql`, #148) and
 runs the `spec/`
 submodule's numbered fixture chain (`spec/fixtures/01_roles.sql` through
