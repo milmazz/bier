@@ -11,8 +11,8 @@ and this project adheres to
 ### Changed
 
 - The `Dockerfile` builds the standalone image on Elixir 1.20.5 / OTP 29.1,
-  the toolchain the project pins and CI tests with (it was still on Elixir
-  1.19.5 / OTP 28.5).
+  from the Elixir 1.20 / OTP 29 line the project pins and CI tests with (it
+  was still on Elixir 1.19.5 / OTP 28.5).
 
 ## v0.3.0 — 2026-11-29
 
