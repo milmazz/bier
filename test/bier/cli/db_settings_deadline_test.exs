@@ -58,17 +58,22 @@ defmodule Bier.CLI.DbSettingsDeadlineTest do
   # that exercises the query bound.
   defp stalling_endpoint! do
     {listen, port} = listen!()
-    upstream = String.to_integer(System.get_env("PGPORT") || "5432")
+
+    # The same server the rest of the suite talks to (#165), not a fixed
+    # 127.0.0.1.
+    upstream =
+      {String.to_charlist(System.get_env("PGHOST") || "localhost"),
+       String.to_integer(System.get_env("PGPORT") || "5432")}
 
     spawn(fn -> accept_loop(listen, upstream) end)
 
     port
   end
 
-  defp accept_loop(listen, upstream) do
+  defp accept_loop(listen, {host, port} = upstream) do
     case :gen_tcp.accept(listen) do
       {:ok, client} ->
-        {:ok, server} = :gen_tcp.connect(~c"127.0.0.1", upstream, [:binary, active: false])
+        {:ok, server} = :gen_tcp.connect(host, port, [:binary, active: false])
         spawn(fn -> pump(server, client, :from_server) end)
         spawn(fn -> pump(client, server, :from_client) end)
         accept_loop(listen, upstream)

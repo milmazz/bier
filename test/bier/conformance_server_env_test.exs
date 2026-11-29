@@ -54,7 +54,9 @@ defmodule Bier.ConformanceServerEnvTest do
           %{},
           %{"PGHOST" => "db.internal", "PGPORT" => "6543", "PGDATABASE" => "bier_other"},
           # Exported but empty: both keep the empty string rather than falling
-          # back to the default, as `mix bier.fixtures.load` does too.
+          # back to the default, so they still agree with each other. (The
+          # loader uses the same expression; an empty name is not a usable
+          # database, only a consistent answer.)
           %{"PGHOST" => "", "PGDATABASE" => ""}
         ] do
       Enum.each(@vars, &System.delete_env/1)

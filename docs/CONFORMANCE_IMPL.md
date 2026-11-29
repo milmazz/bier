@@ -189,13 +189,15 @@ area that needs a new or changed object gets that change **upstream**, in
 ### 2.3 How the loader runs
 - A `Mix.Task` (`lib/mix/tasks/bier.fixtures.load.ex`, namespaced
   `mix bier.fixtures.load`) that: first evicts whatever is still attached to
-  `bier_test` — reports how many sessions it found, terminates any walsender
+  the target database (`bier_test`, or `PGDATABASE`) — reports how many
+  sessions it found, terminates any walsender
   holding an active logical replication slot on it, then
   `DROP DATABASE ... WITH (FORCE)`, which ends every remaining session (any one
   of them otherwise fails a plain drop with "being accessed by other users",
   #148; it also ends a concurrent run's sessions, so never run two suites at
-  once) — then runs `spec/fixtures/01_roles.sql` against the `postgres`
-  maintenance DB, recreates `bier_test` (pinned to
+  once against the same server — see CONTRIBUTING.md) — then runs
+  `spec/fixtures/01_roles.sql` against the `postgres` maintenance DB,
+  recreates the database (pinned to
   `TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`, per
   `spec/HARNESS.md` §1), then runs every remaining `spec/fixtures/0N_*.sql`
   file, in sorted order, against it via `psql`. It is a pure **chain
@@ -206,7 +208,8 @@ area that needs a new or changed object gets that change **upstream**, in
   variables (`PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`), not
   `config/test.exs` — the task deliberately doesn't depend on a shipped
   `config/` (the conformance server's own settings live in
-  `Bier.ConformanceServer.base_opts/0`, per `spec/HARNESS.md` §2.1).
+  `Bier.ConformanceServer.base_opts/0`, per `spec/HARNESS.md` §2.1, which
+  reads the same `PG*` variables for its connection, #165).
 - Wired into a `mix test` **alias** in `mix.exs`:
   `aliases: [test: ["bier.fixtures.load", "test"]]` (with
   `preferred_cli_env`/`elixirc_paths` so the task compiles in `:test`).
@@ -223,9 +226,9 @@ area that needs a new or changed object gets that change **upstream**, in
   `db_schemas` (ordered list; **first is the default** schema, i.e. `"test"`),
   `db_anon_role` (`"postgrest_test_anonymous"`), `db_extra_search_path`,
   `db_max_rows`, `jwt_secret`, `server_cors_allowed_origins`, ...
-- `config/config.exs` holds shared defaults; `config/test.exs` points at
-  `bier_test`; `config/runtime.exs` can read `DATABASE_URL`/`PGRST_*` env for the
-  `config` area cases. Keep `db_schemas` listing **every** exposed schema:
+- The conformance server's database comes from the `PG*` variables
+  (default `bier_test`), read in `base_opts/0`; there is no `config/test.exs`.
+  Keep `db_schemas` listing **every** exposed schema:
   `["test","operators","ordering","pagination","representations","mutations","rpc","headers","config","openapi","domain_representations","observability","v1","v2", ...]`.
 
 ---
