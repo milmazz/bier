@@ -10,6 +10,8 @@ defmodule Bier.Wal.EventsHttpTest do
   """
   use ExUnit.Case, async: false
 
+  import Bier.WalTestHelpers
+
   alias Bier.SSETestClient
   alias Bier.TestPorts
 
@@ -234,43 +236,6 @@ defmodule Bier.Wal.EventsHttpTest do
     %{port: port, name: name}
   end
 
-  # Waits for THIS instance's own replication slot specifically (not just
-  # "some" consumer streaming): a test may run a second Bier instance
-  # concurrently (see `start_auth_instance!/0`), and `Bier.Wal.Consumer`
-  # mints its temporary slot name from `phash2(instance_name)`, so scoping by
-  # that prefix disambiguates which consumer is actually ready. Firing a
-  # mutation before the target instance's slot is streaming would silently
-  # drop the event (fire-and-forget by design) and hang the test on
-  # heartbeats until ExUnit's timeout.
-  defp wait_wal_streaming(db, name) do
-    # 500 retries (~5s), not `wait_until/1`'s ~1s default: creating a LOGICAL
-    # slot has to reach a consistent decoding point, which waits for every
-    # in-flight transaction to finish. On a loaded CI runner — this suite
-    # boots an instance per test — that regularly exceeds a second, and the
-    # failure would be a bare "condition never became true" rather than
-    # anything pointing at slot creation. Same budget `wait_wal_restarted/3`
-    # already uses.
-    SSETestClient.wait_until(fn -> not Enum.empty?(streaming_slots(db, name)) end, 500)
-  end
-
-  # The slot names THIS instance currently has streaming.
-  defp streaming_slots(db, name) do
-    prefix = "bier_#{:erlang.phash2(name)}_%"
-
-    %{rows: rows} =
-      Postgrex.query!(
-        db,
-        """
-        SELECT rs.slot_name FROM pg_stat_replication sr
-        JOIN pg_replication_slots rs ON rs.active_pid = sr.pid
-        WHERE rs.slot_name LIKE $1 AND sr.state = 'streaming'
-        """,
-        [prefix]
-      )
-
-    rows |> List.flatten() |> MapSet.new()
-  end
-
   # "Some slot of this instance is streaming" does not prove a RESTART
   # finished: right after a kill, `pg_stat_replication` can still list the
   # dead connection's slot. Wait for a slot name that did not exist before
@@ -325,12 +290,6 @@ defmodule Bier.Wal.EventsHttpTest do
     assert_socket_closes(sock)
   end
 
-  # The `data:` payload of the LAST frame in `raw`, decoded. Chunked framing
-  # is tolerated the same way `recv_until/3` tolerates it: by splitting on
-  # the `data: ` marker rather than parsing the transfer encoding.
-  defp decode_frame(raw),
-    do: raw |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
-
   test "insert arrives as a typed frame with an id", %{db: db, port: port} do
     sock = SSETestClient.connect_sse(port, "/events?table=orders")
     SSETestClient.recv_until(sock, ": connected")
@@ -343,7 +302,7 @@ defmodule Bier.Wal.EventsHttpTest do
     frame = SSETestClient.recv_until(sock, "data: {")
     assert frame =~ "event: orders\n"
     assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0\n/
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["type"] == "INSERT"
     assert data["schema"] == @schema and data["table"] == "orders"
     assert data["row"]["note"] == "hello"
@@ -483,7 +442,7 @@ defmodule Bier.Wal.EventsHttpTest do
 
     # "data: {" — same keepalive ambiguity as the other WAL-streaming tests.
     frame = SSETestClient.recv_until(sock, "data: {")
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["row"] == %{"id" => 7}
     refute frame =~ "secret"
   end
@@ -531,7 +490,7 @@ defmodule Bier.Wal.EventsHttpTest do
     sock2 = SSETestClient.connect_sse(port, "/events?table=orders&last_event_id=#{id}")
     replay = SSETestClient.recv_until(sock2, "data: {")
 
-    data = replay |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(replay)
     assert data["row"]["note"] == "two"
   end
 
@@ -605,7 +564,7 @@ defmodule Bier.Wal.EventsHttpTest do
     frame = SSETestClient.recv_until(sock, "data: {")
     assert frame =~ "event: bier:reset\n"
 
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["reason"] == "history_evicted"
   end
 
@@ -624,10 +583,14 @@ defmodule Bier.Wal.EventsHttpTest do
     [{pid, _}] = Registry.lookup(Bier.Registry, {name, Bier.Wal.Consumer})
     Process.exit(pid, :kill)
 
-    frame = SSETestClient.recv_until(sock, "data: {")
+    # Not the 5s default: this one wait spans the supervisor restart, the
+    # replication reconnect and its backoff, and the creation of a new
+    # LOGICAL slot — the reset is only broadcast once that slot exists, and
+    # slot creation alone can take seconds on a loaded runner.
+    frame = SSETestClient.recv_until(sock, "data: {", "", 15_000)
     assert frame =~ "event: bier:reset\n"
 
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["reason"] == "stream_restarted"
   end
 
@@ -700,7 +663,7 @@ defmodule Bier.Wal.EventsHttpTest do
     replay = SSETestClient.recv_until(sock2, "data: {")
     refute replay =~ "top-secret"
 
-    data = replay |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(replay)
     assert data["row"] == %{"id" => 102}
   end
 
@@ -788,7 +751,7 @@ defmodule Bier.Wal.EventsHttpTest do
 
     # "data: {" — same keepalive ambiguity as the other WAL-streaming tests.
     frame = SSETestClient.recv_until(sock, "data: {")
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["row"] == %{"id" => 301}
   end
 
@@ -814,7 +777,7 @@ defmodule Bier.Wal.EventsHttpTest do
     frame = SSETestClient.recv_until(sock, "data: {")
     assert frame =~ "event: bier:reset\n"
 
-    data = frame |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    data = decode_frame(frame)
     assert data["reason"] == "transaction_too_large"
 
     # New wire behavior beyond the live reset above: `Bier.Wal.Consumer`
@@ -827,8 +790,7 @@ defmodule Bier.Wal.EventsHttpTest do
     reset = SSETestClient.recv_until(sock2, "data: {")
     assert reset =~ "event: bier:reset\n"
 
-    reset_data =
-      reset |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
+    reset_data = decode_frame(reset)
 
     assert reset_data["reason"] == "history_evicted"
   end
@@ -895,7 +857,7 @@ defmodule Bier.Wal.EventsHttpTest do
 
     # Both frames are written back-to-back and routinely land in a single
     # `:gen_tcp.recv/3`, so they must be parsed out of one accumulated
-    # buffer rather than read one recv at a time. Chaining `recv_until/3`'s
+    # buffer rather than read one recv at a time. Chaining `recv_until/4`'s
     # accumulator waits for whichever name has not arrived yet and is
     # order-independent.
     raw = SSETestClient.recv_until(sock, "event: orders\n")

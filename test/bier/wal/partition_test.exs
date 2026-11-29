@@ -31,6 +31,7 @@ defmodule Bier.Wal.PartitionTest do
   """
   use ExUnit.Case, async: false
 
+  import Bier.WalTestHelpers, only: [wait_wal_streaming: 2, decode_frame: 1]
   import ExUnit.CaptureLog
 
   alias Bier.SSETestClient
@@ -124,32 +125,6 @@ defmodule Bier.Wal.PartitionTest do
 
     Postgrex.query!(db, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
     Postgrex.query!(db, "DROP SCHEMA IF EXISTS #{@other_schema} CASCADE", [])
-  end
-
-  # Scoped to THIS instance's own slot — see
-  # `Bier.Wal.EventsHttpTest.wait_wal_streaming/2` for why an unscoped
-  # "something is streaming" check races the previous test's teardown, and
-  # for the ~5s budget.
-  defp wait_wal_streaming(db, name) do
-    prefix = "bier_#{:erlang.phash2(name)}_%"
-
-    SSETestClient.wait_until(
-      fn ->
-        %{rows: rows} =
-          Postgrex.query!(
-            db,
-            """
-            SELECT 1 FROM pg_stat_replication sr
-            JOIN pg_replication_slots rs ON rs.active_pid = sr.pid
-            WHERE rs.slot_name LIKE $1 AND sr.state = 'streaming'
-            """,
-            [prefix]
-          )
-
-        rows != []
-      end,
-      500
-    )
   end
 
   defp key(table), do: {@schema, table}
@@ -794,9 +769,4 @@ defmodule Bier.Wal.PartitionTest do
     assert resp.headers["proxy-status"] == ["Bier; error=BIER003"]
     String.replace(resp.body, "#{@schema}.#{table}", "T")
   end
-
-  # The `data:` payload of the LAST frame in `raw`, decoded (same shape as
-  # `Bier.Wal.EventsHttpTest.decode_frame/1`).
-  defp decode_frame(raw),
-    do: raw |> String.split("data: ") |> List.last() |> String.trim() |> JSON.decode!()
 end
