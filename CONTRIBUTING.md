@@ -38,8 +38,24 @@ psql -c "ALTER SYSTEM SET wal_level = logical;"
 pg_ctl restart   # or: brew services restart postgresql / systemctl restart postgresql
 ```
 
-CI sets this via `POSTGRES_INITDB_ARGS: "-c wal_level=logical"` on the
-`postgres` service (see `.github/workflows/elixir.yml`).
+CI does the same on its `postgres` service container: an `ALTER SYSTEM`
+followed by a restart, before the suite runs (see
+`.github/workflows/elixir.yml`).
+
+If you would rather not install PostgreSQL and PostGIS locally, the image CI
+uses runs the whole suite, with logical WAL passed as a server flag:
+
+```sh
+docker run -d --name bier-test-pg -p 5432:5432 \
+  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+  postgis/postgis:17-3.5 -c wal_level=logical
+
+PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres mix test
+```
+
+The image is published for `linux/amd64` only; on an Apple Silicon Mac add
+`--platform linux/amd64` to `docker run`, and expect the suite to take
+roughly twice as long under emulation.
 
 ## Running the suite
 
@@ -57,8 +73,8 @@ numbered fixture chain (`spec/fixtures/01_roles.sql` through
 
 ## The golden rule: `test/**` and `spec/**` are frozen
 
-The conformance suite (762 cases in `spec/`, executed by
-`test/conformance/conformance_test.exs`) encodes real PostgREST v16.0
+The conformance suite (832 cases in `spec/`, executed by
+`test/conformance/conformance_test.exs`) encodes real PostgREST v16.4
 behavior, with each case citing its upstream source. It is **ground truth**:
 
 * Fix `lib/` to match the cases — never edit `test/**` or `spec/**`.

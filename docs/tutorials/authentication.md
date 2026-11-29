@@ -180,9 +180,12 @@ site hands back the encoded token to copy.
 > `{"https://example.com/roles": ["brewery_member"]}` — you point Bier at it
 > with `jwt_role_claim_key: "$[\"https://example.com/roles\"][0]"`. The value
 > is an [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535) JSON Path, so it
-> always starts with the root identifier `$`; a value that does not parse
-> aborts startup. See the
-> [Configuration guide](../guides/configuration.md) for the supported subset.
+> starts with the root identifier `$`; a value that does not parse aborts
+> startup. (A configuration carried over from PostgREST 15 or earlier, which
+> spelled the same path with a leading dot — `.role` — still boots, with a
+> deprecation warning.) See the
+> [Configuration guide](../guides/configuration.md#jwt-authentication) for the supported
+> subset.
 >
 > **Expiry.** Real tokens should carry an `exp` (expiration) claim — a Unix
 > timestamp after which Bier rejects the token with `401` (`PGRST303`,
@@ -244,7 +247,7 @@ curl "http://localhost:4040/rpc/whoami" -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
-{"role": "brewery_member"}
+{"role":"brewery_member"}
 ```
 
 And with no token, the anonymous claims Bier synthesizes for `web_anon`:
@@ -254,7 +257,7 @@ curl "http://localhost:4040/rpc/whoami"
 ```
 
 ```json
-{"role": "web_anon"}
+{"role":"web_anon"}
 ```
 
 This is the hook that makes row-level security practical: a policy or
@@ -299,9 +302,22 @@ Bier.start_link(
 ```
 
 Now any request whose token carries `"drinker": "banned_bob"` is rejected
-before it can read or write anything, while every other request proceeds
-normally. Because the function runs inside the request transaction with the
-claims already set, it has the full token to reason about.
+before it can read or write anything — even a plain `GET /beers`:
+
+```http
+HTTP/1.1 403 Forbidden
+Content-Type: application/json; charset=utf-8
+```
+
+```json
+{"code":"42501","details":null,"hint":null,"message":"account suspended"}
+```
+
+It is a **403** this time, not the 401 an anonymous request got for the same
+`42501`: the request *was* authenticated, so "authenticate and try again"
+would be the wrong advice. Every other request proceeds normally. Because the
+function runs inside the request transaction with the claims already set, it
+has the full token to reason about.
 
 ## Notes and next steps
 

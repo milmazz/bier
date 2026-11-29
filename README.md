@@ -31,7 +31,7 @@ Add `bier` to your dependencies:
 ```elixir
 def deps do
   [
-    {:bier, "~> 0.2"}
+    {:bier, "~> 0.3"}
   ]
 end
 ```
@@ -95,7 +95,7 @@ New to Bier? Start with the tutorials, then reach for the reference guides.
 
 - [Getting Started](docs/tutorials/getting-started.md) — create the database, boot Bier, and make your first requests.
 - [Authentication](docs/tutorials/authentication.md) — add roles and JWTs so only members can post.
-- [Realtime](docs/tutorials/realtime.md) — push new rows to the browser with a trigger and the SSE endpoint.
+- [Realtime](docs/tutorials/realtime.md) — push new rows to the browser over the SSE endpoint, first with a trigger and `NOTIFY`, then straight from the WAL change feed.
 
 **Reference**
 
