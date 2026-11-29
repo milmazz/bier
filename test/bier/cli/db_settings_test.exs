@@ -61,8 +61,8 @@ defmodule Bier.CLI.DbSettingsTest do
   #
   # The budget is checked between attempts, and one attempt blocks until the
   # pool drops it (4–6s with the default queue settings), so the worst case is
-  # the budget plus one attempt — kept well inside the 60s ExUnit allows an
-  # `on_exit` callback.
+  # the budget plus one attempt — kept well inside the default 60s test
+  # timeout, which also bounds each `on_exit` callback.
   @cleanup_budget_ms 20_000
 
   defp drop_role(env, budget_ms \\ @cleanup_budget_ms, pool_opts \\ []) do
@@ -107,7 +107,7 @@ defmodule Bier.CLI.DbSettingsTest do
           IO.puts(
             :stderr,
             "DbSettingsTest teardown: could not connect to drop #{@role} " <>
-              "(#{Exception.message(error)}); the next setup drops it."
+              "(#{Exception.message(error)}). Harmless: the next setup drops it."
           )
 
           :ok
@@ -180,11 +180,13 @@ defmodule Bier.CLI.DbSettingsTest do
   # deterministic.
   @tag capture_log: true
   test "the role cleanup never fails a test over a connection it could not get" do
-    env = Map.put(base_pg_env(), "PGPORT", "1")
+    # A literal loopback address, so name resolution and address-family
+    # fallback play no part in how long the refusal takes.
+    env = base_pg_env() |> Map.put("PGHOST", "127.0.0.1") |> Map.put("PGPORT", "1")
 
     # A budget of 0: one dropped checkout, then give up — the retry loop is
     # the same code with more patience. The short queue settings only make
-    # the pool drop that checkout in a fraction of a second instead of 4–6s.
+    # the pool drop that checkout in about half a second instead of 4–6s.
     quick_drop = [queue_target: 20, queue_interval: 100]
 
     notice =
