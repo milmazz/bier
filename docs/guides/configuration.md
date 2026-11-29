@@ -138,8 +138,8 @@ set from the standalone/CLI surface at all).
 | `server_unix_socket` | `string \| nil` | `nil` | `PGRST_SERVER_UNIX_SOCKET` |
 | `server_unix_socket_mode` | `string` | `"660"` | `PGRST_SERVER_UNIX_SOCKET_MODE` |
 
-`admin_server_port`, when set, starts a second Bandit listener serving `/live`
-and `/ready` (see the [Observability guide](observability.md)); it must
+`admin_server_port`, when set, starts a second Bandit listener serving `/live`,
+`/ready` and `/ready/wal` (see the [Observability guide](observability.md)); it must
 differ from `router[:port]` (see [Validators](#validators)).
 
 ### Postgres connection & pool

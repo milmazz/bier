@@ -8,6 +8,10 @@ defmodule Bier.Plugs.AdminRouter do
 
     * `GET /live`  — `200` whenever the process is up (pure liveness).
     * `GET /ready` — `200` when `Bier.Health.ready?/1` holds, else `503`.
+    * `GET /ready/wal` — the WAL change feed alone (`Bier.Health.wal_feed/1`):
+      `200` while it runs, `503` once it has been given up on, and `404` when
+      the instance has no `events_publication`. It is separate from `/ready`
+      on purpose: a stopped feed leaves the API serving.
 
   Every other request returns `404`. The instance name is supplied via
   `init/1` (`name:`) so readiness resolves the right pool and schema cache.
@@ -27,6 +31,17 @@ defmodule Bier.Plugs.AdminRouter do
 
   def call(%Plug.Conn{method: "GET", path_info: ["ready"]} = conn, name) do
     status = if Bier.Health.ready?(name), do: 200, else: 503
+    send_resp(conn, status, "")
+  end
+
+  def call(%Plug.Conn{method: "GET", path_info: ["ready", "wal"]} = conn, name) do
+    status =
+      case Bier.Health.wal_feed(name) do
+        :running -> 200
+        :stopped -> 503
+        :not_configured -> 404
+      end
+
     send_resp(conn, status, "")
   end
 

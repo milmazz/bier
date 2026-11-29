@@ -17,4 +17,21 @@ defmodule Bier.HealthTest do
       refute Bier.Health.ready?(name)
     end
   end
+
+  describe "wal_feed/1 (#166)" do
+    test "is :not_configured for an instance that is not running" do
+      name = :"never_booted_#{System.unique_integer([:positive])}"
+      assert Bier.Health.wal_feed(name) == :not_configured
+    end
+
+    test "is :not_configured even with a leftover stopped flag" do
+      # The flag outlives the instance that set it (it is only cleared when a
+      # feed next starts under the name); with no instance there is no feed.
+      name = :"never_booted_#{System.unique_integer([:positive])}"
+      Bier.Wal.mark_feed_stopped(name)
+      on_exit(fn -> Bier.Wal.mark_feed_running(name) end)
+
+      assert Bier.Health.wal_feed(name) == :not_configured
+    end
+  end
 end

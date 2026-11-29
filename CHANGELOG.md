@@ -65,6 +65,13 @@ and this project adheres to
   never-logged columns as `null`. Both warnings only read the catalogs,
   take no relation locks, and are skipped with a logged reason if they
   fail, so they can neither block nor fail boot.
+- `GET /ready/wal` on the admin server reports on the WAL change feed alone:
+  `200` while it runs, `503` once it has been given up on, `404` when the
+  instance has no `events_publication`; `Bier.Health.wal_feed/1` is the same
+  answer in code. `/ready` is unchanged and still means "the API can serve",
+  so a stopped feed does not take a working instance out of rotation, while
+  operators can alert on, or route `table=` subscriptions by, the feed itself
+  (#166).
 - `events_publication` is validated at boot: it must be a non-empty
   identifier of at most 63 bytes with no quotes, backslashes, or null bytes.
 - `bier:` is a reserved `event:` prefix: `events_channels` entries claiming
@@ -159,7 +166,7 @@ relation that really is related still yields no hint (cases 1527/1529/1530).
   new `table=` subscriptions and `Last-Event-ID` resumes are refused with the
   new `503 BIER004` until the instance is restarted. `channel=` streams are
   unaffected, and the admin `/ready` endpoint does not reflect the feed
-  (#150).
+  (#150) — `/ready/wal` does (#166, under Added).
 - A schema reload revokes a live table subscription only on a confirmed
   privilege loss. A role that was dropped (`42704`) still revokes; any other
   database error during the re-check (a statement timeout, a cancelled query,

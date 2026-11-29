@@ -177,6 +177,18 @@ never collide with table names — exposing:
   trivial query (`SELECT 1`). The schema-cache check runs first and
   short-circuits, so an instance with no cache yet reports `503` without
   touching the connection pool.
+* `GET /ready/wal` — the WAL change feed on its own
+  (`Bier.Health.wal_feed/1`), a Bier extension with no PostgREST
+  counterpart: `200` while the feed runs, `503` once it has been
+  [given up on](realtime_events.md#enabling), and `404` when the
+  instance has no `events_publication`. It never touches the database.
+
+`/ready` deliberately does **not** include the feed. A feed that is given up
+on leaves the API and `channel=` streams serving, so an orchestrator acting
+on `/ready` keeps the instance in rotation; point a separate alert, or the
+health check of whatever routes `table=` subscriptions, at `/ready/wal`. A
+feed that is merely restarting or reconnecting still answers `200` — it
+recovers by itself and tells its subscribers with a `bier:reset`.
 
 Every other path on the admin listener returns `404`. `admin_server_port`
 must differ from the API router's port (validated at startup):
@@ -195,7 +207,7 @@ Host: localhost:4041
 HTTP/1.1 200 OK
 ```
 
-Both endpoints return an empty body — only the status code carries the
+All three endpoints return an empty body — only the status code carries the
 signal, which is what most orchestrators (Kubernetes probes, load balancer
 health checks) expect.
 

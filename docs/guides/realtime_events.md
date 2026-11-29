@@ -229,8 +229,12 @@ its host application) is restarted. The give-up is never silent:
   never deliver.
 
 The admin `/ready` endpoint does **not** reflect the feed: it reports
-whether the API can serve, and the API still can. Watch the telemetry event
-(or the error log) for the feed.
+whether the API can serve, and the API still can. The feed has its own
+admin path, `GET /ready/wal`, which answers `200` while the feed runs and
+`503` once it has been given up on (see
+[Health and readiness](observability.md#health-and-readiness-admin-server));
+point an alert or a change-feed health check at it, or watch the telemetry
+event or the error log.
 
 Individual consumer crashes are not all logged: one that raises leaves a
 crash report, but a process killed outright (`:kill`) leaves nothing — the

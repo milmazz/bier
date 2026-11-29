@@ -50,6 +50,7 @@ defmodule Bier.Wal.SupervisionTest do
 
     name = :"wal_supervision_#{System.unique_integer([:positive])}"
     port = Bier.TestPorts.free_port()
+    admin_port = Bier.TestPorts.free_port()
 
     opts =
       Bier.ConformanceServer.base_opts()
@@ -63,14 +64,15 @@ defmodule Bier.Wal.SupervisionTest do
         events_publication: "wal_supervision_pub",
         events_channels: ["chat"],
         events_heartbeat_interval: 50,
-        router: [port: port, scheme: :http]
+        router: [port: port, scheme: :http],
+        admin_server_port: admin_port
       )
 
     instance = start_supervised!({Bier, opts})
     :ok = Bier.Events.Registry.register_table(name, @table, nil)
     wait_feed_live(db, name)
 
-    %{db: db, name: name, port: port, instance: instance}
+    %{db: db, name: name, port: port, admin_port: admin_port, instance: instance}
   end
 
   test "consumer crashes never take down the instance or its HTTP server", %{
@@ -127,9 +129,13 @@ defmodule Bier.Wal.SupervisionTest do
   end
 
   test "a feed that keeps crashing is given up on, announced, and refused — the API stays up",
-       %{name: name, port: port, instance: instance} do
+       %{name: name, port: port, admin_port: admin_port, instance: instance} do
     parent = self()
     handler = "wal-feed-stopped-#{inspect(name)}"
+
+    # The feed's own readiness path (#166) says it is running.
+    Bier.TestPorts.wait_until_listening(admin_port)
+    assert admin_status(admin_port, "/ready/wal") == 200
 
     :ok =
       :telemetry.attach(
@@ -201,6 +207,16 @@ defmodule Bier.Wal.SupervisionTest do
     assert Process.alive?(instance)
     assert whereis!(name, Bier.HttpServerStarter) == http_server
     assert Req.get!("http://localhost:#{port}/", retry: false).status == 200
+
+    # Which is exactly what the two readiness paths report (#166): the API
+    # can serve, so `/ready` stays 200 and the instance stays in rotation;
+    # the feed cannot, and `/ready/wal` says so on its own.
+    assert admin_status(admin_port, "/ready") == 200
+    assert admin_status(admin_port, "/ready/wal") == 503
+  end
+
+  defp admin_status(admin_port, path) do
+    Req.get!("http://127.0.0.1:#{admin_port}#{path}", retry: false).status
   end
 
   # A terminal `bier:closed` frame carrying `reason`, then the close itself

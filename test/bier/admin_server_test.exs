@@ -37,6 +37,15 @@ defmodule Bier.AdminServerTest do
     assert resp.status == 200
   end
 
+  # #166: the WAL feed has its own readiness path, so `/ready` can keep
+  # meaning "the API can serve". With no `events_publication` there is no
+  # feed to report on, and the path does not exist (the running and
+  # given-up-on answers are in Bier.Wal.SupervisionTest).
+  test "GET /ready/wal returns 404 when no WAL feed is configured", %{admin_port: admin_port} do
+    resp = Req.get!("http://127.0.0.1:#{admin_port}/ready/wal", retry: false)
+    assert resp.status == 404
+  end
+
   test "unknown admin paths return 404", %{admin_port: admin_port} do
     resp = Req.get!("http://127.0.0.1:#{admin_port}/nope", retry: false)
     assert resp.status == 404
