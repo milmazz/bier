@@ -997,7 +997,6 @@ defmodule Bier.Wal.EventsHttpTest do
   end
 
   test "a subscriber whose mailbox backs up is disconnected, not buffered forever", %{
-    db: db,
     port: port,
     name: name
   } do

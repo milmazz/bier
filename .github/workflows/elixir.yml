@@ -13,26 +13,35 @@ jobs:
   build:
 
     name: Build and test (PG ${{ matrix.postgres }})
-    # Pinned rather than `ubuntu-latest`: that label moved to Ubuntu 26, which
-    # the erlef/setup-beam version pinned below (v1.24.0) cannot map to an OTP
-    # build ("Tried to map a target OS from env. variable 'ImageOS' (got
-    # ubuntu26)"). v1.24.1 knows ubuntu26, but moving the runner image is its
-    # own change: this job also relies on the image's preinstalled `psql`.
+    # Pinned on purpose, not `ubuntu-latest`: when that label moved to
+    # Ubuntu 26 every job broke in "Set up Elixir" with no change to the repo.
+    # The job depends on the image for more than the BEAM (its preinstalled
+    # `psql` loads the fixtures), so moving images should be a reviewed
+    # change here, not something that happens to the next unrelated PR.
     runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
       matrix:
         # PostgreSQL 15+ is required: the auth profile mirror uses
-        # `security_invoker` views (added in PG15).
-        postgres: [ '15', '16', '17' ]
+        # `security_invoker` views (added in PG15). Each leg names the PostGIS
+        # line its `postgis/postgis` image is published with.
+        include:
+          - postgres: '15'
+            postgis: '3.5'
+          - postgres: '16'
+            postgis: '3.5'
+          - postgres: '17'
+            postgis: '3.5'
+          - postgres: '18'
+            postgis: '3.6'
 
     services:
       postgres:
         # postgis/postgis = the official postgres image + the PostGIS extension,
         # required by the geo+json conformance cases (mix bier.fixtures.load
         # runs CREATE EXTENSION postgis).
-        image: postgis/postgis:${{ matrix.postgres }}-3.5
+        image: postgis/postgis:${{ matrix.postgres }}-${{ matrix.postgis }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -66,7 +75,7 @@ jobs:
     # initdb would reject the option and the service container would never
     # become healthy. Service containers also can't override the image's
     # command, so set it on the running server and restart it — portable
-    # across 15/16/17.
+    # across the whole matrix.
     - name: Enable logical WAL
       run: |
         psql -c "ALTER SYSTEM SET wal_level = logical"
@@ -74,7 +83,7 @@ jobs:
         until pg_isready -q; do sleep 1; done
         test "$(psql -tAc 'SHOW wal_level')" = logical
     - name: Set up Elixir
-      uses: erlef/setup-beam@fc68ffb90438ef2936bbb3251622353b3dcb2f93 # v1.24.0
+      uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
       with:
         elixir-version: '1.20'
         otp-version: '29'

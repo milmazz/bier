@@ -357,11 +357,11 @@ defmodule Bier.Embed do
   # PostgREST's `addAliases`/`fieldAliasForSpreadAgg`: an unaliased aggregate is
   # keyed by its function name, which is also the label Postgres would give the
   # column.
-  defp agg_name(a), do: a.alias || a.fun
+  defp agg_name(agg), do: agg.alias || agg.fun
 
   # `pgFmtApplyAggregate agg aggCast` — only the trailing cast applies to the
   # aggregate's *result*; the operand's own `::cast` is already in `expr`.
-  defp apply_agg(expr, a), do: apply_agg_cast("#{a.fun}(#{expr})", a.cast)
+  defp apply_agg(expr, agg), do: apply_agg_cast("#{agg.fun}(#{expr})", agg.cast)
 
   defp apply_agg_cast(expr, nil), do: expr
   defp apply_agg_cast(expr, cast), do: "#{expr}::#{QE.quote_type(cast)}"
@@ -1141,7 +1141,7 @@ defmodule Bier.Embed do
   when either half is missing — no aggregate, or nothing to group by (the
   aggregates-only spread of case 11116, which collapses to one row).
   """
-  def group_by(nodes, al, relation, meta) do
+  def group_by(nodes, al, relation, %Meta{} = meta) do
     plain =
       Enum.filter(nodes, fn
         %{kind: :field} -> true

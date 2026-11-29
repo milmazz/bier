@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- The `Dockerfile` builds the standalone image on Elixir 1.20.5 / OTP 29.1,
+  the toolchain the project pins and CI tests with (it was still on Elixir
+  1.19.5 / OTP 28.5).
+
 ## v0.3.0 — 2026-11-29
 
 The headline is the **WAL change feed**: `GET /events?table=<name>` streams
