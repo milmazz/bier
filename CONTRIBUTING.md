@@ -23,11 +23,25 @@ mix deps.get
 git submodule update --init   # fetch the spec/ conformance submodule
 ```
 
-A local PostgreSQL (15+) reachable at `localhost:5432` is required for the
-test suite. The PostGIS extension must be installed as well — the fixture
-chain's `spec/fixtures/04_postgis.sql` depends on it (CI uses the
-`postgis/postgis` images). Connection parameters come from the standard `PG*`
-environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`).
+A local PostgreSQL (15+), reachable at `localhost:5432` by default, is
+required for the test suite. The PostGIS extension must be installed as
+well — the fixture chain's `spec/fixtures/04_postgis.sql` depends on it (CI
+uses the `postgis/postgis` images). Connection parameters come from the
+standard `PG*` environment variables (`PGHOST`, `PGPORT`, `PGDATABASE`,
+`PGUSER`, `PGPASSWORD`), which default to `localhost`, `5432`, a database
+named `bier_test` and your own user name. The fixture loader, the
+conformance instances and the CLI conformance cases all read the same
+variables, so a run can be pointed at another database
+(`PGDATABASE=bier_test_b mix test`) or another server.
+
+To run the suite from two checkouts at the same time, give each its
+own **server** (`PGPORT`): a separate database on one server keeps the
+fixture data apart, but not the rest. The suite drops and recreates roles
+with fixed names (`postgrest_test_*`, `bier_db_settings_test_role`, the CLI
+cases' own), which belong to the whole server, and its replication slots
+and connections count against server-wide limits. With the Docker recipe
+below, that is a second container with its own `--name` and host port
+(`-p 5433:5432`, then `PGPORT=5433`).
 
 The WAL change-feed tests (`test/bier/wal/`) additionally need
 `wal_level=logical` on that instance — it defaults to `replica` and cannot
@@ -70,7 +84,8 @@ mix test --only area:operators            # one conformance area
 
 `mix test` is aliased to `["bier.fixtures.load", "test"]`: it force-drops
 (terminating every session still attached, including one you have open in
-`psql`) and recreates a local `bier_test` database and runs the `spec/` submodule's
+`psql`) and recreates the test database (`bier_test`, or `PGDATABASE`) and
+runs the `spec/` submodule's
 numbered fixture chain (`spec/fixtures/01_roles.sql` through
 `07_analyze.sql`) before running, so it is always safe to re-run.
 

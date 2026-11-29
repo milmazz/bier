@@ -14,6 +14,25 @@ and this project adheres to
   from the Elixir 1.20 / OTP 29 line the project pins and CI tests with (it
   was still on Elixir 1.19.5 / OTP 28.5).
 
+### Fixed
+
+- WAL change feed: a `table=` subscription request no longer waits behind a
+  lock on a published table. Authorization decided publication membership
+  by reading `pg_publication_tables`, which from PostgreSQL 16 on opens
+  every table it lists, so one `ACCESS EXCLUSIVE` lock on any published
+  relation — a long `ALTER TABLE`, a `VACUUM FULL`, an `ATTACH`/`DETACH
+  PARTITION` — held every `GET /events?table=…` request of the instance,
+  for any table, each on an API pool connection, until the lock was
+  released or the query's 15s client timeout failed the request. Membership
+  is now derived from the catalogs with the same rule, which takes no lock
+  on any user table; a locked table is authorized like any other. The check
+  also runs under a server-side `statement_timeout` of its own — 5s, or the
+  operator's own setting when that is stricter — and answers `500`
+  (`57014`) if it is ever exceeded, which only a lock on a system catalog
+  could now cause. Which tables are subscribable is unchanged. On
+  PostgreSQL 19, tables a `FOR ALL TABLES EXCEPT` publication excludes are
+  refused, and left out of the boot-time partition warnings (#164).
+
 ## v0.3.0 — 2026-11-29
 
 The headline is the **WAL change feed**: `GET /events?table=<name>` streams

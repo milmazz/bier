@@ -55,10 +55,11 @@ jobs:
           --health-retries 5
 
     env:
-      # config/test.exs reads these; the `mix test` alias runs
-      # `mix bier.fixtures.load`, which connects to localhost:5432 and runs the
-      # spec/ submodule's numbered fixture chain (spec/fixtures/01…07) into a
-      # fresh `bier_test`.
+      # Read by `mix bier.fixtures.load` (which the `mix test` alias runs
+      # first, loading the spec/ submodule's numbered fixture chain,
+      # spec/fixtures/01…07) and by the test harness
+      # (`Bier.ConformanceServer.base_opts/0`). With no PGDATABASE set, the
+      # database is a fresh `bier_test`.
       PGHOST: localhost
       PGPORT: '5432'
       PGUSER: postgres
