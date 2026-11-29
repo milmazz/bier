@@ -4,7 +4,7 @@ defmodule Bier.SSETestClient do
 
   The SSE response intentionally never ends, so Req cannot drive the
   streaming assertions; a raw socket can. Chunked transfer framing
-  (sizes/CRLFs) is tolerated by substring matching in `recv_until/3`.
+  (sizes/CRLFs) is tolerated by substring matching in `recv_until/4`.
   """
 
   import ExUnit.Assertions
@@ -22,18 +22,51 @@ defmodule Bier.SSETestClient do
     sock
   end
 
-  @doc "Collect bytes until the accumulated stream contains `pattern`."
-  def recv_until(sock, pattern, acc \\ "") do
-    if acc =~ pattern do
-      acc
-    else
-      case :gen_tcp.recv(sock, 0, 3_000) do
-        {:ok, data} ->
-          recv_until(sock, pattern, acc <> data)
+  # How long the socket may stay silent, and how long `recv_until/4` may run
+  # in total, before it gives up.
+  @quiet_ms 3_000
+  @within_ms 5_000
 
-        {:error, reason} ->
-          flunk("waiting for #{inspect(pattern)}, got #{inspect(acc)} (#{inspect(reason)})")
-      end
+  @doc """
+  Collect bytes until the accumulated stream contains `pattern`.
+
+  Gives up — flunking with everything received so far — when the socket
+  stays silent for #{@quiet_ms}ms, or when `within` ms have passed in total,
+  whichever comes first. The overall deadline is what makes a missing frame
+  fail usefully on a stream with a short heartbeat (#151): keepalives keep
+  such a socket from ever going quiet, and without it the loop read them
+  until ExUnit's 60s timeout, which says nothing about what did arrive.
+  """
+  def recv_until(sock, pattern, acc \\ "", within \\ @within_ms) do
+    recv_until_deadline(sock, pattern, acc, System.monotonic_time(:millisecond) + within, within)
+  end
+
+  defp recv_until_deadline(sock, pattern, acc, deadline, within) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      acc =~ pattern ->
+        acc
+
+      remaining <= 0 ->
+        flunk(
+          "waiting for #{inspect(pattern)}, still not seen after #{within}ms; " <>
+            "got #{inspect(acc)}"
+        )
+
+      true ->
+        case :gen_tcp.recv(sock, 0, min(@quiet_ms, remaining)) do
+          {:ok, data} ->
+            recv_until_deadline(sock, pattern, acc <> data, deadline, within)
+
+          # The receive window was cut short by the overall deadline: report
+          # it as the deadline, on the next pass.
+          {:error, :timeout} when remaining < @quiet_ms ->
+            recv_until_deadline(sock, pattern, acc, deadline, within)
+
+          {:error, reason} ->
+            flunk("waiting for #{inspect(pattern)}, got #{inspect(acc)} (#{inspect(reason)})")
+        end
     end
   end
 
