@@ -267,12 +267,23 @@ exactly the name the replication stream reports its changes under.
 Partitioned tables follow from that rule (see
 [Partitioned tables](#partitioned-tables) below).
 
+The check itself reads only the system catalogs, applying the view's rule
+rather than the view: from PostgreSQL 16 on, `pg_publication_tables` opens
+each table it lists, so it would wait behind an `ALTER TABLE` or
+`VACUUM FULL` holding one of them. A subscription request therefore does
+not wait on table locks — a table being rewritten is authorized like any
+other, and its changes simply arrive once the lock is released. The check
+runs under a `statement_timeout` of its own (5s, or your own setting for
+the connecting role when that is stricter); exceeding it surfaces as an
+ordinary `500` (`57014`) instead of holding a pool connection.
+
 Every `table=` refusal is **byte-identical** — the same `404 BIER003` body
 for a given request, whatever the reason — but **not time-identical**. A name in a schema outside
 `db_schemas`, one using the reserved `bier:` prefix, and any `table=`
 request when `events_publication` is not configured are all refused without
 a database round trip; the existence, table-kind, publication, RLS,
-privilege and role-membership checks all run in one query and cost one. A client timing refusals can therefore tell
+privilege and role-membership checks all run in one query, in a short
+transaction of its own. A client timing refusals can therefore tell
 "refused by the instance's configuration" from "checked against the
 database". That is a deliberate trade: the round-trip gap reveals only
 configuration the operator chose. The one query's own cost is not equalized

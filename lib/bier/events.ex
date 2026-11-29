@@ -149,8 +149,9 @@ defmodule Bier.Events do
   # The refusals below are byte-identical, but they are not all equally
   # EXPENSIVE: the exposure/reserved-name gate and the `events_publication:
   # nil` gate answer with no database round trip, while the
-  # publication/RLS/privilege gate costs one. A determined observer can time
-  # the difference and learn which gate fired — that leaks configuration
+  # publication/RLS/privilege gate costs one short transaction. A determined
+  # observer can time the difference and learn which gate fired — that leaks
+  # configuration
   # (whether a schema is exposed, whether the feature is on), never data or
   # the existence of a table. Equalising it would mean issuing a pointless
   # query on the cheap paths; the trade is deliberate and recorded here so
