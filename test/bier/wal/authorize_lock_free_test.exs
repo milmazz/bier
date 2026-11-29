@@ -46,6 +46,8 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
   # Publications are database-global and two cases lock a catalog: serial.
   use ExUnit.Case, async: false
 
+  import Bier.WalTestHelpers, only: [wait_wal_streaming: 2]
+
   alias Bier.Wal.Authorize
 
   @schema "wal_authz_lockfree"
@@ -247,7 +249,7 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
 
       # A request stuck in authorization has sent nothing yet — heartbeats
       # only start with the stream — so the socket stays silent and
-      # `recv_until/3` gives up after its 3s receive timeout.
+      # `recv_until/4` gives up after its 3s receive timeout.
       for table <- ["plain", "orders"] do
         sock = Bier.SSETestClient.connect_sse(port, "/events?table=#{table}")
         assert Bier.SSETestClient.recv_until(sock, ": connected") =~ "200 OK"
@@ -371,29 +373,6 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
       assert listed_by_the_view(db) == [{@schema, "far_foreign"}, {@schema, "far_here"}]
       assert admitted(db) == [{@schema, "far_here"}]
     end
-  end
-
-  # Scoped to this instance's own slot, as in `Bier.Wal.PartitionTest`.
-  defp wait_wal_streaming(db, name) do
-    prefix = "bier_#{:erlang.phash2(name)}_%"
-
-    Bier.SSETestClient.wait_until(
-      fn ->
-        %{rows: rows} =
-          Postgrex.query!(
-            db,
-            """
-            SELECT 1 FROM pg_stat_replication sr
-            JOIN pg_replication_slots rs ON rs.active_pid = sr.pid
-            WHERE rs.slot_name LIKE $1 AND sr.state = 'streaming'
-            """,
-            [prefix]
-          )
-
-        rows != []
-      end,
-      500
-    )
   end
 
   # Every table-like relation (r, p, v, m, f) in the two schemas, asked about
