@@ -59,18 +59,21 @@ defmodule Bier.ReviewFollowupsTest do
       assert Fuzzy.best_match("itemss", ["items", "projects"], 0.75) == "items"
     end
 
-    test "a term longer than any identifier is skipped without scoring" do
-      # PostgreSQL identifiers are capped at NAMEDATALEN-1 = 63 bytes, so a term
-      # this long cannot be one. The guard is deliberately unconditional: even
-      # an exact match is skipped, which is what makes it a hard cost bound
-      # rather than a heuristic.
-      long = String.duplicate("a", 65)
+    test "a term too long for any identifier to reach the gate is skipped without scoring" do
+      # PostgreSQL identifiers are capped at NAMEDATALEN-1 = 63 bytes, and a
+      # score cannot exceed shorter/longer, so past 63 / 0.75 = 84 characters
+      # no identifier can clear the gate. The guard is deliberately
+      # unconditional: even an exact match is skipped, which is what makes it a
+      # hard cost bound rather than a heuristic. (It was a flat 64-byte cap
+      # until #163, which dropped hints upstream gives — see
+      # `Bier.FuzzyTest`.)
+      long = String.duplicate("a", 85)
 
       assert Fuzzy.best_match(long, [long, "items"], 0.75) == nil
     end
 
     test "the boundary itself still matches" do
-      at_limit = String.duplicate("a", 64)
+      at_limit = String.duplicate("a", 84)
 
       assert Fuzzy.best_match(at_limit, [at_limit], 0.75) == at_limit
     end

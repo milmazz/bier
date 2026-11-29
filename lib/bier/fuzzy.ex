@@ -28,20 +28,36 @@ defmodule Bier.Fuzzy do
   offer a hint where upstream stays silent, never the reverse. The gap widens
   as `min_score` falls — it is negligible at the 0.75 table/procedure gate and
   reachable in principle at the 0.33 gate `no_rel_between_hint/3` uses.
+
+  ## Cost bound
+
+  Upstream has no length limit; this module needs one, because it scores a
+  request-supplied name against every candidate on each miss. `best_match/3`
+  skips exactly the work that cannot produce a hint — see its documentation —
+  so the bound never costs a hint upstream would have given.
   """
 
-  # Longest `term` that is scored at all. Scoring is O(|term| · |candidate|) per
-  # candidate and `term` is request-supplied — an unknown relation or routine
-  # name straight off the URL — where upstream amortizes the work in a prebuilt
-  # `FuzzySet`. PostgreSQL identifiers stop at NAMEDATALEN-1 = 63 bytes, so
-  # nothing past this length can be the name the client meant; refusing to score
-  # it bounds the per-404 cost without giving up a hint anyone would recognize
-  # (#102). Upstream has no such cap.
+  # The longest name a candidate can be: PostgreSQL identifiers stop at
+  # NAMEDATALEN-1 = 63 bytes, hence at most 63 characters.
   #
-  # Caveat: this counts BYTES while `score/2` counts characters, so a
-  # multi-byte name is refused well below 64 characters. Immaterial at the 0.75
-  # gate — nothing that long clears it — but reachable at the 0.33 gate.
-  @max_term_length 64
+  # Scoring is O(|term| · |candidate|) per candidate and `term` is
+  # request-supplied — an unknown relation or routine name straight off the
+  # URL — where upstream amortizes the work in a prebuilt `FuzzySet`, so the
+  # per-404 cost has to be bounded here (#102). The bound is derived from the
+  # score rather than picked: the edit distance is at least the difference in
+  # length, so no pair can score above `shorter / longer` (`ceiling/2`).
+  #
+  #   * A candidate whose ceiling against the term is below `min_score` is
+  #     skipped without scoring. That is exact — it could not have matched.
+  #   * A term so long that even a 63-character candidate's ceiling is below
+  #     `min_score` is scored against nothing at all: past `63 / min_score`
+  #     characters (84 at the 0.75 gate, 190 at the 0.33 gate). This is what
+  #     makes the bound hard rather than dependent on the candidates.
+  #
+  # Neither drops a hint upstream would give. The flat 64-byte cap this
+  # replaces did: it counted bytes while `score/2` counts characters, and it
+  # was sized against the 0.75 gate alone (#163).
+  @max_identifier_length 63
 
   @doc """
   The best-scoring candidate for `term`, or `nil` when none reaches `min_score`.
@@ -50,24 +66,49 @@ defmodule Bier.Fuzzy do
   reloads (a `FuzzySet` is likewise deterministic, but its insertion order is
   not something Bier's introspection guarantees).
 
-  A `term` longer than #{@max_term_length} characters is not scored at all and
-  yields `nil` — see the note above the constant.
+  Candidates are assumed to be PostgreSQL identifiers, at most
+  #{@max_identifier_length} characters long. A `term` too long for any such
+  candidate to reach `min_score` — more than `#{@max_identifier_length} /
+  min_score` characters — is not scored at all and yields `nil`.
   """
   @spec best_match(String.t(), [String.t()], float()) :: String.t() | nil
-  def best_match(term, _candidates, _min_score)
-      when byte_size(term) > @max_term_length,
-      do: nil
-
   def best_match(term, candidates, min_score) do
     normalized = normalize(term)
+    term_length = length(normalized)
 
+    if term_length > @max_identifier_length and
+         ceiling(term_length, @max_identifier_length) < min_score do
+      nil
+    else
+      scored_match(normalized, term_length, candidates, min_score)
+    end
+  end
+
+  defp scored_match(term, term_length, candidates, min_score) do
     candidates
     |> Enum.sort()
-    |> Enum.map(&{score(normalized, normalize(&1)), &1})
-    |> Enum.filter(fn {score, _candidate} -> score >= min_score end)
+    |> Enum.flat_map(fn candidate ->
+      normalized = normalize(candidate)
+      score = reachable_score(term, term_length, normalized, length(normalized), min_score)
+
+      if score >= min_score, do: [{score, candidate}], else: []
+    end)
     |> case do
       [] -> nil
       scored -> scored |> Enum.max_by(&elem(&1, 0)) |> elem(1)
+    end
+  end
+
+  # The pair's score, or its ceiling when that already falls short of
+  # `min_score` — the caller discards it either way, and the Levenshtein
+  # matrix is never built.
+  defp reachable_score(left, left_length, right, right_length, min_score) do
+    ceiling = ceiling(left_length, right_length)
+
+    if ceiling < min_score do
+      ceiling
+    else
+      score(left, left_length, right, right_length)
     end
   end
 
@@ -79,7 +120,12 @@ defmodule Bier.Fuzzy do
   def score(a, b) do
     left = String.to_charlist(a)
     right = String.to_charlist(b)
-    longest = max(length(left), length(right))
+
+    score(left, length(left), right, length(right))
+  end
+
+  defp score(left, left_length, right, right_length) do
+    longest = max(left_length, right_length)
 
     if longest == 0 do
       1.0
@@ -88,7 +134,21 @@ defmodule Bier.Fuzzy do
     end
   end
 
-  defp normalize(name), do: String.downcase(name)
+  # The highest score two names of these lengths can reach: the edit distance
+  # is at least the difference in length. Written with the same arithmetic as
+  # `score/4`, so it is an upper bound in floating point too, not just on paper.
+  defp ceiling(left_length, right_length) do
+    longest = max(left_length, right_length)
+
+    if longest == 0 do
+      1.0
+    else
+      1.0 - abs(left_length - right_length) / longest
+    end
+  end
+
+  # Lowercased, as the characters `score/2` counts.
+  defp normalize(name), do: name |> String.downcase() |> String.to_charlist()
 
   # Levenshtein distance, computed one row of the DP matrix at a time.
   defp distance(left, right) do

@@ -206,6 +206,16 @@ relation that really is related still yields no hint (cases 1527/1529/1530).
   choke point every error body serializes through — now scrubs invalid byte
   sequences, in keys and in nested `details` structures alike, before encoding,
   instead of letting the request answer a raw 500 (#142).
+- "Perhaps you meant" hints are no longer withheld for long names. A flat
+  64-byte cap on the name being matched bounded the cost of scoring it
+  against the schema cache, but it counted bytes where the score counts
+  characters, and was sized for the 0.75 gate of the table and function
+  hints: at the 0.33 gate of PGRST200's relationship hint, a multi-byte name
+  or one past 64 characters got no hint where PostgREST gives one. The bound
+  is now derived from the score itself, which cannot exceed
+  `shorter / longer`: a candidate that cannot reach the gate is skipped
+  without scoring, and a name past `63 / gate` characters (84 or 190) is
+  scored against nothing. No hint PostgREST would give is dropped (#163).
 - An empty bearer token (`Authorization: Bearer ` with nothing after the
   scheme) answers 401 `PGRST301` again under Bandit 1.14.1 and later. Bandit
   now strips trailing whitespace from HTTP/1 header values (RFC 9110 §5.5),
