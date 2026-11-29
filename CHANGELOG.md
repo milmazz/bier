@@ -206,6 +206,13 @@ relation that really is related still yields no hint (cases 1527/1529/1530).
   choke point every error body serializes through — now scrubs invalid byte
   sequences, in keys and in nested `details` structures alike, before encoding,
   instead of letting the request answer a raw 500 (#142).
+- An empty bearer token (`Authorization: Bearer ` with nothing after the
+  scheme) answers 401 `PGRST301` again under Bandit 1.14.1 and later. Bandit
+  now strips trailing whitespace from HTTP/1 header values (RFC 9110 §5.5),
+  so the header arrives as a bare `Bearer`, which Bier read as no token at
+  all and served as the anonymous role. A `Bearer` scheme with no token is
+  now an empty token however it is spelled, as in PostgREST, whose
+  `extractBearerAuth` never depended on the trailing space (case 1455).
 
 A nested *empty embed* inside a spread (`...processes(process_costs())`) now
 answers 400 `42703` like PostgREST, instead of silently contributing nothing.

@@ -266,12 +266,28 @@ defmodule Bier.Auth do
 
   # ---- request inputs -----------------------------------------------------
 
-  @doc "Extract the bearer token (scheme-insensitive) from Authorization, or nil."
+  # The bytes Haskell's `Data.Char.isSpace` accepts in a header value.
+  @auth_whitespace [" ", "\t", "\n", "\v", "\f", "\r"]
+
+  @doc """
+  Extract the bearer token (scheme-insensitive) from Authorization, or nil.
+
+  Mirrors wai-extra's `extractBearerAuth`, which PostgREST's `userBearerAuth`
+  calls: the scheme is everything up to the first whitespace, and the token is
+  the rest with its leading whitespace dropped. A `Bearer` scheme with nothing
+  after it is therefore an *empty* token (`""`, answered 401 `PGRST301`), not a
+  missing one (`nil`, anonymous). The two must not be told apart by the
+  trailing space: RFC 9110 §5.5 has servers strip it, and Bandit does from
+  1.14.1, so `Authorization: Bearer ` arrives as a bare `Bearer`.
+  """
   def bearer_token(conn) do
     with [value | _] <- Plug.Conn.get_req_header(conn, "authorization"),
-         [scheme, token] <- String.split(value, " ", parts: 2),
+         [scheme | rest] = :binary.split(value, @auth_whitespace),
          "bearer" <- String.downcase(scheme) do
-      token
+      case rest do
+        [] -> ""
+        [token] -> String.trim_leading(token)
+      end
     else
       _ -> nil
     end
