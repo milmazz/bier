@@ -261,9 +261,11 @@ first dot would be read as the schema separator.
 A table is subscribable only when it is in the publication, in an exposed
 schema, has no RLS enabled, and the connecting role has `SELECT` on at
 least one column — see [Errors](#errors) above for what an unmet condition
-returns. In short, a table is subscribable when PostgreSQL's
-`pg_publication_tables` lists it for the publication, because that is
-exactly the name the replication stream reports its changes under.
+returns. In short, an ordinary or partitioned table is subscribable when
+PostgreSQL's `pg_publication_tables` lists it for the publication, because
+that is exactly the name the replication stream reports its changes under.
+(The view can also list a foreign-table partition, which never streams and
+is refused.)
 Partitioned tables follow from that rule (see
 [Partitioned tables](#partitioned-tables) below).
 
@@ -273,9 +275,13 @@ each table it lists, so it would wait behind an `ALTER TABLE` or
 `VACUUM FULL` holding one of them. A subscription request therefore does
 not wait on table locks — a table being rewritten is authorized like any
 other, and its changes simply arrive once the lock is released. The check
-runs under a `statement_timeout` of its own (5s, or your own setting for
-the connecting role when that is stricter); exceeding it surfaces as an
-ordinary `500` (`57014`) instead of holding a pool connection.
+runs under a `statement_timeout` of its own: 5s, or your own
+`statement_timeout` when that is stricter — the one in force for the role
+Bier connects as, whether set on the role, the database or the server (a
+setting on the JWT's role does not apply; no role switch happens here).
+Only a lock on a system catalog could make it take that long, and
+exceeding it surfaces as an ordinary `500` (`57014`) instead of holding a
+pool connection.
 
 Every `table=` refusal is **byte-identical** — the same `404 BIER003` body
 for a given request, whatever the reason — but **not time-identical**. A name in a schema outside
@@ -338,8 +344,8 @@ its own partitions are not. A `FOR TABLES IN SCHEMA` publication publishes
 the tables in that schema: a partitioned table in an unpublished schema is
 not subscribable, even though some of its partitions are in the published
 one. Those partitions are then subscribable as themselves. In every case,
-the rule is the one above: subscribable means listed in
-`pg_publication_tables`.
+the rule is the one above: subscribable means an ordinary or partitioned
+table listed in `pg_publication_tables`.
 
 **Authorization is the partitioned table's own**, the same as for a query
 against it. Its `SELECT` and column grants decide whether the subscription
@@ -625,8 +631,9 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
   the ordinary `bier:reset` rather than mislabeled rows; live delivery is
   unaffected.
 * **A privilege change reaches live subscribers on the next schema reload**,
-  and does so immediately: the re-authorization runs centrally, one query
-  per distinct role over the union of that role's subscribed tables, so it
+  and does so immediately: the re-authorization runs centrally, one short
+  transaction per distinct role over the union of that role's subscribed
+  tables, so it
   costs a handful of round trips however many subscribers there are. A
   subscription whose grants merely narrowed keeps streaming with the
   reduced column set; one that lost its last visible column, its

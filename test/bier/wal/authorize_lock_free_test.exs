@@ -21,9 +21,9 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
       kind of publication (as 19 did with `FOR ALL TABLES EXCEPT`) needs a
       shape added.
 
-  PostgreSQL 15's view does not open the tables it lists, so there the three
-  lock tests pass against the old query too; from 16 on they are what the
-  fix is for.
+  PostgreSQL 15's view does not open the tables it lists, so there the lock
+  tests (three direct, one over HTTP) pass against the old query too; from
+  16 on they are what the fix is for.
 
   The fixture is the two-level tree `Bier.Wal.PartitionTest` uses, plus the
   relations the rule has to get right at its edges:
@@ -43,7 +43,7 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
                          lives in the MAIN schema
   """
 
-  # Publications are database-global and one case locks a catalog: serial.
+  # Publications are database-global and two cases lock a catalog: serial.
   use ExUnit.Case, async: false
 
   alias Bier.Wal.Authorize
@@ -51,6 +51,23 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
   @schema "wal_authz_lockfree"
   @other "wal_authz_lockfree_other"
   @pub "wal_authz_lockfree_pub"
+
+  # The server this run is against, asked once while the module compiles
+  # (the suite's database is up by then: `mix test` loads the fixtures
+  # first). The `EXCEPT` tests need PostgreSQL 19 and must show as SKIPPED
+  # elsewhere — an `if` in the test body would report them green having
+  # asserted nothing.
+  {:ok, probe} =
+    Postgrex.start_link(Keyword.put(Bier.ConformanceServer.base_opts(), :pool_size, 1))
+
+  %{rows: [[server_version_num]]} =
+    Postgrex.query!(probe, "SELECT current_setting('server_version_num')::int", [])
+
+  GenServer.stop(probe)
+
+  @needs_pg19 if server_version_num < 190_000,
+                do: "FOR ALL TABLES EXCEPT needs PostgreSQL 19",
+                else: false
 
   # How long a healthy authorization may take before the test calls it
   # blocked. The query is a handful of catalog lookups — milliseconds.
@@ -242,8 +259,8 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
   end
 
   describe "the catalog rule lists exactly what pg_publication_tables lists" do
-    # Every publication shape #140 verified, each with and without
-    # publish_via_partition_root where the setting changes the answer.
+    # The shapes #140 verified plus the rule's edge cases, each under both
+    # publish_via_partition_root settings.
     shapes = [
       {"the root", "FOR TABLE #{@schema}.orders"},
       {"an intermediate level alone", "FOR TABLE #{@schema}.orders_eu"},
@@ -296,18 +313,17 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
     ]
 
     for {label, tables} <- except_shapes, via_root <- [true, false] do
+      @tag skip: @needs_pg19
       test "all tables except #{label} (publish_via_partition_root = #{via_root})", %{db: db} do
-        if server_version_num(db) >= 190_000 do
-          publish(
-            db,
-            "FOR ALL TABLES EXCEPT (TABLE #{unquote(tables)}) " <>
-              "WITH (publish_via_partition_root = #{unquote(via_root)})"
-          )
+        publish(
+          db,
+          "FOR ALL TABLES EXCEPT (TABLE #{unquote(tables)}) " <>
+            "WITH (publish_via_partition_root = #{unquote(via_root)})"
+        )
 
-          listed = listed_by_the_view(db)
-          refute listed == []
-          assert admitted(db) == listed
-        end
+        listed = listed_by_the_view(db)
+        refute listed == []
+        assert admitted(db) == listed
       end
     end
 
@@ -326,11 +342,13 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
              ]
     end
 
-    test "the one deliberate exception: a foreign-table partition stays refused", %{db: db} do
+    test "a foreign-table partition is listed by the view and stays refused", %{db: db} do
       # Without publish_via_partition_root the view lists every leaf of a
       # named partitioned table, foreign ones included — but a foreign table
       # has no WAL, so pgoutput never names it. `Authorize` admits only
-      # ordinary and partitioned tables, as it did before #164.
+      # ordinary and partitioned tables, as it did before #164. (The other
+      # leaf that writes no WAL, an UNLOGGED partition, is listed by the view
+      # and admitted with it: `orders_unlogged` in the comparisons above.)
       Postgrex.query!(db, "CREATE EXTENSION IF NOT EXISTS postgres_fdw", [])
 
       Postgrex.query!(
@@ -378,14 +396,8 @@ defmodule Bier.Wal.AuthorizeLockFreeTest do
     )
   end
 
-  defp server_version_num(db) do
-    %{rows: [[num]]} =
-      Postgrex.query!(db, "SELECT current_setting('server_version_num')::int", [])
-
-    num
-  end
-
-  # Every relation of any kind in the two schemas, asked about at once as the
+  # Every table-like relation (r, p, v, m, f) in the two schemas, asked about
+  # at once as the
   # superuser the suite connects as (every column visible, no RLS anywhere),
   # so publication membership is the only gate left.
   defp admitted(db) do

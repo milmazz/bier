@@ -104,9 +104,11 @@ defmodule Bier.Wal do
   # The partitioned tables a via-root publication reports changes as: every
   # partitioned table it publishes (by name, through its schema, or FOR ALL
   # TABLES) with no published ancestor — the "topmost published ancestor"
-  # rule `pg_publication_tables` applies. Spelled out over the catalogs
-  # instead of read from that view because the view takes AccessShareLock on
-  # each table it lists, as `pg_partition_tree()` does on each partition: a
+  # rule `pg_publication_tables` applies (`Bier.Wal.Authorize` applies the
+  # same rule per request, and documents it in full). Spelled out over the
+  # catalogs instead of read from that view because, from PostgreSQL 16 on,
+  # the view takes AccessShareLock on each table it lists, as
+  # `pg_partition_tree()` does on each partition: a
   # long ALTER or VACUUM FULL on the tree would then hold this boot-time
   # check, and so the instance's boot, behind it. Catalog scans and
   # `pg_partition_ancestors()` take no relation locks.
@@ -123,11 +125,23 @@ defmodule Bier.Wal do
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       CROSS JOIN pub
+      -- PostgreSQL 19: a pg_publication_rel row flagged `prexcept` EXCLUDES
+      -- its relation from a FOR ALL TABLES publication instead of listing
+      -- it. Read through to_jsonb so this parses on releases without the
+      -- column.
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(bool_or(NOT e.excepted), false) AS listed,
+               COALESCE(bool_or(e.excepted), false) AS excepted
+        FROM pg_publication_rel pr
+        CROSS JOIN LATERAL (
+          SELECT COALESCE((to_jsonb(pr) ->> 'prexcept')::boolean, false) AS excepted
+        ) e
+        WHERE pr.prpubid = pub.oid AND pr.prrelid = c.oid
+      ) r
       WHERE c.relkind = 'p'
-        AND ((pub.puballtables AND n.nspname <> 'information_schema'
-              AND left(n.nspname, 3) <> 'pg_')
-             OR EXISTS (SELECT 1 FROM pg_publication_rel pr
-                        WHERE pr.prpubid = pub.oid AND pr.prrelid = c.oid)
+        AND ((pub.puballtables AND NOT r.excepted
+              AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_')
+             OR r.listed
              OR EXISTS (SELECT 1 FROM pg_publication_namespace pn
                         WHERE pn.pnpubid = pub.oid AND pn.pnnspid = c.relnamespace))
     ),

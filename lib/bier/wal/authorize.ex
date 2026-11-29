@@ -39,7 +39,9 @@ defmodule Bier.Wal.Authorize do
   `ATTACH`/`DETACH PARTITION` — and while it waited, every `table=` request
   of the instance waited with it on an API pool connection, whichever table
   it asked for. The query applies the view's rule to the catalogs instead,
-  which takes no relation lock (`pg_partition_ancestors()` does not either):
+  which takes no lock on any user relation (`pg_partition_ancestors()` does
+  not either). Only a lock on a system catalog it reads can still hold it,
+  and that is what the budget below bounds:
 
     * A relation is NAMED BY the publication when `pg_publication_rel`
       lists it, or it is publishable (permanent, not a system relation) and
@@ -62,18 +64,27 @@ defmodule Bier.Wal.Authorize do
   `FOR ALL TABLES`, plain inheritance, column lists and row filters, and on
   PostgreSQL 19 the `EXCEPT` forms — under both `publish_via_partition_root`
   settings. CI runs it on PostgreSQL 15, 16 and 17; the same comparison was
-  run by hand on 18 and 19 when the rule was written. It speaks only for the
-  shapes it lists: a release that adds a new kind of publication needs a
-  shape added there, and the rule checked against it.
+  run by hand on 18 and 19 when the rule was written. The `EXCEPT` shapes
+  need PostgreSQL 19, which CI does not have: there they are reported as
+  skipped, not passed. And it speaks only for the shapes it lists: a release
+  that adds a new kind of publication needs a shape added there, and the
+  rule checked against it.
 
-  One exception is deliberate and older than the rule: without
-  `publish_via_partition_root` the view also lists a FOREIGN-table
-  partition of a named partitioned table. It has no WAL and pgoutput never
-  names it, so it stays refused.
+  "Listed by the view" and "named by pgoutput" part ways for two kinds of
+  leaf, both under a named partitioned table without
+  `publish_via_partition_root`, and neither writes WAL:
+
+    * a FOREIGN-table partition is listed by the view and REFUSED here, as
+      it always was (only ordinary and partitioned tables are admitted);
+    * an UNLOGGED partition is listed by the view and, following the view,
+      still ADMITTED here — a subscription to it is accepted and stays
+      silent. That predates this rule and is left as it was.
 
   The query runs inside a short transaction of its own, only so that it can
-  carry a server-side `statement_timeout` (`@budget_ms`): four round trips
-  rather than one, on a path taken once per subscription.
+  carry a server-side `statement_timeout` (`@budget_ms`): `BEGIN`, the
+  budget, the query and `COMMIT` instead of one statement — once per
+  subscription, and once per distinct role when a schema reload re-checks
+  live subscribers.
 
   A partitioned table's privileges, RLS flag and column grants are its OWN,
   the way querying it is: a grant on a partition does not open the root,
@@ -101,18 +112,6 @@ defmodule Bier.Wal.Authorize do
   # caller a bounded wait rather than an API pool connection for the client's
   # whole timeout.
   @budget_ms 5_000
-
-  # Only ever LOWERS the timeout: an operator who set a stricter
-  # `statement_timeout` on the role, the database or the server keeps it
-  # (`0` there means "none", so the budget applies). `pg_settings.setting`
-  # is in milliseconds.
-  @set_budget """
-  SELECT set_config(
-           'statement_timeout',
-           LEAST(NULLIF(setting::bigint, 0), #{@budget_ms})::text,
-           true)
-  FROM pg_settings WHERE name = 'statement_timeout'
-  """
 
   @sql """
   SELECT t.schema, t.table,
@@ -213,6 +212,12 @@ defmodule Bier.Wal.Authorize do
   answer for the union of several subscribers' tables and each subscriber's
   own verdict be derived from the result. `check/4` is written in terms of
   it.
+
+  `pool` must be a pool, or a connection that is NOT already inside a
+  transaction. The query brings its own transaction to scope its
+  `statement_timeout`; handed a connection mid-transaction it would open no
+  new one, and the lowered timeout would stay in force for the rest of the
+  caller's.
   """
   @spec columns(term(), String.t() | nil, String.t(), [table_key()]) ::
           %{table_key() => MapSet.t(String.t())}
@@ -226,19 +231,54 @@ defmodule Bier.Wal.Authorize do
       Postgrex.transaction(
         pool,
         fn conn ->
-          Postgrex.query!(conn, @set_budget, [])
+          apply_budget(conn)
           Postgrex.query!(conn, @sql, [publication, schemas, names, role]).rows
         end,
-        # One client-side deadline covers the checkout queue and all four
-        # round trips, so it is kept well clear of the server budget: the
-        # server's own cancel (`57014`) should be what ends a slow query, not
-        # a dropped connection.
-        timeout: @budget_ms * 2
+        # One client-side deadline covers the checkout queue AND every
+        # statement of the transaction, so it has to leave room for a request
+        # that queued behind a whole budget's worth of slow checks and then
+        # needs a budget of its own: the server's cancel (`57014`) should be
+        # what ends a slow query, not a deadline that drops the connection.
+        timeout: @budget_ms * 3
       )
 
     for [schema, table, true, false, selectable] <- rows,
         selectable != [],
         into: %{},
         do: {{schema, table}, MapSet.new(selectable)}
+  end
+
+  # Lowers `statement_timeout` to the budget for this transaction — and only
+  # ever lowers it: an operator who set a stricter one on the role, the
+  # database or the server keeps theirs (`0` means "none", so the budget
+  # applies).
+  #
+  # Done with the utility statements SHOW and SET LOCAL on purpose. They run
+  # BEFORE any budget is in force, so they must not be able to wait
+  # themselves: a query over `pg_settings` or `pg_show_all_settings()` has to
+  # be planned, and on a backend with a cold catalog cache that reads
+  # catalogs whose lock (a `VACUUM FULL` of one, say) would hold it,
+  # unbounded. Utility statements read none.
+  defp apply_budget(conn) do
+    %{rows: [[current]]} = Postgrex.query!(conn, "SHOW statement_timeout", [])
+
+    case timeout_ms(current) do
+      ms when ms > 0 and ms <= @budget_ms -> :ok
+      _ -> Postgrex.query!(conn, "SET LOCAL statement_timeout = #{@budget_ms}", [])
+    end
+  end
+
+  # `SHOW statement_timeout` prints the value in the largest unit that fits:
+  # `0`, `700ms`, `30s`, `2min`, `1h`, `1d`. Anything else is read as "no
+  # usable limit", which gets the budget.
+  defp timeout_ms(shown) do
+    case Integer.parse(shown) do
+      {n, unit} when unit in ["", "ms"] -> n
+      {n, "s"} -> n * 1_000
+      {n, "min"} -> n * 60_000
+      {n, "h"} -> n * 3_600_000
+      {n, "d"} -> n * 86_400_000
+      _ -> 0
+    end
   end
 end

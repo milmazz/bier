@@ -961,7 +961,7 @@ defmodule Bier.Wal.EventsHttpTest do
     )
 
     # `Bier.reload_schema_cache/1` runs the re-authorization synchronously
-    # (centrally, one query per distinct role), so by the time it returns
+    # (centrally, one short transaction per distinct role), so by the time it returns
     # every subscriber has already been sent its new column map. No settle
     # window to wait out, and no window during which a revoked column can
     # still be delivered.

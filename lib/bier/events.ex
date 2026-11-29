@@ -151,12 +151,11 @@ defmodule Bier.Events do
   # nil` gate answer with no database round trip, while the
   # publication/RLS/privilege gate costs one short transaction. A determined
   # observer can time the difference and learn which gate fired — that leaks
-  # configuration
-  # (whether a schema is exposed, whether the feature is on), never data or
-  # the existence of a table. Equalising it would mean issuing a pointless
-  # query on the cheap paths; the trade is deliberate and recorded here so
-  # the "one indistinguishable shape" claim is not read as stronger than it
-  # is.
+  # configuration (whether a schema is exposed, whether the feature is on),
+  # never data or the existence of a table. Equalising it would mean issuing
+  # a pointless query on the cheap paths; the trade is deliberate and
+  # recorded here so the "one indistinguishable shape" claim is not read as
+  # stronger than it is.
   #
   # `table=` may only reference schemas this instance actually exposes
   # (`db_schemas`) — a request naming an unexposed schema is refused before
