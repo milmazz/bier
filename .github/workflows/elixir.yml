@@ -13,7 +13,12 @@ jobs:
   build:
 
     name: Build and test (PG ${{ matrix.postgres }})
-    runs-on: ubuntu-latest
+    # Pinned rather than `ubuntu-latest`: that label moved to Ubuntu 26, which
+    # the erlef/setup-beam version pinned below (v1.24.0) cannot map to an OTP
+    # build ("Tried to map a target OS from env. variable 'ImageOS' (got
+    # ubuntu26)"). v1.24.1 knows ubuntu26, but moving the runner image is its
+    # own change: this job also relies on the image's preinstalled `psql`.
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
