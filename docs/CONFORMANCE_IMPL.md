@@ -16,12 +16,13 @@ before writing code. It encodes findings that are expensive to re-derive.
 > `spec/HARNESS.md`; when in doubt about how *bier* implements it, read on.
 
 > Goal (operational definition of done): every conformance case that passes
-> against PostgREST v16.4 must pass against Bier, against the same Postgres
+> against PostgREST v16.6 must pass against Bier, against the same Postgres
 > fixture DB. PostgREST is the ground truth; cases cite the exact source line.
 
-> **Pinned version: v16.4** (submodule tag `v16.4.0-suite.2`; `suite.1` moved
-> the upstream pin from v16.0 to v16.4, `suite.2` added 11141–11144 and
-> 1531–1534). `spec/` was re-synced from v14.12 to
+> **Pinned version: v16.6** (submodule tag `v16.6.0-suite.1`, which moved the
+> upstream pin from v16.4 to v16.6 and added 1535, 1585–1590 and 11145–11165;
+> before it, `v16.4.0-suite.1` moved the pin from v16.0 to v16.4 and
+> `v16.4.0-suite.2` added 11141–11144 and 1531–1534). `spec/` was re-synced from v14.12 to
 > v16.0 in one spec-only pass (532 → 762 cases, every `source:` re-pinned),
 > which moved the target ahead of `lib/` by 100 failures. `lib/` has since
 > caught up: the suite is green, all 17 areas at zero, and issues #93–#96 are
@@ -246,7 +247,7 @@ from PostgREST" carries the rationale. `:jwt`, `:jsonpath` and `:cli` are no
 longer pending: JWT and JSONPath cases run in the normal suite and CLI cases run
 directly via `Bier.CliCase`.
 
-Counts and bands below are the **832**-case v16.4 tree, derived from disk;
+Counts and bands below are the **860**-case v16.6 tree, derived from disk;
 `spec/INDEX.md` is the authoritative cross-reference (`spec/HARNESS.md` §7
 carries the same table, implementer-agnostic) and a case's `feature:` prefix
 — not its id neighbourhood — decides its area. The table below adds one
@@ -264,7 +265,7 @@ the id bands/counts themselves if the two ever drift after a pin bump.
 |------|---------|------:|----------------|-------|
 | url_grammar | 1000–1035 | 36 | test/multi/unicode + explicit v1/v2 | path & method resolution, %-encoding, `+`→space, reserved params (`limit`/`offset` forbidden on PUT), OPTIONS `Allow` matrix, Accept/Content-Profile (incl. 406 PGRST106), unicode schema `"تست"` |
 | operators | 1050–1099, 10200–10236 | 87 | `operators` | eq/neq/lt../in (incl. empty set)/is/like/ilike/match/fts (incl. auto `to_tsvector()` coercion)/cs/cd/ov/sl/sr/adj/isdistinct/not/quantifier |
-| select | 1100–1149, 11100–11144 | 95 | `test` | columns, alias, `::cast`, json-path, computed cols, **embedding** (incl. the v16 alias/legacy-target-name rules and `table!fk` hints), spread, aggregates |
+| select | 1100–1149, 11100–11165 | 116 | `test` | columns, alias, `::cast`, json-path, computed cols, **embedding** (incl. the v16 alias/legacy-target-name rules, `table!fk` hints, self-referencing relationships and referenced-column targets/hints), spread, aggregates |
 | filters | 1150–1199 | 50 | `test` | horizontal, logical `and/or/not`, json, quoting, embed filters (incl. `!inner`, null filtering, or-across-embeds) |
 | ordering | 1200–1232 | 33 | `ordering` | dir, nulls first/last, json_path, computed, multi-col, related/embed |
 | pagination | 1250–1288 | 39 | `pagination` | limit/offset, **Range header**, **Content-Range**, count modes (`Prefer: count=`), `db-max-rows` |
@@ -272,8 +273,8 @@ the id bands/counts themselves if the two ever drift after a pin bump.
 | mutations | 1350–1399, 11400–11415 (no 11406) | 65 | `mutations` | POST/PATCH/PUT/DELETE, upsert (`Prefer: resolution=`), columns param, missing-default, safe-update/delete, max-affected, form-urlencoded bodies |
 | rpc | 1400–1443 | 44 | `rpc` (functions) + `test` | GET/POST `/rpc/<fn>`, scalar/setof/composite/void, args, overloaded, variadic, single unnamed json param |
 | auth | 1450–1499, 11800–11821 | 72 | `auth` | JWT verification, audience, `jwt-role-claim-key` (v16: RFC 9535 JSON Path, #93; v16.2: the deprecated leading-dot JSPath fallback), anonymous role, role via GUC, pre-request |
-| errors | 1500–1534 | 35 | `test` | SQLSTATE→HTTP map, PGRST codes, `RAISE`, error headers, envelope key order, verbosity |
-| headers | 1550–1584 | 35 | `headers` (+v1/v2/private/special) | Prefer (incl. v16 `timezone`, #94), Accept/Content-Profile, Location, Content-Location, `Vary`, GUC response headers |
+| errors | 1500–1535 | 36 | `test` | SQLSTATE→HTTP map, PGRST codes, `RAISE`, error headers, envelope key order, verbosity, the v16.6 `PGRSTX00` envelope for an undecodable query string |
+| headers | 1550–1590 | 41 | `headers` (+v1/v2/private/special + `test`) | Prefer (incl. v16 `timezone`, #94, and where the v16.5 `handling=strict` guard runs), Accept/Content-Profile, Location, Content-Location, `Vary`, GUC response headers |
 | content_negotiation | 1600–1649, 12400–12401 | 52 | `test` | JSON/CSV/GeoJSON/octet-stream/text, `Accept` negotiation & precedence, singular, nulls-stripped, custom media handlers, errors |
 | openapi | 1650–1688, 1690 | 40 | `openapi` (functions) + `openapi_no_comment` + `SCHEMA_v3` | root spec, defaults, comments, table/types/rpc/security, modes |
 | config | 1700–1749, 11700–11707 | 58 | `config` | sources/aliases/validation/coercion/precedence, `db-max-rows`, `db-tx-end`, app-settings, CORS, `--dump-config` and `--ready` (via `Bier.CliCase`) |

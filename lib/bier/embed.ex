@@ -1180,6 +1180,7 @@ defmodule Bier.Embed do
     all =
       m2o_candidates(source, target_name, relations) ++
         o2m_candidates(source, target_name, relations) ++
+        referenced_side_candidates(source, target_name, relations) ++
         Enum.sort_by(m2m_candidates(source, target_name, relations), & &1.constraint) ++
         computed_candidates(source, target_name, relations)
 
@@ -1191,16 +1192,39 @@ defmodule Bier.Embed do
 
   defp hint_matches?(c, hint), do: hint in c.hint_names
 
+  # A SELF-relationship: one foreign key from a table to itself, which is two
+  # relationships between the same pair of tables — the many-to-one side (the
+  # row I point at) and the one-to-many side (the rows pointing at me). Naming
+  # the table cannot tell them apart, so `findRel` (`Plan.hs` L687-L698) settles
+  # it by convention instead of answering PGRST201 for every self-reference:
+  #
+  #   * no hint — the TABLE name selects the one-to-many side, the referencing
+  #     COLUMN the many-to-one side (cases 11157, 11160);
+  #   * with a hint — the target must be the table, and the hint must be the
+  #     referencing column of a one-to-many relationship (cases 11158, 11159).
+  #     The many-to-one side is not reachable through a hint at all, and neither
+  #     is either side through the constraint name.
+  #
+  # Upstream leaves one-to-one and many-to-many self-relationships unresolved
+  # (the `TODO` at `Plan.hs` L686). A self foreign key that is also UNIQUE is
+  # resolved here by the same two rules rather than not at all.
+  defp fk_into?(fk, relation) do
+    fk.ref_schema == relation.schema and fk.ref_relation == relation.name
+  end
+
+  # The column a single-column foreign key constrains (`columns`) or references
+  # (`ref_columns`), as a zero-or-one element list: `matchFKSingleCol` /
+  # `matchFKRefSingleCol` only ever match a single-column key.
+  defp single_col([col]), do: [col]
+  defp single_col(_cols), do: []
+
   # Many-to-one / one-to-one (parent side): source has an FK to target. The
   # embed target may be named by the referenced relation, the FK constraint name
   # (1122), or the FK column name (1123); in the latter two the embed key is the
   # name the client used.
   defp m2o_candidates(source, target_name, relations) do
     source.foreign_keys
-    |> Enum.filter(fn fk ->
-      fk.ref_relation == target_name or fk.constraint == target_name or
-        target_name in fk.columns
-    end)
+    |> Enum.filter(&m2o_target?(&1, source, target_name))
     |> Enum.map(fn fk ->
       target = Map.get(relations, {fk.ref_schema, fk.ref_relation})
       pairs = Enum.zip(fk.columns, fk.ref_columns) |> Enum.map(fn {src, ref} -> {ref, src} end)
@@ -1216,12 +1240,31 @@ defmodule Bier.Embed do
         via: nil,
         embed_key: embed_key,
         constraint: fk.constraint,
-        hint_names: [fk.constraint, fk.ref_relation | fk.columns],
+        hint_names: m2o_hint_names(fk, fk_into?(fk, source)),
         rel_desc:
           "#{fk.constraint} using #{source.name}(#{Enum.join(fk.columns, ", ")}) and #{fk.ref_relation}(#{Enum.join(fk.ref_columns, ", ")})"
       }
     end)
   end
+
+  # The many-to-one side of a self-relationship answers to its column only.
+  defp m2o_target?(fk, source, target_name) do
+    if fk_into?(fk, source) do
+      target_name in fk.columns
+    else
+      fk.ref_relation == target_name or fk.constraint == target_name or
+        target_name in fk.columns
+    end
+  end
+
+  # A column hint is matched against BOTH ends of the foreign key
+  # (`matchFKSingleCol || matchFKRefSingleCol`, `Plan.hs` L720-L721): the
+  # referencing column, and — single-column keys only — the column it
+  # references (`/capital?select=country!id(name)`, case 11163).
+  defp m2o_hint_names(_fk, true), do: []
+
+  defp m2o_hint_names(fk, false),
+    do: [fk.constraint, fk.ref_relation | fk.columns] ++ single_col(fk.ref_columns)
 
   # One-to-many / one-to-one (child side): target has an FK to source.
   defp o2m_candidates(source, target_name, relations) do
@@ -1231,25 +1274,61 @@ defmodule Bier.Embed do
 
       target ->
         target.foreign_keys
-        |> Enum.filter(&(&1.ref_relation == source.name and &1.ref_schema == source.schema))
+        |> Enum.filter(&fk_into?(&1, source))
         |> Enum.map(fn fk ->
-          kind = if fk.unique?, do: :one, else: :many
-          pairs = Enum.zip(fk.columns, fk.ref_columns)
-
-          %{
-            relation: target,
-            kind: kind,
-            cardinality: if(kind == :one, do: "one-to-one", else: "one-to-many"),
-            join_cond: {:direct, pairs},
-            via: nil,
-            embed_key: target_name,
-            constraint: fk.constraint,
-            hint_names: [fk.constraint, target_name | fk.columns],
-            rel_desc:
-              "#{fk.constraint} using #{source.name}(#{Enum.join(fk.ref_columns, ", ")}) and #{target.name}(#{Enum.join(fk.columns, ", ")})"
-          }
+          hint_names = o2m_hint_names(fk, target_name, fk_into?(fk, target))
+          referencing_candidate(fk, source, target, target_name, hint_names)
         end)
     end
+  end
+
+  # The one-to-many side of a self-relationship takes the referencing column as
+  # its only hint; any other pair of tables also takes the constraint and the
+  # referenced column.
+  defp o2m_hint_names(fk, _target_name, true), do: single_col(fk.columns)
+
+  defp o2m_hint_names(fk, target_name, false),
+    do: [fk.constraint, target_name | fk.columns] ++ single_col(fk.ref_columns)
+
+  # The same child-side relationships, reached WITHOUT naming the child table:
+  # `matchConstraint target` and `matchFKSingleCol target` (`Plan.hs`
+  # L708-L712) compare the target with the constraint name and with the
+  # relationship's own-side column whatever the cardinality, so from the
+  # REFERENCED table the target may be the constraint, or the column the
+  # foreign key points at — `/country?select=name,id(name)` embeds `capital`
+  # under the key `id` (case 11161). Both spellings are refused when the
+  # foreign table is a view (`not relFTableIsView`), never apply to a
+  # self-relationship (the self branch above) and, since a hint requires the
+  # target to be the table name, never combine with one.
+  defp referenced_side_candidates(source, target_name, relations) do
+    for {{schema, _name}, %Relation{kind: :table} = target} <- relations,
+        schema == source.schema,
+        target.name != source.name,
+        fk <- target.foreign_keys,
+        fk_into?(fk, source),
+        fk.constraint == target_name or fk.ref_columns == [target_name] do
+      referencing_candidate(fk, source, target, target_name, [])
+    end
+    |> Enum.sort_by(&{&1.relation.name, &1.constraint})
+  end
+
+  # The relationship from `source` to a `target` holding the foreign key `fk`
+  # that references it.
+  defp referencing_candidate(fk, source, target, embed_key, hint_names) do
+    kind = if fk.unique?, do: :one, else: :many
+
+    %{
+      relation: target,
+      kind: kind,
+      cardinality: if(kind == :one, do: "one-to-one", else: "one-to-many"),
+      join_cond: {:direct, Enum.zip(fk.columns, fk.ref_columns)},
+      via: nil,
+      embed_key: embed_key,
+      constraint: fk.constraint,
+      hint_names: hint_names,
+      rel_desc:
+        "#{fk.constraint} using #{source.name}(#{Enum.join(fk.ref_columns, ", ")}) and #{target.name}(#{Enum.join(fk.columns, ", ")})"
+    }
   end
 
   # Many-to-many: a junction J has an FK to source and an FK to target.

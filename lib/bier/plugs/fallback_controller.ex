@@ -14,6 +14,10 @@ defmodule Bier.Plugs.FallbackController do
 
   alias Bier.Plugs.Vary
 
+  # The response headers a connection starts with, before any plug of the
+  # router pipeline (CORS, the trace-header echo) or the controller touched it.
+  @pristine_resp_headers %Plug.Conn{}.resp_headers
+
   @impl Plug
   def init(config), do: config
 
@@ -372,6 +376,25 @@ defmodule Bier.Plugs.FallbackController do
     error(conn, 405, %{
       code: "PGRST117",
       message: "Unsupported HTTP method",
+      details: nil,
+      hint: nil
+    })
+  end
+
+  # ---- undecodable query string (500 PGRSTX00) -----------------------------
+  # Upstream does not *return* this error, it *throws* it: the strict UTF-8
+  # decode of a query parameter raises inside the handler (`Bier.QueryString`),
+  # and v16.6's `setOnExceptionResponse` renders the escaped exception as
+  # `InternalServerErr (WarpServerError ex)` through the ordinary
+  # `errorResponseFor` (App.hs `onWarpExceptionResponse`, PostgREST#5363) — so
+  # the envelope, `Proxy-Status` and `client-error-verbosity` handling are the
+  # usual ones. What differs is everything around it: the exception unwinds
+  # past the CORS and trace-header middlewares too, so the response carries
+  # none of what they (or the request's own handling so far) had added.
+  def call(conn, {:error, {:undecodable_query, byte}}) do
+    error(%{conn | resp_headers: @pristine_resp_headers}, 500, %{
+      code: "PGRSTX00",
+      message: Bier.QueryString.decode_error_message(byte),
       details: nil,
       hint: nil
     })

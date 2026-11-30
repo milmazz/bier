@@ -118,9 +118,21 @@ defmodule Bier.Plugs.ActionController do
   # a 401.
   defp dispatch_root(conn, config) do
     if conn.method in ["GET", "HEAD"] do
-      render_root(conn, config)
+      with :ok <- root_query_encoding(conn, config), do: render_root(conn, config)
     else
       {:error, :method_not_allowed}
+    end
+  end
+
+  # The root parses its query string like every other action, so an undecodable
+  # one is the same PGRSTX00 (see `Bier.QueryString`). Upstream authenticates
+  # before it parses; the root only authenticates while building the document,
+  # so a request that is about to fail here is authenticated first and a
+  # rejected token still outranks the decode failure.
+  defp root_query_encoding(conn, config) do
+    with {:error, _} = undecodable <- Bier.QueryString.validate(conn.query_string),
+         {:ok, _role} <- root_doc_role(conn, config) do
+      undecodable
     end
   end
 
@@ -341,6 +353,7 @@ defmodule Bier.Plugs.ActionController do
 
   defp dispatch_relation_info(conn, config, relations) do
     with {:ok, schema, _profile} <- resolve_profile(conn, config),
+         :ok <- relation_query_encoding(conn),
          {:ok, _relation} <- resolve_relation(conn, schema, relations) do
       respond_info(conn, @writeable_allow)
     end
@@ -350,8 +363,12 @@ defmodule Bier.Plugs.ActionController do
   # names one, and to the schema resource otherwise; OPTIONS follows that split.
   defp dispatch_schema_info(conn, config) do
     case config.db_root_spec do
-      nil -> respond_info(conn, @schema_info_allow)
-      fn_name -> dispatch_routine_info(conn, config, fn_name)
+      nil ->
+        with :ok <- Bier.QueryString.validate(conn.query_string),
+             do: respond_info(conn, @schema_info_allow)
+
+      fn_name ->
+        dispatch_routine_info(conn, config, fn_name)
     end
   end
 
@@ -375,6 +392,8 @@ defmodule Bier.Plugs.ActionController do
   defp dispatch_relation(conn, config, relations) do
     with {:ok, schema, content_profile} <- resolve_profile(conn, config),
          {:ok, conn} <- maybe_auth(conn, config, schema),
+         :ok <- relation_query_encoding(conn),
+         :ok <- strict_preferences(conn, config),
          conn = maybe_content_profile(conn, content_profile),
          :ok <- reject_openapi_media(conn),
          {:ok, relation} <- resolve_relation(conn, schema, relations) do
@@ -384,6 +403,54 @@ defmodule Bier.Plugs.ActionController do
       handle(conn.method, conn, config, relation)
     end
   end
+
+  # The query string is decoded where upstream's `QueryParams.parse` sits in
+  # `ApiRequest.userApiRequest`: once the path, schema and method have resolved
+  # to an action, before the plan stage looks the relation up — so an
+  # undecodable query string on an unknown relation is the PGRSTX00, not a 404
+  # (see `Bier.QueryString`). `getResource` and `getAction` run first upstream,
+  # so a path that is not a single segment (PGRST125) or a method no relation
+  # action exists for (PGRST117) is left for the checks below to reject.
+  @relation_methods ~w(GET HEAD POST PATCH PUT DELETE OPTIONS)
+
+  defp relation_query_encoding(%Plug.Conn{path_info: [_segment], method: method} = conn)
+       when method in @relation_methods,
+       do: Bier.QueryString.validate(conn.query_string)
+
+  defp relation_query_encoding(_conn), do: :ok
+
+  # The `handling=strict` guard (`Bier.Preferences.validate/1`) for a relation
+  # read or write. Since v16.5 upstream raises PGRST122 while the request is
+  # parsed (`ApiRequest.userApiRequest`), not while it is planned, which fixes
+  # its place on both sides:
+  #
+  #   * it runs BEFORE everything the plan stage decides — the relation lookup
+  #     and media negotiation — so a strict request with an invalid preference
+  #     against an unknown relation is the 400, not a 404 (cases 1585/1587);
+  #   * it runs AFTER the rest of the request parse: `QueryParams.parse`
+  #     (PGRST100), `getRanges` (PGRST103, PGRST114) and `getPayload` (PGRST102)
+  #     all precede it, so each of those errors outranks it (case 1588).
+  #
+  # The request is only parsed here when the guard is about to reject it — the
+  # one situation where the order of the two errors is observable; every other
+  # request parses once, in its handler, as before. Like the query-string
+  # decode above, it applies once `getResource`/`getAction` would have resolved
+  # a relation action: OPTIONS (an info action, which applies no preferences —
+  # case 1590) never reaches `dispatch_relation/3`, and a multi-segment path or
+  # an unsupported method is left for the checks below to reject.
+  @relation_db_methods ~w(GET HEAD POST PATCH PUT DELETE)
+
+  defp strict_preferences(%Plug.Conn{path_info: [_segment], method: method} = conn, config)
+       when method in @relation_db_methods do
+    with {:error, {:invalid_prefs, _details}} = invalid <- Bier.Preferences.validate(conn),
+         {:ok, plan} <- QueryParser.parse_request(conn.query_string),
+         {:ok, plan} <- Pagination.apply_window(plan, conn, config.db_max_rows),
+         :ok <- Mutation.validate_request(conn, plan) do
+      invalid
+    end
+  end
+
+  defp strict_preferences(_conn, _config), do: :ok
 
   # The `application/openapi+json` producer is only available at the root path
   # (the OpenAPI document). PostgREST answers 406 for an openapi Accept on any
