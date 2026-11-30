@@ -50,9 +50,14 @@ defmodule Bier.Rpc do
   `Bier.Plugs.ActionController`, does not.
   """
   def dispatch(conn, config, schema, fn_name) do
+    # The query string is decoded after the method resolved to an invocation
+    # (PGRST101 wins) and before the routine is looked up — where upstream's
+    # `QueryParams.parse` sits; see `Bier.QueryString`.
     with :ok <- check_method(conn),
+         :ok <- Bier.QueryString.validate(conn.query_string),
          {:ok, supplied} <- supplied_args(conn),
-         {:ok, prefs} <- Bier.Preferences.parse_read(conn) do
+         :ok <- strict_preferences(conn, config) do
+      prefs = Bier.Preferences.read(conn)
       functions = Bier.SchemaCache.functions(config.name)
       overloads = Map.get(functions, {schema, fn_name}, [])
 
@@ -73,6 +78,34 @@ defmodule Bier.Rpc do
            {:rpc_not_found, not_found(conn, schema, fn_name, supplied, overloads, functions)}}
       end
     end
+  end
+
+  # The `handling=strict` guard for a call (`Bier.Preferences.validate/1`).
+  # Since v16.5 upstream raises PGRST122 while the request is parsed
+  # (`ApiRequest.userApiRequest`), so it precedes the routine lookup — a strict
+  # request with an invalid preference to an unknown function is the 400, not a
+  # PGRST202 (case 1586) — and follows the rest of the request parse: the
+  # payload (`supplied_args/1`, above), `QueryParams.parse` and `getRanges`.
+  #
+  # Which query parameters are arguments is only known once the routine is
+  # resolved, so the parse that must outrank the guard is limited to the
+  # reserved parameters, whose meaning no routine can change. It only runs when
+  # the guard is about to reject the request — the one situation where the
+  # order of the two errors is observable; `parse_plan/3` still parses the
+  # whole query string for every request that gets past the guard.
+  defp strict_preferences(conn, config) do
+    with {:error, {:invalid_prefs, _details}} = invalid <- Bier.Preferences.validate(conn),
+         {:ok, plan} <- QueryParser.parse_request(reserved_query(conn)),
+         {:ok, _plan} <- Pagination.apply_window(plan, conn, config.db_max_rows) do
+      invalid
+    end
+  end
+
+  defp reserved_query(conn) do
+    conn.query_string
+    |> URI.query_decoder()
+    |> Enum.filter(fn {k, _v} -> k in @reserved end)
+    |> URI.encode_query()
   end
 
   # PGRST128: `max-affected` caps how many rows a statement may affect, which is
@@ -107,15 +140,18 @@ defmodule Bier.Rpc do
     functions = Bier.SchemaCache.functions(config.name)
     overloads = Map.get(functions, {schema, fn_name}, [])
 
-    with {:ok, supplied} <- supplied_args(conn),
-         {:ok, prefs} <- Bier.Preferences.parse_read(conn) do
+    with :ok <- Bier.QueryString.validate(conn.query_string),
+         {:ok, supplied} <- supplied_args(conn) do
       case resolve_overload(overloads, supplied) do
         {:ok, fn_def, _args} ->
           # `failMaxAffectedRpcReturnsSingle` lives inside `callReadPlan`, which
           # `ActRoutineInfo`'s `InvRead True` invocation traverses too — so the
           # OPTIONS path rejects the same combination a GET would, rather than
-          # answering `Allow` for a request the invocation would refuse.
-          with :ok <- check_max_affected(prefs, fn_def), do: {:ok, fn_def}
+          # answering `Allow` for a request the invocation would refuse. The
+          # `handling=strict` guard is another matter: since v16.5 it sits in
+          # `userApiRequest`, whose info actions "don't apply preferences", so
+          # an invalid preference is not judged here (cf. case 1590).
+          with :ok <- check_max_affected(Bier.Preferences.read(conn), fn_def), do: {:ok, fn_def}
 
         :error ->
           {:error,

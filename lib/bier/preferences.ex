@@ -1,7 +1,9 @@
 defmodule Bier.Preferences do
   @moduledoc """
   Parsing and validation of the `Prefer` request header for the **read** path
-  (the write path's `Prefer` handling lives in `Bier.Mutation`).
+  (the write path's `Prefer` handling lives in `Bier.Mutation`). The
+  `handling=strict` guard, `validate/1`, is the exception: it is one rule for
+  every database action, reads, writes and calls alike.
 
   Mirrors PostgREST v16.0's `ApiRequest.Preferences` semantics:
 
@@ -14,7 +16,8 @@ defmodule Bier.Preferences do
       not merely ignored;
     * `handling=strict` rejects the whole request (400 `PGRST122`) when ANY
       supplied preference is invalid. The error `details` lists the offending
-      tokens verbatim, comma-separated;
+      tokens verbatim, comma-separated. The root read and the OPTIONS (info)
+      requests are exempt — they do not apply preferences;
     * `handling=lenient` (or no handling) silently ignores invalid preferences;
     * `timezone=<value>` is **never** an invalid preference. v16.0 dropped the
       `pg_timezone_names` membership test that v14.12 applied
@@ -111,17 +114,49 @@ defmodule Bier.Preferences do
     do: Plug.Conn.put_resp_header(conn, "preference-applied", Enum.join(tokens, ", "))
 
   @doc """
-  Parse the connection's `Prefer` header for a read.
+  Parse the connection's `Prefer` header for a read: `validate/1`, then `read/1`.
 
-  Returns:
+  Returns `{:ok, prefs}` (see `read/1`) or the `{:error, {:invalid_prefs, _}}`
+  of `validate/1`.
+  """
+  def parse_read(conn) do
+    with :ok <- validate(conn), do: {:ok, read(conn)}
+  end
 
-    * `{:ok, %{timezone: tz | nil, handling: :strict | :lenient | nil,
-      max_affected: integer | nil, applied: [token]}}` — the timezone to hand to
-      PostgreSQL (nil when none was requested), the `handling` and
-      `max-affected` preferences the caller may need to enforce, and the tokens
-      to echo in `Preference-Applied`.
-    * `{:error, {:invalid_prefs, details}}` — `handling=strict` with one or more
-      invalid preferences; `details` is the `"Invalid preferences: a, b"` string.
+  @doc """
+  The `handling=strict` guard: `{:error, {:invalid_prefs, details}}` when the
+  request asks for strict handling and carries one or more invalid preferences
+  (`details` is the `"Invalid preferences: a, b"` string), `:ok` otherwise.
+
+  Since v16.5 upstream decides this once, while the request is *parsed*
+  (`ApiRequest.userApiRequest`, PostgREST 962b26dc), rather than in each plan
+  builder — so callers place it after the query string, ranges and payload have
+  parsed and before anything the plan stage decides (relation or routine
+  lookup, media negotiation). It covers every database action except the root
+  read; the info (OPTIONS) actions do not apply preferences at all and never
+  call it.
+  """
+  @spec validate(Plug.Conn.t()) :: :ok | {:error, {:invalid_prefs, String.t()}}
+  def validate(conn) do
+    tokens = tokens(conn)
+
+    case invalid_tokens(tokens) do
+      [_ | _] = invalid ->
+        if handling(tokens) == :strict,
+          do: {:error, {:invalid_prefs, "Invalid preferences: " <> Enum.join(invalid, ", ")}},
+          else: :ok
+
+      [] ->
+        :ok
+    end
+  end
+
+  @doc """
+  The preferences a read applies, without judging the invalid ones:
+  `%{timezone: tz | nil, handling: :strict | :lenient | nil, max_affected:
+  integer | nil, applied: [token]}` — the timezone to hand to PostgreSQL (nil
+  when none was requested), the `handling` and `max-affected` preferences the
+  caller may need to enforce, and the tokens to echo in `Preference-Applied`.
 
   `handling`/`max_affected` are reported but not echoed here beyond
   `handling=`: `max-affected` constrains how many rows a statement may affect,
@@ -129,24 +164,18 @@ defmodule Bier.Preferences do
   enforce it (`Bier.Rpc` rejects it outright on a routine that cannot return a
   set, `Bier.Mutation` counts the affected rows).
   """
-  def parse_read(conn) do
+  @spec read(Plug.Conn.t()) :: map()
+  def read(conn) do
     tokens = tokens(conn)
     handling = handling(tokens)
-    invalid = invalid_tokens(tokens)
+    timezone = timezone_value(tokens)
 
-    if handling == :strict and invalid != [] do
-      {:error, {:invalid_prefs, "Invalid preferences: " <> Enum.join(invalid, ", ")}}
-    else
-      timezone = timezone_value(tokens)
-
-      {:ok,
-       %{
-         timezone: timezone,
-         handling: handling,
-         max_affected: max_affected_value(tokens),
-         applied: applied_tokens(count_token(tokens), handling, timezone)
-       }}
-    end
+    %{
+      timezone: timezone,
+      handling: handling,
+      max_affected: max_affected_value(tokens),
+      applied: applied_tokens(count_token(tokens), handling, timezone)
+    }
   end
 
   defp handling(tokens) do

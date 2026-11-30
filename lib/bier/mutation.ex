@@ -56,6 +56,27 @@ defmodule Bier.Mutation do
     end
   end
 
+  @doc """
+  The request-level checks of a relation request that do not need the relation:
+  `:ok`, or the error the request fails with before its preferences are judged.
+
+  Upstream runs these in `ApiRequest.userApiRequest`, ahead of the
+  `handling=strict` guard (`Bier.Preferences.validate/1`): `getRanges` refuses a
+  PUT carrying `limit`/`offset` (PGRST114) and `getPayload` parses the body of
+  every mutation but a DELETE (PGRST102). A read has neither. `plan` is the
+  parsed query string — the payload's shape rules depend on `?columns=`.
+  """
+  @spec validate_request(Plug.Conn.t(), map()) :: :ok | {:error, term()}
+  def validate_request(%Plug.Conn{method: "PUT"}, plan) when plan.has_limit or plan.has_offset,
+    do: {:error, :put_limit_offset}
+
+  def validate_request(%Plug.Conn{method: method} = conn, plan)
+      when method in ["POST", "PATCH", "PUT"] do
+    with {:ok, _rows} <- parse_body(conn, plan), do: :ok
+  end
+
+  def validate_request(_conn, _plan), do: :ok
+
   # ---- INSERT --------------------------------------------------------------
 
   defp insert(conn, config, relation, media) do
