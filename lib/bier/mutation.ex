@@ -641,7 +641,6 @@ defmodule Bier.Mutation do
     %{count: count, meta: meta, existed: existed, guc: guc} = outcome
 
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_insert_location(write.relation, pref, count, meta, guc)
     |> put_resp_header("content-range", "*/#{total_part(pref, count)}")
     |> put_pref_applied(pref)
@@ -652,7 +651,6 @@ defmodule Bier.Mutation do
     %{count: count, guc: guc} = outcome
 
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-range", update_range(count, pref))
     |> put_pref_applied(pref)
     |> finish(write, outcome, Bier.Guc.status(guc, full_or_204(pref, 200)), :full_only)
@@ -662,7 +660,6 @@ defmodule Bier.Mutation do
     %{count: count, guc: guc} = outcome
 
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-range", "*/#{total_part(pref, count)}")
     |> put_pref_applied(pref)
     |> finish(write, outcome, Bier.Guc.status(guc, full_or_204(pref, 200)), :full_only)
@@ -673,7 +670,6 @@ defmodule Bier.Mutation do
     full_status = if existed, do: 200, else: 201
 
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_pref_applied(pref)
     |> finish(write, outcome, Bier.Guc.status(guc, full_or_204(pref, full_status)), :full_only)
   end
@@ -682,6 +678,10 @@ defmodule Bier.Mutation do
   # and adds Content-Type + Content-Length; every other representation sends an
   # empty body. `content_length` says whether the EMPTY arms still carry
   # `Content-Length: 0` — only `MutationCreate` does.
+  #
+  # Whatever a trigger left in `response.headers` goes on last, so that a header
+  # it set replaces the response's own of that name (`addHeadersIfNotIncluded`,
+  # `Response.hs`), as it does for a call.
   defp finish(conn, %Write{pref: %{return: :representation}} = write, outcome, status, _cl) do
     columns = ActionController.csv_columns(write.plan, write.relation)
 
@@ -690,6 +690,7 @@ defmodule Bier.Mutation do
         conn
         |> put_resp_header("content-type", MediaType.content_type(write.media))
         |> put_resp_header("content-length", Integer.to_string(:erlang.iolist_size(payload)))
+        |> Bier.Guc.put_headers(outcome.guc)
         |> send_resp(status, payload)
 
       {:error, _} = err ->
@@ -697,13 +698,15 @@ defmodule Bier.Mutation do
     end
   end
 
-  defp finish(conn, _write, _outcome, status, :always) do
+  defp finish(conn, _write, outcome, status, :always) do
     conn
     |> put_resp_header("content-length", "0")
+    |> Bier.Guc.put_headers(outcome.guc)
     |> send_resp(status, "")
   end
 
-  defp finish(conn, _write, _outcome, status, :full_only), do: send_resp(conn, status, "")
+  defp finish(conn, _write, outcome, status, :full_only),
+    do: conn |> Bier.Guc.put_headers(outcome.guc) |> send_resp(status, "")
 
   # `MutationCreate` degrades to 200 in exactly ONE case: a merge-duplicates
   # upsert that inserted nothing. `isInsertIfGTZero` tests

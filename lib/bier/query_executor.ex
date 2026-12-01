@@ -494,12 +494,20 @@ defmodule Bier.QueryExecutor do
           Bier.ServerTiming.measure(:transaction, fn ->
             Bier.RequestLog.record(sql)
 
-            statement_in_context(conn, {sql, params}, auth, context, fn _db, result ->
+            statement_in_context(conn, {sql, params}, auth, context, fn db, result ->
               # planned/estimated counts are not needed by the RPC pagination
               # cases; exact reuses the window count, which (with a non-empty
               # window) is the full count. Empty RPC windows are not exercised.
               outcome = function_result(result, count_mode)
-              with :ok <- check.(outcome.body), do: {:ok, outcome}
+
+              # The routine's `response.headers` / `response.status` are
+              # transaction-local, so they are read here, before it ends. A
+              # call returning SETOF relation used not to read them at all,
+              # unlike every other kind of call (#183).
+              with :ok <- check.(outcome.body),
+                   {:ok, guc} <- Bier.Guc.read(db, Keyword.get(opts, :statement_cache, false)) do
+                {:ok, Map.put(outcome, :guc, guc)}
+              end
             end)
           end)
 

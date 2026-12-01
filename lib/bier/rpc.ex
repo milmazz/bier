@@ -480,9 +480,7 @@ defmodule Bier.Rpc do
     {arg_sql, params} = build_call_args(args)
     sql = to_sql.("#{qfn(fn_def)}(#{arg_sql})")
 
-    with {:ok, result, _guc} <- exec(pool, conn, fn_def, sql, params) do
-      {:ok, result}
-    end
+    exec(pool, conn, fn_def, sql, params)
   end
 
   # void -> 204, no body, no Content-Type. response.headers / response.status
@@ -670,7 +668,8 @@ defmodule Bier.Rpc do
 
         Response.render(conn, body, count, plan, count_mode, media,
           columns: columns,
-          rows: read[:rows]
+          rows: read[:rows],
+          guc: read[:guc]
         )
 
       other ->
@@ -815,16 +814,15 @@ defmodule Bier.Rpc do
     count_mode = Pagination.call_count_mode(conn)
     count = if count_mode == :none, do: 0, else: Response.row_count(body)
 
-    conn = Bier.Guc.put_headers(conn, guc)
-    Response.render(conn, body, count, %{offset: 0}, count_mode, media, [])
+    Response.render(conn, body, count, %{offset: 0}, count_mode, media, guc: guc)
   end
 
   # scalar / composite render as a single value/object. A singular Accept on a
   # scalar still returns the bare value (the scalar is the single object).
   defp render_result(conn, _fn_def, body, %MediaType{symbol: :octet}, guc) do
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-type", "application/octet-stream")
+    |> Bier.Guc.put_headers(guc)
     |> send_resp(Bier.Guc.status(guc, 200), octet_body(body))
   end
 
@@ -848,11 +846,14 @@ defmodule Bier.Rpc do
     count_mode = Pagination.call_count_mode(conn)
     out = body_for(conn, body)
 
+    # The function's headers go on last: one it set replaces the response's own
+    # of that name, `Content-Type` included (`addHeadersIfNotIncluded`,
+    # `Response.hs`). They used to go on first, and lose (#183).
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-type", MediaType.content_type(media))
     |> maybe_scalar_content_range(count_mode)
     |> put_resp_header("content-length", Integer.to_string(byte_size(out)))
+    |> Bier.Guc.put_headers(guc)
     |> send_resp(Bier.Guc.status(guc, 200), out)
   end
 

@@ -963,8 +963,16 @@ for an authenticated one; calling a `VOLATILE` function via `GET`/`HEAD`
 (`25006`, read-only transaction) returns 405.
 
 A function can pick the status itself by raising with a SQLSTATE of the form
-`PT<nnn>` (`RAISE sqlstate 'PT402' USING message = …`), and can set response
-headers through the `response.headers` setting. A status that is not one of the
+`PT<nnn>` (`RAISE sqlstate 'PT402' USING message = …`), or by setting
+`response.status` for a response that is not an error, and can set response
+headers through the `response.headers` setting
+(`set_config('response.headers', '[{"Cache-Control": "no-store"}]', true)`).
+Both apply to every kind of call — a scalar, a set of rows, a set of a table's
+rows, a custom media handler — and to a write, where a trigger sets them. A
+header set this way replaces the response's own of the same name,
+`Content-Type` included: a function returning the `*/*` domain serves HTML by
+setting `Content-Type: text/html`, and is `application/octet-stream` when it
+sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token
 Expired"}` — or the response cannot be written. A `response.headers` value

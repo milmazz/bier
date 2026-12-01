@@ -302,7 +302,8 @@ Bier.start_link(
 ```
 
 Now any request whose token carries `"drinker": "banned_bob"` is rejected
-before it can read or write anything — even a plain `GET /beers`:
+before it can read or write anything — even a plain `GET /beers`, or `GET /`
+for the OpenAPI description:
 
 ```http
 HTTP/1.1 403 Forbidden

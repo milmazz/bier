@@ -133,7 +133,7 @@ defmodule Bier.Plugs.ActionController do
   # rejected token still outranks the decode failure.
   defp root_query_encoding(conn, config) do
     with {:error, _} = undecodable <- Bier.QueryString.validate(conn.query_string),
-         {:ok, _role} <- root_doc_role(conn, config) do
+         {:ok, _context} <- root_doc_auth(conn, config) do
       undecodable
     end
   end
@@ -176,7 +176,8 @@ defmodule Bier.Plugs.ActionController do
   end
 
   defp generated_root_doc(conn, config) do
-    with {:ok, role} <- root_doc_role(conn, config) do
+    with {:ok, context} <- root_doc_auth(conn, config),
+         {:ok, role} <- root_doc_role(context, config) do
       doc = build_openapi_document(config, role)
       root_doc_body(conn, Bier.json_library().encode!(doc))
     end
@@ -188,15 +189,40 @@ defmodule Bier.Plugs.ActionController do
     error in Postgrex.Error -> {:error, error}
   end
 
-  # The document is filtered by the request's role when auth is configured
-  # (a JWT verification failure short-circuits with the error envelope);
-  # otherwise there is no role to filter by, so `nil` yields the full document.
-  defp root_doc_role(conn, config) do
-    if Bier.Auth.applicable?(config) do
-      with {:ok, context} <- Bier.Auth.resolve(conn, config), do: {:ok, context.role}
-    else
-      {:ok, nil}
-    end
+  # The request's auth context when auth is configured (a JWT verification
+  # failure short-circuits with the error envelope); `nil` otherwise.
+  defp root_doc_auth(conn, config) do
+    if Bier.Auth.applicable?(config),
+      do: Bier.Auth.resolve(conn, config),
+      else: {:ok, nil}
+  end
+
+  # The role the document is filtered by. With no auth there is none, and
+  # `nil` yields the full document.
+  #
+  # With a `db-pre-request` hook, the document is built the way every other
+  # answer is: after the hook has run in the request's context (`mainTx` runs
+  # `mqPreReq` for every `Db` plan, the root's `InspectPlan` included). So a
+  # request the hook refuses gets the hook's error, not a description of the
+  # API, and the role is whatever the hook left — it may switch it
+  # (`SET LOCAL ROLE`), and upstream reads the accessible tables as that role.
+  # The hook used not to run here at all (#183). Without one there is nothing
+  # to run, and the token's role is the request's.
+  defp root_doc_role(nil, _config), do: {:ok, nil}
+  defp root_doc_role(context, %{db_pre_request: nil}), do: {:ok, context.role}
+
+  defp root_doc_role(context, config) do
+    result =
+      Bier.ServerTiming.measure(:transaction, fn ->
+        QueryExecutor.query_in_context(
+          Registry.via(config.name, Postgrex),
+          "SELECT current_user::text",
+          [],
+          {context, config}
+        )
+      end)
+
+    with {:ok, %Postgrex.Result{rows: [[role]]}} <- result, do: {:ok, role}
   end
 
   # GET / returns the body with its byte length; HEAD / returns no body and no
