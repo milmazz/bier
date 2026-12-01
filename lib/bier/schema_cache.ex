@@ -119,9 +119,17 @@ defmodule Bier.SchemaCache do
   @spec postgis?(Bier.name()) :: boolean()
   def postgis?(name), do: get(name).postgis
 
-  @doc "Whether a non-empty snapshot has been loaded for `name`."
+  @doc """
+  Whether an introspection has completed for `name`.
+
+  Read from the snapshot's `generation`, which `load!/4` stamps on every
+  successful load — not from what the load found. The exposed schemas may
+  legitimately hold no table or view (an RPC-only API, a fresh database before
+  its migrations); such an instance serves `/rpc/*`, and is as loaded as any
+  other.
+  """
   @spec loaded?(Bier.name()) :: boolean()
-  def loaded?(name), do: map_size(relations(name)) > 0
+  def loaded?(name), do: get(name).generation != nil
 
   @doc """
   Re-runs the database introspection for the **running** instance `name` and

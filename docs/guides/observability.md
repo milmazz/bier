@@ -173,8 +173,10 @@ never collide with table names — exposing:
 * `GET /live` — `200` whenever the instance's process is up (pure liveness,
   no dependency checks).
 * `GET /ready` — `200` when `Bier.Health.ready?/1` holds, `503` otherwise.
-  Ready means: the schema cache is populated **and** the database answers a
-  trivial query (`SELECT 1`). The schema-cache check runs first and
+  Ready means: the schema cache has been loaded **and** the database answers
+  a trivial query (`SELECT 1`). "Loaded" is that an introspection completed,
+  whatever it found — an instance whose exposed schemas hold only functions,
+  or no objects at all yet, is ready. The schema-cache check runs first and
   short-circuits, so an instance with no cache yet reports `503` without
   touching the connection pool.
 * `GET /ready/wal` — the WAL change feed on its own
