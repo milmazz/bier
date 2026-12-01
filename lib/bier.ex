@@ -679,6 +679,7 @@ defmodule Bier do
   @impl Supervisor
   def init(%Bier.Config{name: name} = conf) do
     warn_deprecated_role_claim_key(conf)
+    warn_no_auth(conf)
 
     children =
       [
@@ -726,6 +727,27 @@ defmodule Bier do
       lines -> Logger.warning(Enum.join(lines, "\n"))
     end
   end
+
+  # With neither a JWT secret nor an anonymous role — the defaults — no auth
+  # context is applied at all (`Bier.Auth.applicable?/1`). That mode is
+  # deliberate and has its uses (a trusted network, the role being the whole
+  # policy), but it is also what a forgotten setting looks like, and nothing a
+  # request returns gives it away: a token is accepted because it is never
+  # looked at. So it is said once, at boot.
+  defp warn_no_auth(%Bier.Config{} = conf) do
+    if not Bier.Auth.applicable?(conf) do
+      Logger.warning(
+        "Bier instance #{inspect(conf.name)} has no authentication configured: neither " <>
+          "jwt_secret nor db_anon_role is set. Every request runs as the connecting role" <>
+          "#{connecting_role(conf)}, a presented token is ignored rather than verified, and " <>
+          "db_pre_request does not run. Set jwt_secret and/or db_anon_role to have requests " <>
+          "switch roles."
+      )
+    end
+  end
+
+  defp connecting_role(%Bier.Config{username: nil}), do: ""
+  defp connecting_role(%Bier.Config{username: username}), do: " (#{inspect(username)})"
 
   # When `db_channel_enabled` (the default, matching PostgREST), run the
   # LISTEN/NOTIFY schema-cache listener. Started after HttpServerStarter so

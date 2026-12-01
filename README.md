@@ -71,6 +71,29 @@ children = [
 Supervisor.start_link(children, strategy: :one_for_one)
 ```
 
+Two things about that example are worth knowing before it goes anywhere
+near a network:
+
+- **PostgreSQL has to be reachable when the instance starts.**
+  `Bier.start_link/1` returns once the instance is serving: it has validated
+  the options, connected, introspected the exposed schemas and bound the port.
+  If the database cannot be reached, or the port cannot be bound, the child
+  fails to start — and with it, under a default supervisor, the application
+  that lists it. Bier does not keep retrying in the background, so start it
+  after the database is up (or let your orchestrator restart the application).
+  Once it is running, a database outage does not take the instance down:
+  requests fail while it lasts and the pool reconnects by itself.
+- **Authentication is off until you configure it.** With neither `jwt_secret`
+  nor `db_anon_role` set, as above, Bier applies no auth context at all: every
+  request runs as the role the pool connected with (`postgres` here), an
+  `Authorization` header is ignored rather than verified, `db_pre_request`
+  does not run, and the listener binds every IPv4 interface. Bier logs a
+  warning at boot when an instance starts this way. For anything other people
+  can reach, connect as a low-privilege role and set `db_anon_role` and/or
+  `jwt_secret`, so that each request switches to the role it is entitled to —
+  the [Authentication tutorial](docs/tutorials/authentication.md) walks
+  through it.
+
 Once it is up, the database is reachable over HTTP, e.g.:
 
 ```sh

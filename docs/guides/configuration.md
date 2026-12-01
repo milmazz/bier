@@ -210,6 +210,20 @@ run to completion. `db_pool_max_idletime` maps onto DBConnection's
 defers to the driver default; the standalone/CLI surface instead defaults this
 key to `30` when it is not overridden.
 
+**PostgreSQL has to be reachable at boot.** `Bier.start_link/1` loads the
+schema cache before it returns, so with the database down, still starting, or
+refusing the credentials, it fails: the instance supervisor does not start,
+and neither — unless its supervisor is told to tolerate that — does the
+application that lists `{Bier, …}` as a child. There is no background retry
+and no "serve 503 until the database appears" mode; order the startup (or
+rely on the orchestrator restarting the application) instead. The failure is
+logged as `PGRST002` (see the [Observability guide](observability.md)), whose
+message ends in PostgREST's "Retrying." even though Bier does not. The
+standalone server fails the same way, with the reason on stderr and a
+non-zero exit status. Only boot is fail-fast: a running instance survives a database
+outage — requests fail while it lasts, the pool and the `LISTEN` connections
+reconnect on their own, and `/ready` reports `503` in the meantime.
+
 `ssl` decides whether, and how, Bier's database connections — the pool, the
 `LISTEN` connections and the replication connection — use TLS:
 
@@ -384,6 +398,23 @@ See [Schema-cache reload](#schema-cache-reload) below.
 | `jwt_secret_is_base64` | `boolean` | `false` | `PGRST_JWT_SECRET_IS_BASE64` (alias `secret-is-base64` / `PGRST_SECRET_IS_BASE64`) |
 | `jwt_role_claim_key` | `string` | `"$.role"` | `PGRST_JWT_ROLE_CLAIM_KEY` (alias `role-claim-key` / `PGRST_ROLE_CLAIM_KEY`) |
 | `jwt_cache_max_entries` | `integer` | `1000` | `PGRST_JWT_CACHE_MAX_ENTRIES` |
+
+> #### With neither `jwt_secret` nor `db_anon_role`, there is no authentication {: .warning}
+>
+> Both default to `nil`, and an instance left that way applies no auth
+> context at all (`Bier.Auth.applicable?/1`): every request runs as the role
+> the pool connected with, with that role's full privileges; an
+> `Authorization` header is ignored — not verified, not rejected;
+> `db_pre_request` never runs, since it runs inside the auth context; and no
+> `request.*` setting is populated. The listener meanwhile binds every IPv4
+> interface by default (`server_host`). This is a supported mode — a trusted
+> network, or a connecting role that is itself the whole policy — but it is
+> also exactly what a forgotten setting looks like, so Bier logs a warning
+> when an instance boots in it. Setting either option switches the auth
+> context on for every exposed schema: with `db_anon_role`, requests without
+> a token run as that role; with `jwt_secret`, a token's role claim selects
+> the role, and without `db_anon_role` a request that carries no token is
+> answered `401`.
 
 Bier verifies both symmetric and asymmetric JWTs through `:jose`
 (`Bier.JWT`): HS256/384/512 (HMAC) as well as RS256/384/512, ES256/384/512,

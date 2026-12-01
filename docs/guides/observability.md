@@ -270,7 +270,12 @@ JSON diagnostics, mirroring PostgREST's stderr behavior:
 * **PGRST002** — `"Could not query the database for the schema cache.
   Retrying."` — schema-cache introspection failed, on boot or on reload
   (logged from `Bier.SchemaCache.load!/3`, which then re-raises so the
-  caller's own failure handling still runs).
+  caller's own failure handling still runs). The text is PostgREST's, word
+  for word; Bier itself schedules no retry. A load that fails at boot fails
+  `Bier.start_link/1` (see
+  [Postgres connection & pool](configuration.md#postgres-connection-pool)),
+  and a reload that fails keeps the previous snapshot serving until the next
+  reload signal.
 
 Each is a single `Logger.error/2` call whose *message* is the JSON envelope
 `{code, message, details, hint}` — `details` is the underlying exception
