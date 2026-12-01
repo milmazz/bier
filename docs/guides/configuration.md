@@ -236,6 +236,10 @@ multi-schema profile routing, per-schema row caps, and safe-update emulation —
 they have no `PGRST_*` counterpart and cannot be set from the standalone
 binary.
 
+`db_max_rows` caps the rows of a read at every level: the top-level resource
+and each embedded resource, however deeply nested (PostgREST's `db-max-rows`).
+It does not bound the representation a write returns.
+
 `db_extra_search_path` is applied in two places. Every pooled connection
 starts with `search_path` set to the configured extras, so schemas listed here
 resolve unqualified even on instances with no auth configured. When auth *is*

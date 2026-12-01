@@ -408,7 +408,7 @@ defmodule Bier.Embed do
     %{relation: target, kind: kind, join_cond: join} = rel
 
     depth = state.embed_depth + 1
-    child_alias = from_alias(target, rel, depth)
+    child_alias = target |> from_alias(rel, depth) |> inner_alias(src_alias)
     out_name = e.alias || rel.embed_key
 
     # PostgREST's `relAggAlias` (`Plan.hs` L541):
@@ -445,6 +445,12 @@ defmodule Bier.Embed do
     {own_order, deeper_orders} = pop_embed_orders(state.embed_orders, segments)
     {own_limit, deeper_limits} = pop_embed_paged(state.embed_limits, segments)
     {own_offset, deeper_offsets} = pop_embed_paged(state.embed_offsets, segments)
+
+    # `db-max-rows` bounds every node of the read tree, not only its root:
+    # `treeRestrictRange` maps `nodeRestrictRange maxRows` over the whole
+    # `ReadPlanTree` (`Plan.hs` L563-L568). `state.max_rows` is nil where it does
+    # not apply — unconfigured, or the representation a write returns (#179).
+    own_limit = restrict_limit(own_limit, state.max_rows)
 
     # Descend into the child scope (the embed's own relation + the embed-keyed
     # orders/limits/offsets routed deeper), then restore the parent scope —
@@ -610,6 +616,20 @@ defmodule Bier.Embed do
   # the bare table and the message names it unaliased (case 1534).
   defp from_alias(target, %{via: {_jrel, _}}, _depth), do: target.name
   defp from_alias(target, _rel, depth), do: "#{target.name}_#{depth}"
+
+  # An embed's subquery correlates its own alias with the alias of the row it
+  # hangs off, so the two must differ — and they need not: an embed of `items`
+  # at depth 1 is `items_1`, which is also a perfectly good name for the root
+  # relation, and then `"items_1"."id" = "items_1"."item_id"` compares the
+  # embedded table with itself. Upstream never meets this because it refers to
+  # the root by its schema-qualified name rather than by an alias. On a clash
+  # the embed's alias grows a trailing underscore; `<alias>_j`, the name
+  # `from_clause/4` gives a junction, is kept clear of the outer alias too
+  # (#179).
+  defp inner_alias(candidate, outer) when candidate == outer or candidate <> "_j" == outer,
+    do: inner_alias(candidate <> "_", outer)
+
+  defp inner_alias(candidate, _outer), do: candidate
 
   # Embed internals go through jsonb (to_jsonb / json_agg(to_jsonb(…))):
   # PostgREST renders embedded objects jsonb-style — `": "` spacing and jsonb
@@ -899,19 +919,26 @@ defmodule Bier.Embed do
     %{node | children: Enum.map(children, &rewrite_null_node(&1, select, embed_filters))}
   end
 
-  defp rewrite_null_node(%{column: col, json_path: []} = f, select, embed_filters) do
-    case find_embed_node(select, col) do
-      nil ->
-        f
+  # Only `is.null`, negated or not, is a test on the embed: upstream matches
+  # `OpExpr b (Is IsNull)` and leaves every other filter alone (`_ -> Right
+  # flt`, `Plan.hs` L1036-L1038) — a filter on a COLUMN of that name. That
+  # matters whenever the embed is named by its foreign key column
+  # (`select=client_id(*)&client_id=eq.1`), where treating the filter as a null
+  # test silently answered the wrong rows, and it is what makes `rel=eq.5` the
+  # `42703` it is upstream instead of a quiet `rel=is.null` (#179).
+  defp rewrite_null_node(%{column: col, json_path: [], op: "is"} = f, select, embed_filters) do
+    with true <- String.downcase(f.value) == "null",
+         %{} = e <- find_embed_node(select, col) do
+      {own, deeper} = pop_embed_filters(embed_filters, [e.alias || e.target])
 
-      e ->
-        {own, deeper} = pop_embed_filters(embed_filters, [e.alias || e.target])
-
-        %{
-          embed_null: e,
-          present?: embed_presence?(f),
-          filters: rewrite_null_embed_filters(own, e.select, deeper)
-        }
+      %{
+        embed_null: e,
+        # `is.null` keeps the rows with no related row, `not.is.null` the rest.
+        present?: f.negate,
+        filters: rewrite_null_embed_filters(own, e.select, deeper)
+      }
+    else
+      _ -> f
     end
   end
 
@@ -933,7 +960,9 @@ defmodule Bier.Embed do
 
     seq = state.embed_seq + 1
     state = %{state | embed_seq: seq}
-    child_alias = "#{embed_alias(target.name, e.alias)}_n#{seq}"
+
+    child_alias =
+      inner_alias("#{embed_alias(target.name, e.alias)}_n#{seq}", state.alias_name)
 
     join_sql = render_join(join, child_alias, state.alias_name)
     from = from_clause(target, child_alias, rel, state.alias_name)
@@ -952,13 +981,6 @@ defmodule Bier.Embed do
     {if(present?, do: "#{count_sql} > 0", else: "#{count_sql} = 0"), state}
   end
 
-  # Whether the null-filter asks for a present related row (semi-join). Base
-  # `is.not_null` means present; `is.null` means absent; a `not.` prefix inverts.
-  defp embed_presence?(%{value: value, negate: negate}) do
-    base_present = String.downcase(value) == "not_null"
-    base_present != negate
-  end
-
   defp find_embed_node(select, name) do
     Enum.find(select, fn
       %{kind: :embed} = e -> e.alias == name or e.target == name
@@ -971,7 +993,7 @@ defmodule Bier.Embed do
 
     seq = state.embed_seq + 1
     state = %{state | embed_seq: seq}
-    child_alias = "#{embed_alias(target.name, e.alias)}_x#{seq}"
+    child_alias = inner_alias("#{embed_alias(target.name, e.alias)}_x#{seq}", src_alias)
 
     join_sql = render_join(join, child_alias, src_alias)
 
@@ -1096,7 +1118,7 @@ defmodule Bier.Embed do
 
   defp correlated_order_term(term, rel, al, state, qe) do
     %{relation: target, join_cond: join} = rel
-    child_alias = "#{target.name}_o#{state.embed_seq + 1}"
+    child_alias = inner_alias("#{target.name}_o#{state.embed_seq + 1}", al)
     state = %{state | embed_seq: state.embed_seq + 1}
 
     join_sql = render_join(join, child_alias, al)
@@ -1222,11 +1244,18 @@ defmodule Bier.Embed do
   # embed target may be named by the referenced relation, the FK constraint name
   # (1122), or the FK column name (1123); in the latter two the embed key is the
   # name the client used.
+  #
+  # A foreign key whose target is not in the schema cache — it references a
+  # table of a schema that is not exposed, `api.profiles.user_id ->
+  # auth.users` — is not a relationship at all: `findRel` looks relationships
+  # up under `(origin, schema)`, the schema being the FOREIGN table's
+  # (`Plan.hs` L733, `relsToMap`), so upstream answers PGRST200. It used to
+  # reach the SQL builder with no relation and crash there (#179).
   defp m2o_candidates(source, target_name, relations) do
     source.foreign_keys
-    |> Enum.filter(&m2o_target?(&1, source, target_name))
+    |> Enum.filter(&(m2o_target?(&1, source, target_name) and cached?(&1, relations)))
     |> Enum.map(fn fk ->
-      target = Map.get(relations, {fk.ref_schema, fk.ref_relation})
+      target = Map.fetch!(relations, {fk.ref_schema, fk.ref_relation})
       pairs = Enum.zip(fk.columns, fk.ref_columns) |> Enum.map(fn {src, ref} -> {ref, src} end)
 
       embed_key =
@@ -1246,6 +1275,11 @@ defmodule Bier.Embed do
       }
     end)
   end
+
+  # Whether the relation a foreign key (or a computed relationship) leads to is
+  # one this instance exposes.
+  defp cached?(%{ref_schema: schema, ref_relation: name}, relations),
+    do: Map.has_key?(relations, {schema, name})
 
   # The many-to-one side of a self-relationship answers to its column only.
   defp m2o_target?(fk, source, target_name) do
@@ -1300,10 +1334,17 @@ defmodule Bier.Embed do
   # foreign table is a view (`not relFTableIsView`), never apply to a
   # self-relationship (the self branch above) and, since a hint requires the
   # target to be the table name, never combine with one.
+  #
+  # A table that IS named by the target is left to `o2m_candidates/3`, which
+  # already lists every foreign key it holds into `source`: upstream's `findRel`
+  # is one filter over the relationships, so a foreign key whose constraint
+  # happens to carry its table's name (`capital`, on `capital`) is still one
+  # relationship, not an ambiguity between two copies of itself (#179).
   defp referenced_side_candidates(source, target_name, relations) do
     for {{schema, _name}, %Relation{kind: :table} = target} <- relations,
         schema == source.schema,
         target.name != source.name,
+        target.name != target_name,
         fk <- target.foreign_keys,
         fk_into?(fk, source),
         fk.constraint == target_name or fk.ref_columns == [target_name] do
@@ -1382,9 +1423,9 @@ defmodule Bier.Embed do
   # Computed relationships: a SETOF-returning function f(source) -> target.
   defp computed_candidates(source, target_name, relations) do
     source.computed_relations
-    |> Enum.filter(&(&1.name == target_name))
+    |> Enum.filter(&(&1.name == target_name and cached?(&1, relations)))
     |> Enum.map(fn cr ->
-      target = Map.get(relations, {cr.ref_schema, cr.ref_relation})
+      target = Map.fetch!(relations, {cr.ref_schema, cr.ref_relation})
       kind = if cr.rows == 1 or cr.rows == 1.0, do: :one, else: :many
 
       %{
@@ -1432,6 +1473,10 @@ defmodule Bier.Embed do
       end
     end)
   end
+
+  defp restrict_limit(limit, nil), do: limit
+  defp restrict_limit(nil, max_rows), do: max_rows
+  defp restrict_limit(limit, max_rows), do: min(limit, max_rows)
 
   defp paginate_sql(limit, offset) do
     limit_sql = if is_integer(limit), do: " LIMIT #{limit}", else: ""
@@ -1545,14 +1590,20 @@ defmodule Bier.Embed do
     junctions =
       Enum.filter(relations, fn {_key, rel} -> references?(rel, source) end)
 
-    m2o = Enum.map(source.foreign_keys, & &1.ref_relation)
+    # Only relations in the cache: a foreign key that leaves the exposed schemas
+    # is not a relationship (`m2o_candidates/3`), and its target's name is not
+    # this API's to suggest.
+    m2o = for fk <- source.foreign_keys, cached?(fk, relations), do: fk.ref_relation
     o2m = Enum.map(junctions, fn {_key, rel} -> rel.name end)
-    computed = Enum.map(source.computed_relations, & &1.ref_relation)
+
+    computed =
+      for cr <- source.computed_relations, cached?(cr, relations), do: cr.ref_relation
 
     m2m =
       for {_key, rel} <- junctions,
           fk <- rel.foreign_keys,
           {fk.ref_schema, fk.ref_relation} != {source.schema, source.name},
+          cached?(fk, relations),
           do: fk.ref_relation
 
     Enum.uniq(m2o ++ o2m ++ computed ++ m2m)
@@ -1582,18 +1633,26 @@ defmodule Bier.Embed do
     )
   end
 
+  # `compressedRel` and `relHint` (`Error.hs` L414-L449) describe each candidate
+  # by its own FOREIGN TABLE — `qiName relTable <> " with " <> qiName
+  # relForeignTable`, and `'<relForeignTable>!<constraint>'` — not by the name
+  # the request used, which need not be a table at all: `/users?select=id(*)`
+  # names the column two other tables reference. Only the `message` and the
+  # hint's opening quote the request's own spelling. A hint built from that
+  # spelling (`'id!orders_user_id_fkey'`) cannot be followed, since a hint
+  # requires the target to be the table (#179).
   defp ambiguous_error(source, target_name, candidates) do
     details =
       Enum.map(candidates, fn c ->
         %{
           cardinality: c.cardinality,
           relationship: c.rel_desc,
-          embedding: "#{source.name} with #{target_name}"
+          embedding: "#{source.name} with #{c.relation.name}"
         }
       end)
 
     suggestions =
-      Enum.map_join(candidates, ", ", fn c -> "'#{target_name}!#{c.constraint}'" end)
+      Enum.map_join(candidates, ", ", fn c -> "'#{c.relation.name}!#{c.constraint}'" end)
 
     %{
       status: 300,

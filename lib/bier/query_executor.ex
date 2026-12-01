@@ -40,6 +40,15 @@ defmodule Bier.QueryExecutor do
               embed_orders: %{},
               embed_limits: %{},
               embed_offsets: %{},
+              # `db-max-rows`, as the bound of every embedded resource's window
+              # (the top-level one is already in `plan.limit`). Nil when it is
+              # not configured, and for the representation a write returns,
+              # which upstream leaves unrestricted (`treeRestrictRange`).
+              max_rows: nil,
+              # The name the top-level FROM source answers to when it carries no
+              # alias of ours (`alias_name: nil`): a set-returning function call
+              # is implicitly named after the function.
+              implicit_alias: nil,
               # When set, the FROM source for the top-level query (e.g. a mutation
               # CTE name) instead of the relation's qualified name.
               from_override: nil,
@@ -375,15 +384,33 @@ defmodule Bier.QueryExecutor do
   defp extract_plan_rows(_), do: 0
 
   @doc false
-  # A bare counting query for the planner: `SELECT 1 FROM <rel> WHERE <filters>`,
-  # with no select-list, order, or limit/offset (planned/estimated counts the
-  # unlimited filtered set). Embedded-resource filters are not applied here;
-  # PostgREST's planned count is on the top-level relation only.
-  def build_count_query(%Relation{} = relation, plan, _relations) do
-    state = %State{relation: relation, alias_name: nil}
-    column_filters = Enum.reject(plan.filters || [], &embed_null_filter?(&1, plan.select))
-    {where_sql, state} = build_where(column_filters, state)
-    sql = "SELECT 1 FROM #{qrel(relation)}" <> where_sql
+  # The query a count is taken over: `SELECT 1 FROM <rel> WHERE …`, with no
+  # select list, order or limit/offset. It runs as `count(*)` for an exact count
+  # whose page came back empty, and under EXPLAIN for a planned one.
+  #
+  # It has to count the rows the read returns, so everything that DROPS a
+  # top-level row is here, as in `readPlanToCountQuery` (`QueryBuilder.hs`): the
+  # request's filters, a null test on an embedded resource (`[NOT] EXISTS`,
+  # wherever in an `and`/`or` tree it sits) and every `!inner` embed (`EXISTS`,
+  # with the embed's own filters). It used to drop the null tests it could see
+  # and ignore `!inner` — a total larger than the set being paged — and render
+  # a null test nested in `or=()` as a column, a `42703` (#179).
+  def build_count_query(%Relation{} = relation, plan, relations) do
+    al = relation.name
+    select = plan[:select] || []
+    embed_filters = plan[:embed_filters] || %{}
+    state = %State{relation: relation, relations: relations, alias_name: al}
+
+    filters = Embed.rewrite_null_embed_filters(plan[:filters] || [], select, embed_filters)
+    {where_sql, state} = build_where_aliased(filters, al, state)
+
+    {inner_where, state} =
+      Embed.inner_join_where(select, relation, al, embed_filters, state, __MODULE__)
+
+    sql =
+      "SELECT 1 FROM #{qrel(relation)} #{quote_ident(al)}" <>
+        combine_where(where_sql, inner_where)
+
     {:ok, sql, Enum.reverse(state.params)}
   end
 
@@ -404,21 +431,11 @@ defmodule Bier.QueryExecutor do
     state = %State{relation: relation, alias_name: nil}
     {where_sql, state} = build_where(plan[:filters] || [], state)
     {limit_sql, state} = build_limit(plan, state)
-    order_sql = build_order(plan[:order] || [], relation)
+    order_sql = build_order(plan[:order] || [], relation, "__t")
 
     sql = "SELECT __t FROM #{qrel(relation)} __t" <> where_sql <> order_sql <> limit_sql
     {:ok, sql, Enum.reverse(state.params)}
   end
-
-  # A top-level leaf filter whose column names a selected embed is an embed
-  # null-filter, not a real column on the relation; skip it for counting.
-  defp embed_null_filter?(%{logic: _}, _select), do: false
-
-  defp embed_null_filter?(%{column: col}, select) do
-    MapSet.member?(embed_filter_names(select), col)
-  end
-
-  defp embed_null_filter?(_node, _select), do: false
 
   @doc """
   Build and run a read query whose source is a set-returning function
@@ -518,6 +535,8 @@ defmodule Bier.QueryExecutor do
       embed_orders: plan[:embed_orders] || %{},
       embed_limits: plan[:embed_limits] || %{},
       embed_offsets: plan[:embed_offsets] || %{},
+      max_rows: plan[:max_rows],
+      implicit_alias: fn_def.name,
       from_override: from,
       params: arg_state.params,
       count: arg_state.count,
@@ -680,6 +699,7 @@ defmodule Bier.QueryExecutor do
       embed_orders: plan[:embed_orders] || %{},
       embed_limits: plan[:embed_limits] || %{},
       embed_offsets: plan[:embed_offsets] || %{},
+      max_rows: plan[:max_rows],
       format: format,
       full_count?: count_mode in [:exact, :estimated]
     }
@@ -750,7 +770,7 @@ defmodule Bier.QueryExecutor do
   defp build_simple(relation, plan, state) do
     {select_sql, state} = build_select(plan.select, relation, state)
     {where_sql, state} = build_where(plan.filters, state)
-    order_sql = build_order(plan.order, relation)
+    order_sql = build_order(plan.order, relation, state.alias_name || state.implicit_alias)
     {limit_sql, state} = build_limit(plan, state)
 
     # `_bier_cols` projects ONLY the named select-list (filtered, ordered) — no
@@ -1292,15 +1312,24 @@ defmodule Bier.QueryExecutor do
 
   # ---- order ---------------------------------------------------------------
 
-  defp build_order([], _relation), do: ""
+  # Every term is qualified with the name the FROM source answers to (`qualifier`),
+  # as `pgFmtOrderTerm` does. A bare `ORDER BY "name"` is resolved against the
+  # OUTPUT columns first, so `select=name:full_name&order=name` sorted by
+  # `full_name`, the column the alias renamed, instead of by `name` (#179).
+  defp build_order([], _relation, _qualifier), do: ""
 
-  defp build_order(terms, relation) do
+  defp build_order(terms, relation, qualifier) do
     " ORDER BY " <>
       Enum.map_join(terms, ", ", fn t ->
         dir = if t.dir == :desc, do: " DESC", else: " ASC"
-        column_expr(t.column, t.json_path, relation) <> dir <> order_nulls(t.nulls)
+        order_column(t, relation, qualifier) <> dir <> order_nulls(t.nulls)
       end)
   end
+
+  defp order_column(t, relation, nil), do: column_expr(t.column, t.json_path, relation)
+
+  defp order_column(t, relation, qualifier),
+    do: column_expr_aliased(t.column, t.json_path, qualifier, relation)
 
   defp order_nulls(:first), do: " NULLS FIRST"
   defp order_nulls(:last), do: " NULLS LAST"

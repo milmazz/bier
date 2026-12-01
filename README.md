@@ -122,7 +122,7 @@ equivalents):
 | `db_schemas` | `["public"]` | Ordered list of exposed schemas; the first is the default. Must be non-empty, with no blank entry. |
 | `db_anon_role` | `nil` | Role assumed for unauthenticated requests. |
 | `db_extra_search_path` | `["public"]` | Extra schemas appended to the search path. |
-| `db_max_rows` | `nil` | Cap on rows returned per request. |
+| `db_max_rows` | `nil` | Cap on the rows a read returns, at the top level and in each embedded resource. |
 | `db_tx_end` | `:commit` | End each request's transaction with `:commit` or `:rollback`. |
 | `db_pre_request` | `nil` | Function run inside every request transaction before the main query. |
 | `jwt_secret` / `jwt_aud` | `nil` | JWT verification secret (an HMAC string, or a JWK/JWK Set for RS/ES/PS/EdDSA) and expected audience. |

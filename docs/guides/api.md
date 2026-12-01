@@ -268,6 +268,22 @@ curl "http://localhost:4040/breweries?select=name&beers.name=like.*IPA*"
 {"code": "PGRST108", "message": "'beers' is not an embedded resource in this request", "details": null, "hint": "Verify that 'beers' is included in the 'select' query parameter."}
 ```
 
+A filter on the embed's own name, with no path, tests whether the embedding is
+empty: `beers=is.null` keeps the breweries with no (matching) beers and
+`beers=not.is.null` the ones with at least one. Both work inside `and=()` /
+`or=()`.
+
+```bash
+curl "http://localhost:4040/breweries?select=name,beers()&beers=is.null"
+```
+
+Only `is.null` and `not.is.null` have that meaning. Any other operator on the
+same name is an ordinary filter on a *column* of that name, which is what you
+want when the embed is named by its foreign key column
+(`select=name,brewery_id(name)&brewery_id=eq.3`) and a `42703` (*column …
+does not exist*) when the relation has no such column — `is.not_null`
+included.
+
 ## Ordering
 
 `order=<col>[.asc|.desc][.nullsfirst|.nullslast]`, comma-separated for
@@ -312,7 +328,10 @@ brewery column is `jsonb`): `order=metadata->>brewed_on.asc`.
 
 `limit`/`offset` bound the result window; `<embed>.limit`/`<embed>.offset`
 apply the same way to an embedded resource, independent of the top-level
-window.
+window. [`db_max_rows`](configuration.md), when set, is the upper bound of
+every one of those windows on a read — the top-level one and each embedded
+resource's, at any depth — whether or not the request asked for a limit. The
+representation a write returns is not bounded by it.
 
 ```bash
 curl "http://localhost:4040/beers?limit=3&offset=3"
@@ -460,7 +479,13 @@ curl "http://localhost:4040/beers?select=id,name,breweries!beers_brewery_id_fkey
 An unrecognized hint is a 400 with code `PGRST200`; when the relationship is
 genuinely ambiguous, Bier returns **300 Multiple Choices** with code
 `PGRST201`, a `details` array enumerating the candidates, and a `hint`
-listing the disambiguated targets to retry with.
+listing the disambiguated targets to retry with (each as
+`<table>!<constraint>`, whatever name the request used).
+
+A foreign key is a relationship only when both of its tables are exposed.
+One that references a table outside `db_schemas` — `api.profiles.user_id`
+pointing at `auth.users` — cannot be embedded through, and asking for it is a
+400 `PGRST200` like any other relationship that does not exist.
 
 ### Spread
 
