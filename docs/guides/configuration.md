@@ -130,7 +130,7 @@ set from the standalone/CLI surface at all).
 
 | Option | Type | Default | `PGRST_*` var |
 | --- | --- | --- | --- |
-| `name` | `atom` | `Bier` | — (library-only; also the registry key and `<name>.Router` module name) |
+| `name` | `atom` | `Bier` | — (library-only; also the registry key and `<name>.Router` module name — boot refuses a name whose `<name>.Router` is a module the host application already defines, or one a running instance owns) |
 | `router[:port]` | `pos_integer` | `4040` | `PGRST_SERVER_PORT` (default `3000` for the standalone binary) |
 | `router[:scheme]` | `:http \| :https` | `:http` | — (the CLI translation always emits `scheme: :http`; `:https` is only reachable via `start_link/1` opts or app env) |
 | `router[:keyfile]` | `string` | — | — (library-only; required with `scheme: :https`) |
@@ -626,10 +626,10 @@ tables above (plus their deprecated aliases and the three
 Beyond per-field type checking (`Bier.schema/0`'s NimbleOptions types),
 `Bier.Config.new/2` and `Bier.CLI.Config.load/3` share most cross-field/semantic
 validators. They are not identical: `db_channel`, the three `events_*` rules,
-the `db_schemas` non-emptiness rule and the `jwt_secret` PEM rule run only on
-the library boot path, so the CLI reports those at `start_link/1` rather than
-at config load — which is what keeps `--dump-config` printing whatever it
-parsed.
+the `db_schemas` non-emptiness rule, the `jwt_secret` PEM rule and the port
+range rule run only on the library boot path, so the CLI reports those at
+`start_link/1` rather than at config load — which is what keeps
+`--dump-config` printing whatever it parsed.
 
 | Validator | Rule | Rejected with |
 | --- | --- | --- |
@@ -642,6 +642,7 @@ parsed.
 | `server_unix_socket_mode` | The longest leading run of octal digits (Haskell `readOct` semantics — so `"599"` reads as `5`, `"800"` has no octal prefix at all) must fall within `0o600`..`0o777`; checked at boot even with no socket configured | `"...needs to be between 600 and 777"` or `"...not an octal"` |
 | `openapi_server_proxy_uri` | Must be an absolute `http`/`https` URI with a non-empty host | `"Malformed proxy uri, a correct example: https://example.com:8443/basePath"` |
 | `admin_server_port` | When set, must differ from `router[:port]` (`server-port`) | `"admin-server-port cannot be the same as server-port"` |
+| `router[:port]`, `admin_server_port` | Must be a TCP port, 1 to 65535 | `"server-port must be between 1 and 65535, got: <n>"` / `"admin-server-port must be …"` |
 | `router` | With `scheme: :https`, both `keyfile` and `certfile` must be given, as absolute paths | `"router scheme :https needs both router[:keyfile] and router[:certfile] …"` / `"router[:keyfile] must be an absolute path, got: …"` |
 | `db_channel` | Non-empty, ≤ 63 bytes (the Postgres identifier limit), no null byte | `"db-channel cannot be empty"` / `"...cannot exceed 63 bytes"` / `"...cannot contain null bytes"` |
 | `events_channels` | Each entry non-empty, ≤ 63 bytes, no null byte, no double quote, and not claiming the reserved `bier:` prefix | `"events-channels entries cannot be empty"` / `"...cannot exceed 63 bytes"` / `"...cannot contain null bytes"` / `"...cannot contain double quotes"` / `"events-channels entries cannot start with the reserved \"bier:\" prefix"` |
@@ -649,10 +650,11 @@ parsed.
 | `events_path` | Non-empty, and a single path segment (no `/`) | `"events-path cannot be empty"` / `"events-path must be a single path segment (no '/')"` |
 
 Every rule above except `db_channel`, the `events_*` rules, the
-`db_schemas` non-emptiness/blank-entry rules, the `jwt_secret` PEM rule and
-the `router` TLS rule reproduces PostgREST's own validation (PostgREST reads
-a PEM text as an HMAC secret without comment, and does not terminate TLS).
-`db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
+`db_schemas` non-emptiness/blank-entry rules, the `jwt_secret` PEM rule, the
+`router` TLS rule and the port range rule reproduces PostgREST's own
+validation (PostgREST reads a PEM text as an HMAC secret without comment,
+does not terminate TLS, and leaves an out-of-range port to fail at bind
+time). `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
 validates it at boot because `Postgrex.Notifications.listen/3` would
 otherwise raise the same violation at connect time, turning a configuration
 mistake into a crash loop instead of a clean startup failure.

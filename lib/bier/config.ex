@@ -181,6 +181,8 @@ defmodule Bier.Config do
   def new(opts, schema) do
     with {:ok, conf} <- validate_schema(opts, schema),
          :ok <- validate_router_tls(conf[:router]),
+         :ok <- validate_port("server-port", get_in(conf, [:router, :port])),
+         :ok <- validate_port("admin-server-port", conf[:admin_server_port]),
          :ok <-
            validate_admin_server_port(conf[:admin_server_port], get_in(conf, [:router, :port])),
          :ok <- validate_db_schemas(Keyword.fetch!(conf, :db_schemas)),
@@ -529,6 +531,19 @@ defmodule Bier.Config do
       :ok
     end
   end
+
+  @doc """
+  A listener port has to be a TCP port, 1 to 65535. The option types only say
+  "positive integer", so `router: [port: 70_000]` used to pass validation and
+  fail when the listener tried to bind. `key` is the PostgREST spelling the
+  message names (`server-port` for `router[:port]`). Library-enforced and
+  boot-only: PostgREST parses any integer and fails at bind time, so the CLI
+  parse layer (`--dump-config`) does not run it.
+  """
+  @spec validate_port(String.t(), integer() | nil) :: :ok | {:error, String.t()}
+  def validate_port(_key, nil), do: :ok
+  def validate_port(_key, port) when port in 1..65_535, do: :ok
+  def validate_port(key, port), do: {:error, "#{key} must be between 1 and 65535, got: #{port}"}
 
   @doc """
   `router: [scheme: :https]` can only be served with a private key and a

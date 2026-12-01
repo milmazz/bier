@@ -628,6 +628,12 @@ defmodule Bier do
   # `Bier.Registry` — not on the module already being defined — because after a
   # stop/restart of the same named instance the module legitimately still
   # exists and the boot must succeed.
+  #
+  # The module may also belong to the HOST: `name: MyApp` in an application
+  # that defines its own `MyApp.Router` would have Bier replace that module
+  # with its generated one. A module of that name is therefore accepted only
+  # when Bier generated it (`Bier.RouterBuilder.generated?/1`) — which is what
+  # the restart case above leaves behind.
   defp check_router_module_collision!(name) do
     router = Module.concat(name, Router)
 
@@ -635,7 +641,7 @@ defmodule Bier do
     |> Enum.find(&(&1 != name and Module.concat(&1, Router) == router))
     |> case do
       nil ->
-        :ok
+        check_router_module_free!(name, router)
 
       other ->
         raise ArgumentError,
@@ -643,6 +649,17 @@ defmodule Bier do
                 "#{inspect(router)} collides with the one owned by the running instance " <>
                 "#{inspect(other)} — pass a distinct :name"
     end
+  end
+
+  defp check_router_module_free!(name, router) do
+    if Code.ensure_loaded?(router) and not Bier.RouterBuilder.generated?(router) do
+      raise ArgumentError,
+            "cannot start Bier instance #{inspect(name)}: its router would be generated as " <>
+              "#{inspect(router)}, a module that is already defined and that Bier did not " <>
+              "generate — pass a :name whose <name>.Router is not taken"
+    end
+
+    :ok
   end
 
   @spec child_spec(Keyword.t()) :: Supervisor.child_spec()
