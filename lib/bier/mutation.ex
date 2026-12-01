@@ -1118,11 +1118,11 @@ defmodule Bier.Mutation do
   # A column type validated for use in a `::cast`. Types come from introspection
   # (`format_type(atttypid, atttypmod)`), so they are trusted (never
   # user-supplied), but we still constrain the charset defensively. Unlike
-  # `QueryExecutor.quote_type/1` — which guards the *user-controlled*
-  # `?select=col::type` cast (case 1805) and must reject `(`/`)`/`,` to stay
-  # injection-safe — introspected types legitimately carry typmod syntax
-  # (`numeric(10,2)`, `geometry(Point,4326)`), so those characters are allowed
-  # here.
+  # `QueryExecutor.apply_cast/2` — which guards the *user-controlled*
+  # `?select=col::type` cast (case 1805), so it admits no `"` and parentheses
+  # only as a digit list — introspected types legitimately carry quoted names
+  # and typmod syntax (`numeric(10,2)`, `geometry(Point,4326)`), so those
+  # characters are allowed here. Never pass a request's text through this.
   defp type_cast(type) do
     if Regex.match?(~r/^[A-Za-z0-9_ \[\]\".,()]+$/, type) do
       type

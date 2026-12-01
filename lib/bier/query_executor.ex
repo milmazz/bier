@@ -864,7 +864,7 @@ defmodule Bier.QueryExecutor do
     # The read representation is applied first; an explicit `::cast` (case 1805)
     # then operates on the already-formatted JSON value.
     expr = if path == [] and relation, do: apply_read_rep(expr, relation, col), else: expr
-    expr = if cast, do: "#{expr}::#{quote_type(cast)}", else: expr
+    expr = if cast, do: apply_cast(expr, cast), else: expr
     out_name = al || json_output_name(col, path)
     "#{expr} AS #{quote_ident(out_name)}"
   end
@@ -1396,12 +1396,50 @@ defmodule Bier.QueryExecutor do
     "\"" <> String.replace(ident, "\"", "\"\"") <> "\""
   end
 
-  # Cast types may include array/range/qualified forms produced internally,
-  # plus a type modifier from introspection or a user cast (e.g. `numeric(4,2)`,
-  # `character varying(255)`, `timestamp(3) without time zone`); we validate to
-  # a conservative charset to avoid injection through the cast. A `(...)`
-  # group is allowed only as a fully-formed digit list — `(\d+(,\d+)*)` — so it
-  # cannot smuggle arbitrary SQL, matching PostgreSQL's own modifier syntax.
+  # A request's cast: a type name that starts with a letter or underscore and
+  # continues with letters, digits, `_`, spaces, `.` (a schema-qualified type),
+  # `[`/`]` (an array) and fully-formed digit-list modifiers (`(4,2)`). No `"`:
+  # a single unbalanced double quote would flip the quoting of everything after
+  # it in the statement, turning the next quoted identifier — an alias a
+  # request can fill with arbitrary text — into raw SQL.
+  @request_cast ~r/\A[A-Za-z_](?:[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))*\z/
+
+  @doc """
+  Apply a request's `select=<field>::<type>` cast to `expr`.
+
+  The cast is the one piece of a `select` that reaches the statement as text
+  rather than as a quoted identifier or a bound parameter, so two things have
+  to hold, and both do here:
+
+    * the type is validated against `@request_cast`, which admits no double
+      quote, no quote of any other kind, no comment and no statement
+      terminator, and parentheses only as a digit-list modifier;
+    * it is rendered as `CAST(<expr> AS <type>)` — upstream's
+      `pgFmtApplyCast` shape — never as an open-ended `<expr>::<type>` suffix.
+      Inside `CAST( … AS … )` PostgreSQL's grammar accepts a type name and
+      nothing else, and the closing parenthesis is ours, so whatever follows
+      the type name in the request (`text from pg_roles union all select …`
+      is all letters and spaces) is a syntax error instead of more SQL.
+
+  Throws `{:bad_request, :bad_cast}` (HTTP 400) for anything else. Types that
+  come from the catalog, not from a request, go through `quote_type/1`.
+  """
+  @spec apply_cast(String.t(), String.t()) :: String.t()
+  def apply_cast(expr, type) when is_binary(type) do
+    if Regex.match?(@request_cast, type) do
+      "CAST(#{expr} AS #{type})"
+    else
+      throw({:bad_request, :bad_cast})
+    end
+  end
+
+  # An INTROSPECTED type (`format_type/2` output reaching `bind/3`): array,
+  # range, qualified and quoted forms, plus a type modifier (`numeric(4,2)`,
+  # `character varying(255)`, `timestamp(3) without time zone`). It is trusted
+  # catalog output, validated to a conservative charset anyway. A `(...)` group
+  # is allowed only as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a
+  # request's cast through here: this charset admits `"`, and the result is
+  # rendered as an open `::<type>` suffix — see `apply_cast/2`.
   def quote_type(type) do
     if Regex.match?(~r/^(?:[A-Za-z0-9_ \[\]\".]|\(\d+(?:,\d+)*\))+$/, type) do
       type

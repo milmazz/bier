@@ -57,6 +57,13 @@ curl "http://localhost:4040/beers?select=beer:name,abv_text:abv::text&id=eq.1"
 [{"beer": "Trail Crest IPA", "abv_text": "6.80"}]
 ```
 
+The `<type>` is a type *name*: letters, digits, `_` and spaces, optionally
+schema-qualified (`public.my_domain`), with a digit-list modifier
+(`numeric(4,2)`, `character varying(20)`) or an array suffix (`text[]`).
+Anything else — and that includes a double-quoted type name — is a 400; a
+type whose name needs quoting cannot be named in a cast. The reason is in
+[Injection safety](../injection_safety.md#request-casts).
+
 ### JSON paths
 
 `->` navigates into a `json`/`jsonb` column and keeps the JSON type; `->>`
