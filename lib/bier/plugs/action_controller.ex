@@ -58,13 +58,15 @@ defmodule Bier.Plugs.ActionController do
       [] ->
         dispatch_root(conn, config)
 
-      ["rpc", fn_name] when conn.method == "OPTIONS" ->
-        dispatch_routine_info(conn, config, fn_name)
+      ["rpc", segment] when conn.method == "OPTIONS" ->
+        dispatch_routine_info(conn, config, routine_name(segment))
 
       _ when conn.method == "OPTIONS" ->
         dispatch_relation_info(conn, config, relations)
 
-      ["rpc", fn_name] ->
+      ["rpc", segment] ->
+        fn_name = routine_name(segment)
+
         with {:ok, schema, content_profile} <- resolve_profile(conn, config),
              {:ok, conn} <- maybe_auth(conn, config, schema) do
           conn
@@ -815,4 +817,13 @@ defmodule Bier.Plugs.ActionController do
   # The adapter does not decode `conn.path_info`, so do it here. Decoding is a
   # no-op for unencoded ASCII names.
   defp decode_segment(segment), do: URI.decode(segment)
+
+  # A routine's name is percent-decoded like a relation's, so `/rpc/odd%20name`
+  # reaches a function called `odd name`. A segment that does not decode to
+  # valid UTF-8 cannot name anything; it is kept as sent, so the not-found
+  # answer quotes what the client wrote.
+  defp routine_name(segment) do
+    decoded = decode_segment(segment)
+    if String.valid?(decoded), do: decoded, else: segment
+  end
 end

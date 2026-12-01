@@ -518,6 +518,12 @@ defmodule Bier.QueryExecutor do
   # each value bound as a typed literal so Postgres coerces it to the arg type.
   defp build_function_args([], state), do: {"", state}
 
+  # Arguments `Bier.Rpc` has already rendered (`"name" => <expr>` over `$1…$n`)
+  # with their parameters in order: they lead the statement's parameter list,
+  # and the read builder numbers its own after them.
+  defp build_function_args({:prebuilt, sql, params}, state),
+    do: {sql, %{state | params: Enum.reverse(params), count: length(params)}}
+
   defp build_function_args(args, state) do
     {parts, state} =
       Enum.map_reduce(args, state, fn {name, type, value}, st ->

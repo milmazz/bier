@@ -78,6 +78,9 @@ defmodule Bier.Rpc do
             |> run_resolved(config, fn_def, args)
           end
 
+        {:ambiguous, candidates} ->
+          {:error, {:rpc_ambiguous, candidates}}
+
         :error ->
           {:error,
            {:rpc_not_found, not_found(conn, schema, fn_name, supplied, overloads, functions)}}
@@ -169,6 +172,9 @@ defmodule Bier.Rpc do
           # an invalid preference is not judged here (cf. case 1590).
           with :ok <- check_max_affected(Bier.Preferences.read(conn), fn_def), do: {:ok, fn_def}
 
+        {:ambiguous, candidates} ->
+          {:error, {:rpc_ambiguous, candidates}}
+
         :error ->
           {:error,
            {:rpc_not_found, not_found(conn, schema, fn_name, supplied, overloads, functions)}}
@@ -213,6 +219,12 @@ defmodule Bier.Rpc do
       # passed through a real bound parameter (case 1622).
       octet_stream?(conn) ->
         {:ok, %{__body__: {:single_unnamed_raw, raw}}}
+
+      # `text/plain` and `text/xml` are the other two whole-body content types
+      # (`hasSingleUnnamedParam`, `Plan.hs`): the body is the value of a single
+      # unnamed `text` / `xml` parameter, as text.
+      kind = text_body_kind(conn) ->
+        {:ok, %{__body__: {:single_unnamed_text, raw, kind}}}
 
       # An application/x-www-form-urlencoded invocation binds its arguments from
       # the form body through the same DirectArgs path a GET uses —
@@ -277,6 +289,14 @@ defmodule Bier.Rpc do
 
   defp octet_stream?(conn), do: content_type?(conn, "application/octet-stream")
 
+  defp text_body_kind(conn) do
+    cond do
+      content_type?(conn, "text/plain") -> "text"
+      content_type?(conn, "text/xml") -> "xml"
+      true -> nil
+    end
+  end
+
   defp form_urlencoded?(conn), do: content_type?(conn, "application/x-www-form-urlencoded")
 
   defp content_type?(conn, mime) do
@@ -313,8 +333,14 @@ defmodule Bier.Rpc do
     named_keys = MapSet.new(Map.keys(named))
     extra_keys = MapSet.difference(MapSet.new(Map.keys(all_named)), all_params)
 
-    cond do
-      match = Enum.find(overloads, &named_match?(&1, named_keys)) ->
+    body = supplied[:__body__]
+
+    # `findProc` (`Plan.hs`): the overloads whose named parameters the request
+    # satisfies come first; only when there is none does a single unnamed
+    # parameter take the whole body. Either way, more than one candidate is not
+    # a choice to make for the client — it is a 300 PGRST203.
+    case Enum.filter(overloads, &named_match?(&1, named_keys, body)) do
+      [match] ->
         # Leftover non-param keys are result filters only for a setof/table
         # relation result; for scalar/composite returns an unknown param is an
         # unresolvable signature (PGRST202), matching PostgREST.
@@ -324,21 +350,42 @@ defmodule Bier.Rpc do
           :error
         end
 
-      # Fall back to a single unnamed json/jsonb parameter binding the whole body.
-      body = supplied[:__body__] ->
-        case Enum.find(overloads, & &1.single_unnamed?) do
-          nil -> :error
-          fn_def -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
+      [] ->
+        case Enum.filter(overloads, &takes_body?(&1, body)) do
+          [fn_def] -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
+          [] -> :error
+          candidates -> {:ambiguous, candidates}
         end
 
-      true ->
-        :error
+      candidates ->
+        {:ambiguous, candidates}
     end
   end
 
+  # A single unnamed parameter takes the whole body only when its type is the
+  # body's own (`hasSingleUnnamedParam`): JSON into `json`/`jsonb`, `text/plain`
+  # into `text`, `text/xml` into `xml`, `application/octet-stream` into `bytea`.
+  defp takes_body?(_fn_def, nil), do: false
+  defp takes_body?(%{single_unnamed?: false}, _body), do: false
+  defp takes_body?(%{args: [%{type: type}]}, body), do: type in body_types(body)
+  defp takes_body?(_fn_def, _body), do: false
+
+  defp body_types({:single_unnamed, _raw}), do: ["json", "jsonb"]
+  defp body_types({:single_unnamed_raw, _raw}), do: ["bytea"]
+  defp body_types({:single_unnamed_text, _raw, kind}), do: [kind]
+
   # An overload matches when every supplied key is one of its IN params and every
   # required (no-default, non-variadic) IN param is supplied.
-  defp named_match?(fn_def, named_keys) do
+  #
+  # A body that is one whole value (`text/plain`, `text/xml`, octet-stream) is
+  # not an argument list, so a routine WITHOUT parameters is not a match for it
+  # (`matchesParams`: `null params` requires the content type not to be one of
+  # those three) — otherwise such a POST would run it and drop the body.
+  defp named_match?(%{args: []}, _named_keys, body)
+       when is_tuple(body) and elem(body, 0) != :single_unnamed,
+       do: false
+
+  defp named_match?(fn_def, named_keys, _body) do
     param_names = MapSet.new(fn_def.args, & &1.name)
 
     required =
@@ -371,6 +418,12 @@ defmodule Bier.Rpc do
     {arg.name, arg.type, false, {:param, raw}}
   end
 
+  # A `text/plain` or `text/xml` body: the text itself, cast to the parameter.
+  defp bind_unnamed(fn_def, {:single_unnamed_text, raw, _kind}) do
+    [arg] = fn_def.args
+    {arg.name, arg.type, false, {:raw, raw}}
+  end
+
   # Normalize a supplied value to a binding instruction.
   #   * variadic arg: always a list of strings.
   #   * scalar arg: a single string (repeated GET params -> last wins).
@@ -385,7 +438,16 @@ defmodule Bier.Rpc do
 
   defp coerce_value(_arg, {:list, list}), do: {:scalar, List.last(list)}
   defp coerce_value(_arg, {:scalar, v}), do: {:scalar, v}
-  defp coerce_value(_arg, {:json, v}) when is_binary(v), do: {:scalar, v}
+  defp coerce_value(_arg, {:json, nil}), do: {:scalar, nil}
+
+  # A `json`/`jsonb` parameter receives the JSON value itself — a string stays
+  # a JSON string — and an array or object keeps its structure for whatever
+  # type the parameter has (`{:json_value, _}` in `call_arg/2`). Only a scalar
+  # bound for a non-JSON parameter is text to be cast.
+  defp coerce_value(%{type: type}, {:json, v}) when type in ["json", "jsonb"],
+    do: {:json_value, v}
+
+  defp coerce_value(_arg, {:json, v}) when is_list(v) or is_map(v), do: {:json_value, v}
   defp coerce_value(_arg, {:json, v}), do: {:scalar, to_text(v)}
 
   # A JSON `null` stays `nil` and is bound as SQL NULL: encoding it would hand
@@ -560,7 +622,7 @@ defmodule Bier.Rpc do
        ) do
     pool = Bier.Registry.via(config.name, Postgrex)
     count_mode = Pagination.call_count_mode(conn)
-    exec_args = Enum.map(args, fn {n, t, _v?, val} -> {n, t, value_for_named(val)} end)
+    exec_args = prebuilt_args(args)
 
     explain(conn, pool, fn_def, media, fn ->
       QueryExecutor.build_function(
@@ -582,7 +644,7 @@ defmodule Bier.Rpc do
   defp run_setof_rel(conn, config, fn_def, ret_rel, args, plan, media, relations) do
     pool = Bier.Registry.via(config.name, Postgrex)
     count_mode = Pagination.call_count_mode(conn)
-    exec_args = Enum.map(args, fn {n, t, _v?, val} -> {n, t, value_for_named(val)} end)
+    exec_args = prebuilt_args(args)
 
     result =
       Bier.Cancellation.run(conn, config, fn ->
@@ -815,11 +877,29 @@ defmodule Bier.Rpc do
     {Enum.join(parts, ", "), Enum.reverse(params)}
   end
 
-  # Bind the array as a text[] param and cast to the target element type;
-  # Postgres coerces the text[] to the variadic element array.
+  # Bind the values as a `text[]` parameter and cast THAT to the parameter's
+  # array type, so PostgreSQL converts each element. A bare `$n::integer[]`
+  # types the parameter itself as `integer[]`, and the driver then has to
+  # encode strings as integers, which it refuses to do (`VARIADIC v int[]` was
+  # a 500).
   defp call_arg({name, type, true = _variadic?, value}, {params, idx}) do
     {:list, list} = ensure_list(value)
-    {"VARIADIC \"#{name}\" => $#{idx}::#{type}", {[list | params], idx + 1}}
+
+    {"VARIADIC " <> keyword_call(name, "($#{idx}::text[])::#{type}"),
+     {[Enum.map(list, &text_param/1) | params], idx + 1}}
+  end
+
+  # A structured JSON value (or any value for a `json`/`jsonb` parameter): let
+  # `json_to_record` convert it to the parameter's type, exactly as upstream
+  # does for the whole body (`callPlanToQuery`). An array becomes an array of
+  # any dimension, an object a composite, and JSON stays JSON.
+  defp call_arg({name, type, _variadic?, {:json_value, value}}, {params, idx}) do
+    json = Bier.json_library().encode!(%{"pgrst_v" => value})
+
+    {keyword_call(
+       name,
+       "(SELECT pgrst_v FROM json_to_record(($#{idx}::text)::json) AS _(pgrst_v #{type}))"
+     ), {[json | params], idx + 1}}
   end
 
   # Raw binary (octet-stream) bound through a real parameter and cast to the
@@ -847,7 +927,7 @@ defmodule Bier.Rpc do
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;
   # named params use keyword-call syntax.
   defp keyword_call(name, value) when name in ["", nil], do: value
-  defp keyword_call(name, value), do: "\"#{name}\" => #{value}"
+  defp keyword_call(name, value), do: "#{QueryExecutor.quote_ident(name)} => #{value}"
 
   defp ensure_list({:list, list}), do: {:list, list}
   defp ensure_list({:scalar, v}), do: {:list, [v]}
@@ -857,9 +937,13 @@ defmodule Bier.Rpc do
   defp scalar_value({:raw, v}), do: v
   defp scalar_value({:list, list}), do: List.last(list)
 
-  defp value_for_named({:scalar, v}), do: v
-  defp value_for_named({:raw, v}), do: v
-  defp value_for_named({:list, list}), do: list
+  # The call's arguments for `QueryExecutor.build_function/7`, rendered here so
+  # that a call returning SETOF relation binds them exactly as every other call
+  # does (variadics, JSON values, NULLs).
+  defp prebuilt_args(args) do
+    {arg_sql, params} = build_call_args(args)
+    {:prebuilt, arg_sql, params}
+  end
 
   # ---- helpers -------------------------------------------------------------
 

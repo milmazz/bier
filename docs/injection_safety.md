@@ -124,11 +124,15 @@ JSON-path arrow: `->>` is `:text`, `->` is `jsonb`), and `in` lists bind
 each element individually. Domain columns with a `text` data representation
 bind `$n` and parse it through the domain's cast function.
 
-**`Rpc`, `call_arg/2`** — variadic arguments and raw (octet-stream) bodies
-bind `$n::type` (the driver encodes them as the declared type); named scalar
-arguments bind `($n::text)::<argtype>` so Postgres coerces the raw string
-server-side. Argument names are rendered with `"name" => …` keyword-call
-syntax through identifier quoting.
+**`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A named
+scalar binds `($n::text)::<argtype>` so Postgres coerces the raw string
+server-side; a variadic one binds its values as `($n::text[])::<argtype>`; a
+raw octet-stream body binds `$n::<argtype>` (the driver sends the bytes as
+they are); and a structured JSON value, or any value for a `json`/`jsonb`
+parameter, is bound as JSON text and converted by
+`json_to_record(($n::text)::json) AS _(pgrst_v <argtype>)`. Argument names are
+rendered with `"name" => …` keyword-call syntax through
+`QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
 
 **`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`set_clause`/`where_clause`) —
 payload *values* never appear in the SQL text at all: the whole JSON body is

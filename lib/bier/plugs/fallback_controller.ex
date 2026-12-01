@@ -81,6 +81,26 @@ defmodule Bier.Plugs.FallbackController do
     error(conn, 404, body)
   end
 
+  # More than one overload fits the request (`AmbiguousRpc`, `Error.hs`): 300,
+  # naming each candidate as `schema.name(param => type, …)`. Choosing one for
+  # the client would call a function it may not have meant.
+  def call(conn, {:error, {:rpc_ambiguous, candidates}}) do
+    signatures =
+      Enum.map_join(candidates, ", ", fn fn_def ->
+        params = Enum.map_join(fn_def.args, ", ", &"#{&1.name} => #{&1.type}")
+        "#{fn_def.schema}.#{fn_def.name}(#{params})"
+      end)
+
+    error(conn, 300, %{
+      code: "PGRST203",
+      message: "Could not choose the best candidate function between: #{signatures}",
+      details: nil,
+      hint:
+        "Try renaming the parameters or the function itself in the database " <>
+          "so function overloading can be resolved"
+    })
+  end
+
   # PATCH/PUT/DELETE on /rpc/<fn> is unsupported (PGRST101, 405).
   def call(conn, {:error, {:rpc_invalid_method, method}}) do
     error(conn, 405, %{

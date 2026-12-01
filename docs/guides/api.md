@@ -712,6 +712,20 @@ via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
 `GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
 
+In a JSON body a value keeps its structure on the way to the parameter, as it
+does through PostgREST's `json_to_record`: an array becomes a PostgreSQL array
+(`{"ids": [1, 2, 3]}` for `ids int[]`, nested arrays for more dimensions), an
+object becomes a composite, `null` is SQL `NULL`, and a `json`/`jsonb`
+parameter receives the value as JSON — so `{"data": "hello"}` hands a `jsonb`
+parameter the JSON string `"hello"`. A scalar for any other parameter type is
+cast from its text, so PostgreSQL's own literal syntax still works
+(`{"ids": "{1,2,3}"}`).
+
+A function with a **single unnamed parameter** takes the whole request body
+instead, when the body's content type matches the parameter's type:
+`application/json` for `json`/`jsonb`, `text/plain` for `text`, `text/xml` for
+`xml`, `application/octet-stream` for `bytea`.
+
 ### Return shapes
 
 * A `SETOF <table/view>` function (`search_beers`) or a `TABLE(...)`-returning
@@ -766,8 +780,10 @@ beer_id,name,avg_rating,check_in_count
 ```
 
 An unknown function name or an argument set that matches no overload is a
-404 with code `PGRST202`; any method other than `GET`/`HEAD`/`POST` on
-`/rpc/<fn>` is a 405 with code `PGRST101`.
+404 with code `PGRST202`; one that matches more than one overload is a 300
+with code `PGRST203`, naming the candidates, rather than a guess at which was
+meant. Any method other than `GET`/`HEAD`/`POST` on `/rpc/<fn>` is a 405 with
+code `PGRST101`.
 
 ## Content negotiation
 
@@ -889,6 +905,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST200` | 400 | No relationship found for an embed (unknown/wrong hint). |
 | `PGRST201` | 300 | Ambiguous embed — more than one relationship matched. |
 | `PGRST202` | 404 | Unknown RPC function or no overload matches the supplied arguments. |
+| `PGRST203` | 300 | More than one overload of an RPC function matches the supplied arguments. |
 | `PGRST204` | 400 | `?columns=`/payload references a column absent from the relation. |
 | `PGRST205` | 404 | Unknown table/view. |
 | `PGRST300` | 500 | No `jwt_secret` is configured but a JWT was presented — a server misconfiguration, not a bad token. |
