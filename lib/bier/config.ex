@@ -592,9 +592,10 @@ defmodule Bier.Config do
 
   @doc """
   Each `events-channels` entry must be a usable Postgres notification channel
-  name: non-empty, at most 63 bytes (the identifier limit), no null bytes, and
-  no double quotes (`Postgrex.Notifications.listen/3` wraps the name in double
-  quotes without escaping). Validated at boot so a bad entry is a fast
+  name: non-empty, at most 63 bytes (the identifier limit), no null bytes, no
+  double quotes (`Postgrex.Notifications.listen/3` wraps the name in double
+  quotes without escaping) and no line breaks (the name is written as the SSE
+  `event:` field). Validated at boot so a bad entry is a fast
   `ArgumentError` instead of a listener crash-loop. Bier-specific key.
   """
   @spec validate_events_channels([String.t()]) :: :ok | {:error, String.t()}
@@ -620,6 +621,13 @@ defmodule Bier.Config do
 
       String.contains?(channel, "\"") ->
         {:error, "events-channels entries cannot contain double quotes"}
+
+      String.contains?(channel, ["\r", "\n"]) ->
+        # The channel name is written as the frame's `event:` field. A line
+        # break ends that field for an SSE parser, so whatever followed it
+        # would be read as fields of its own — `"chat\nevent: bier:closed"`
+        # as the stream's own control event.
+        {:error, "events-channels entries cannot contain line breaks"}
 
       String.starts_with?(channel, "bier:") ->
         # The `bier:` prefix is how the SSE stream spells its own control

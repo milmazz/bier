@@ -333,7 +333,9 @@ pool connection.
 
 Every `table=` refusal is **byte-identical** — the same `404 BIER003` body
 for a given request, whatever the reason — but **not time-identical**. A name in a schema outside
-`db_schemas`, one using the reserved `bier:` prefix, and any `table=`
+`db_schemas`, one using the reserved `bier:` prefix or holding a line break
+(the name is written as the frame's `event:` field, where a line break would
+start a field of its own), and any `table=`
 request when `events_publication` is not configured are all refused without
 a database round trip *of their own*; the existence, table-kind, publication,
 RLS, privilege and role-membership checks all run in one query, in a short
@@ -678,7 +680,10 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
 * **A table whose name begins with `bier:` cannot be subscribed** — that
   prefix is reserved for the stream's own control frames (`event:
   bier:reset`, `event: bier:closed`), and `events_channels` is held to the
-  same reservation at boot.
+  same reservation at boot. Nor can a table whose name holds a line break
+  (CR or LF), and an `events_channels` entry holding one is refused at
+  boot: the name is the frame's `event:` field, and a line break there
+  would let the name add fields of its own to every frame.
 * **Table names containing a literal `.` must be written schema-qualified**
   — the qualifier is split off at the first dot only, so the bare form is
   unaddressable.
@@ -710,8 +715,9 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
 * **The ring buffer retains history for every published table**, subscribed
   or not, so its footprint is `published tables × events_buffer_size`
   entries — not `events_buffer_size` overall. (Column metadata is stored
-  once per table rather than per entry, so an entry costs about its row
-  payload.) Scope the publication to the tables that are actually
+  once per table rather than per entry, and a retained entry holds a copy of
+  its own values rather than a slice of the network read it arrived in, so
+  an entry costs about its row payload.) Scope the publication to the tables that are actually
   subscribable rather than reaching for `FOR ALL TABLES`.
 * **A DDL that changes a table's columns invalidates that table's buffered
   history**, because entries retained from before the change were decoded

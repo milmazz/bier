@@ -47,7 +47,8 @@ defmodule Bier.NoAuthWarningTest do
   end
 
   test "it names the consequences: tokens are ignored, and so is db_pre_request" do
-    {_name, log} = boot_log(jwt_secret: nil, db_anon_role: nil, db_pre_request: "auth.switch_role")
+    {_name, log} =
+      boot_log(jwt_secret: nil, db_anon_role: nil, db_pre_request: "auth.switch_role")
 
     assert log =~ "token"
     assert log =~ "db_pre_request"

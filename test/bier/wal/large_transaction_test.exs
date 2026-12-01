@@ -136,7 +136,9 @@ defmodule Bier.Wal.LargeTransactionTest do
     end
 
     test "a cursor from the part that was evicted gets history_evicted", ctx do
-      sock = SSETestClient.connect_sse(ctx.port, "/events?table=events&last_event_id=#{ctx.lsn}.100")
+      sock =
+        SSETestClient.connect_sse(ctx.port, "/events?table=events&last_event_id=#{ctx.lsn}.100")
+
       on_exit(fn -> :gen_tcp.close(sock) end)
 
       stream = SSETestClient.recv_until(sock, "bier:reset")
@@ -147,7 +149,10 @@ defmodule Bier.Wal.LargeTransactionTest do
       from = @rows - 500
 
       sock =
-        SSETestClient.connect_sse(ctx.port, "/events?table=events&last_event_id=#{ctx.lsn}.#{from}")
+        SSETestClient.connect_sse(
+          ctx.port,
+          "/events?table=events&last_event_id=#{ctx.lsn}.#{from}"
+        )
 
       on_exit(fn -> :gen_tcp.close(sock) end)
 

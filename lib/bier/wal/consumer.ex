@@ -404,7 +404,7 @@ defmodule Bier.Wal.Consumer do
 
   defp deliver(state, %{overflow: true, tables: tables}, _lsn, _commit_at) do
     table_keys = MapSet.to_list(tables)
-    Buffer.drop(state.conf.name, table_keys)
+    forget(state, table_keys)
 
     for table_key <- table_keys,
         do:
@@ -465,6 +465,23 @@ defmodule Bier.Wal.Consumer do
           {:bier_wal_reset, "history_evicted"}
         )
       end
+
+      :ok
+  end
+
+  # The same guard for the drop an oversized transaction asks for. A Buffer
+  # that cannot answer is either gone — and its history with it, which the
+  # restart that follows announces — or busy, in which case the request is
+  # still in its mailbox and the drop happens late. Neither is worth this
+  # process, and the subscribers are told `transaction_too_large` either way.
+  defp forget(state, table_keys) do
+    Buffer.drop(state.conf.name, table_keys)
+  catch
+    :exit, _reason ->
+      Logger.warning(
+        "Bier WAL consumer for #{inspect(state.conf.name)} could not drop the history " <>
+          "of an oversized transaction's tables (buffer unavailable)"
+      )
 
       :ok
   end

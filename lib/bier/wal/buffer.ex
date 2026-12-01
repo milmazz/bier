@@ -161,7 +161,7 @@ defmodule Bier.Wal.Buffer do
     state =
       Enum.reduce(entries, state, fn {cursor, table_key, event}, acc ->
         {acc, event} = intern_relation(acc, table_key, event)
-        :ets.insert(acc.tid, {{table_key, cursor}, event})
+        :ets.insert(acc.tid, {{table_key, cursor}, own_bytes(event)})
         counts = Map.update(acc.counts, table_key, 1, &(&1 + 1))
         oldest = restore_oldest(acc.oldest, table_key, cursor)
 
@@ -196,6 +196,28 @@ defmodule Bier.Wal.Buffer do
     end
   end
 
+  # A decoded event's binaries — column values, and the names in its relation
+  # — are slices of the socket read they arrived in, and ETS keeps a slice as
+  # a reference to the whole of it. Stored as decoded, one retained row kept
+  # its entire read alive, so a quiet table on a busy stream could pin many
+  # times what `events_buffer_size` rows are worth. Every slice is replaced by
+  # a copy of just its own bytes; a binary that already owns its bytes is
+  # left alone. The relation is walked once per table (when it is interned),
+  # not once per event.
+  defp own_bytes(binary) when is_binary(binary) do
+    if :binary.referenced_byte_size(binary) > byte_size(binary),
+      do: :binary.copy(binary),
+      else: binary
+  end
+
+  defp own_bytes(list) when is_list(list), do: Enum.map(list, &own_bytes/1)
+  defp own_bytes(struct) when is_struct(struct), do: struct
+
+  defp own_bytes(map) when is_map(map),
+    do: Map.new(map, fn {key, value} -> {own_bytes(key), own_bytes(value)} end)
+
+  defp own_bytes(other), do: other
+
   # Strip the relation off the stored entry, keeping one copy per table.
   #
   # A CHANGED relation invalidates that table's retained history: those
@@ -212,12 +234,12 @@ defmodule Bier.Wal.Buffer do
           state
 
         [] ->
-          :ets.insert(state.rel_tid, {table_key, relation})
+          :ets.insert(state.rel_tid, {table_key, own_bytes(relation)})
           state
 
         [_changed] ->
           state = forget_table(state, table_key)
-          :ets.insert(state.rel_tid, {table_key, relation})
+          :ets.insert(state.rel_tid, {table_key, own_bytes(relation)})
           state
       end
 

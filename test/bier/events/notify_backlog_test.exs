@@ -108,7 +108,10 @@ defmodule Bier.Events.NotifyBacklogTest do
       )
 
     SSETestClient.recv_until(sock, ": connected")
-    SSETestClient.wait_until(fn -> Bier.Events.Registry.subscriber_count(ctx.name, @channel) == 1 end)
+
+    SSETestClient.wait_until(fn ->
+      Bier.Events.Registry.subscriber_count(ctx.name, @channel) == 1
+    end)
 
     # One statement, one transaction: the whole burst is delivered at commit.
     # Distinct payloads, or PostgreSQL would collapse them into one.

@@ -228,9 +228,13 @@ defmodule Bier.Events do
   # control frames (`event: bier:reset`, `event: bier:closed`).
   # `events_channels` is held to the same reservation in `Bier.Config`; this
   # is the half of it that cannot be checked at boot, because the name comes
-  # from the database.
-  defp refused_outright?({schema, table}, config),
-    do: schema not in config.db_schemas or String.starts_with?(table, "bier:")
+  # from the database. A name holding a line break is refused for the same
+  # reason: it is written as the frame's `event:` field, where a line break
+  # starts a field of its own (`"orders\nevent: bier:closed"`).
+  defp refused_outright?({schema, table}, config) do
+    schema not in config.db_schemas or String.starts_with?(table, "bier:") or
+      String.contains?(schema <> table, ["\r", "\n"])
+  end
 
   # WAL table subscriptions require `events_publication`. `tables` is
   # guaranteed non-empty here (the `[]` clause on `authorize_tables/4`

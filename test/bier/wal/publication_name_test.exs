@@ -44,7 +44,8 @@ defmodule Bier.Wal.PublicationNameTest do
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
     end)
 
-    for pub <- publications(), do: Postgrex.query!(db, ~s(DROP PUBLICATION IF EXISTS "#{pub}"), [])
+    for pub <- publications(),
+        do: Postgrex.query!(db, ~s(DROP PUBLICATION IF EXISTS "#{pub}"), [])
 
     %{db: db}
   end
