@@ -328,7 +328,12 @@ defmodule Bier do
       jwt_secret: [
         type: {:or, [:string, nil]},
         default: env(:jwt_secret, nil),
-        doc: "Secret used to verify JWTs."
+        doc: """
+        Secret used to verify JWTs (PostgREST jwt-secret): the text of an HMAC
+        secret of at least 32 bytes, or — as JSON — a JWK or a JWK Set, every
+        key of which is tried. A PEM-encoded key is refused at boot; convert it
+        to a JWK. See `Bier.JWT.Keys`.
+        """
       ],
       jwt_aud: [
         type: {:or, [:string, nil]},

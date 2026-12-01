@@ -331,12 +331,28 @@ See [Schema-cache reload](#schema-cache-reload) below.
 
 Bier verifies both symmetric and asymmetric JWTs through `:jose`
 (`Bier.JWT`): HS256/384/512 (HMAC) as well as RS256/384/512, ES256/384/512,
-PS256/384/512, and EdDSA. Which family applies is decided by the shape of
-`jwt_secret` — a JWK (a JSON object with `kty`, or a JWK Set) selects
-asymmetric verification, any other secret an HMAC `oct` key — not by the
-token's own `alg` header, and each key type carries a fixed algorithm
-allowlist. This keeps a public JWK from ever being usable as an HMAC key
-(rejecting alg-confusion attempts) and rejects `alg: none` outright.
+PS256/384/512, and EdDSA. What a token is verified against is decided by the
+shape of `jwt_secret`, not by the token's own `alg` header:
+
+* a **JWK Set** (a JSON object with a `keys` list) contributes every key it
+  lists, and a token is accepted when any one of them verifies it — so a set
+  can hold the old and the new key during a rotation, or an identity
+  provider's whole published document;
+* a single **JWK** (a JSON object with `kty`) is one key;
+* any other value is the text of an HMAC secret.
+
+Each key verifies only the algorithms of its own type: a `kty: "oct"` key
+HS256/384/512, an `RSA` key RS\*/PS\*, an `EC` key ES\*, an `OKP` key EdDSA.
+This keeps a public JWK from ever being usable as an HMAC key (rejecting
+alg-confusion attempts), also inside a set that holds an `oct` key, and
+`alg: none` is rejected outright. An entry of a set that is not a usable key
+is skipped; a set with no usable key verifies nothing. The keys are built
+once, when the configuration is validated (`Bier.JWT.Keys`).
+
+A **PEM**-encoded key (`-----BEGIN PUBLIC KEY-----` …) is not accepted: it is
+neither JSON form, so it would be read as an HMAC secret and tokens signed
+with the public key's own text would verify. Boot refuses it; convert the key
+to a JWK and configure that instead.
 
 `jwt_role_claim_key` is an [RFC 9535][] JSON Path into the decoded claims,
 e.g. `$.role` (default), `$["https://example.com/roles"][0]`, or
@@ -587,13 +603,15 @@ tables above (plus their deprecated aliases and the three
 Beyond per-field type checking (`Bier.schema/0`'s NimbleOptions types),
 `Bier.Config.new/2` and `Bier.CLI.Config.load/3` share most cross-field/semantic
 validators. They are not identical: `db_channel`, the three `events_*` rules,
-and the `db_schemas` non-emptiness rule run only on the library boot path, so
-the CLI reports those at `start_link/1` rather than at config load — which is
-what keeps `--dump-config` printing whatever it parsed.
+the `db_schemas` non-emptiness rule and the `jwt_secret` PEM rule run only on
+the library boot path, so the CLI reports those at `start_link/1` rather than
+at config load — which is what keeps `--dump-config` printing whatever it
+parsed.
 
 | Validator | Rule | Rejected with |
 | --- | --- | --- |
 | `jwt_secret` | A configured secret must be **≥ 32 bytes** (`byte_size/1` — octets, not characters) | `"The JWT secret must be at least 32 characters long."` |
+| `jwt_secret` | Must not be a PEM-encoded key (a value that begins, after any whitespace, with `-----BEGIN`) | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
 | `jwt_aud` | Any string is accepted, unless it contains `:`, in which case it must parse as an absolute URI (a scheme is required; a host is not) | `"jwt-aud should be a string or a valid URI"` |
 | `jwt_secret_is_base64` | When `true`, `jwt_secret` must decode as base64 after URL-safe normalization (`-`→`+`, `_`→`/`, `.`→`=`, whitespace stripped) | `"the jwt-secret is not valid base64"` |
 | `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter — or, failing that, as the deprecated pre-v16 leading-dot syntax (accepted with a boot warning) | `"failed to parse role-claim-key value (<input>)"` |
@@ -606,9 +624,10 @@ what keeps `--dump-config` printing whatever it parsed.
 | `events_publication` | Non-empty identifier, ≤ 63 bytes, no quotes, backslashes, commas, or null bytes | `"events-publication cannot be empty"` / `"...cannot exceed 63 bytes"` / `"events-publication cannot contain quotes, backslashes, commas, or null bytes"` |
 | `events_path` | Non-empty, and a single path segment (no `/`) | `"events-path cannot be empty"` / `"events-path must be a single path segment (no '/')"` |
 
-Every rule above except `db_channel`, the `events_*` rules, and the
-`db_schemas` non-emptiness/blank-entry rules reproduces PostgREST's own
-validation. `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
+Every rule above except `db_channel`, the `events_*` rules, the
+`db_schemas` non-emptiness/blank-entry rules and the `jwt_secret` PEM rule
+reproduces PostgREST's own validation (PostgREST reads a PEM text as an HMAC
+secret without comment). `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
 validates it at boot because `Postgrex.Notifications.listen/3` would
 otherwise raise the same violation at connect time, turning a configuration
 mistake into a crash loop instead of a clean startup failure.

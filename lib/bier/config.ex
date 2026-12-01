@@ -9,6 +9,7 @@ defmodule Bier.Config do
   properly.
   """
 
+  alias Bier.JWT.Keys
   alias Bier.JWT.RoleClaim
 
   # Schemas PostgREST v16.0 refuses to expose through `db-schemas`
@@ -57,6 +58,7 @@ defmodule Bier.Config do
           db_channel: String.t(),
           db_channel_enabled: boolean(),
           jwt_secret: String.t() | nil,
+          jwt_keys: Keys.t() | nil,
           jwt_secret_is_base64: boolean(),
           jwt_aud: String.t() | nil,
           jwt_role_claim_path: RoleClaim.t(),
@@ -87,8 +89,9 @@ defmodule Bier.Config do
   # whenever one of them fails to start or crashes — a port already in use at
   # boot is enough. Nothing that prints it may print the secrets.
   # `app_settings` is on the list because `app.settings.*` is where an API's
-  # own secrets conventionally live.
-  @derive {Inspect, except: [:password, :jwt_secret, :app_settings]}
+  # own secrets conventionally live, and `jwt_keys` because the key built from
+  # an HMAC secret is that secret.
+  @derive {Inspect, except: [:password, :jwt_secret, :jwt_keys, :app_settings]}
   defstruct [
     :router,
     :hostname,
@@ -100,6 +103,7 @@ defmodule Bier.Config do
     :db_max_rows,
     :db_pre_request,
     :jwt_secret,
+    :jwt_keys,
     :jwt_aud,
     :server_cors_allowed_origins,
     :db_profile_default,
@@ -178,6 +182,7 @@ defmodule Bier.Config do
            validate_admin_server_port(conf[:admin_server_port], get_in(conf, [:router, :port])),
          :ok <- validate_db_schemas(Keyword.fetch!(conf, :db_schemas)),
          :ok <- validate_jwt_secret(conf[:jwt_secret]),
+         :ok <- validate_jwt_secret_not_pem(conf[:jwt_secret]),
          :ok <- validate_jwt_aud(conf[:jwt_aud]),
          :ok <- validate_db_channel(conf[:db_channel]),
          :ok <- validate_socket_mode(Keyword.get(conf, :server_unix_socket_mode, "660")),
@@ -187,7 +192,19 @@ defmodule Bier.Config do
          :ok <- validate_events_publication(conf[:events_publication]),
          {:ok, conf} <- decode_jwt_secret(conf),
          {:ok, conf} <- parse_jwt_role_claim_key(conf) do
-      {:ok, struct!(__MODULE__, conf)}
+      {:ok, struct!(__MODULE__, build_jwt_keys(conf))}
+    end
+  end
+
+  # Build the verification keys once, from the secret as it will be used (after
+  # any base64 decoding), so that verifying a token never parses the secret
+  # again — the counterpart of PostgREST's `decodeJWKS`, which fills
+  # `configJWKS` when the configuration is read. `jwt_secret` keeps the text:
+  # whether auth is configured at all is still asked of it.
+  defp build_jwt_keys(conf) do
+    case conf[:jwt_secret] do
+      nil -> conf
+      secret -> Keyword.put(conf, :jwt_keys, Keys.build(secret))
     end
   end
 
@@ -266,6 +283,33 @@ defmodule Bier.Config do
       :ok
     else
       {:error, "The JWT secret must be at least 32 characters long."}
+    end
+  end
+
+  @doc """
+  A PEM-encoded key is not a form `jwt-secret` takes. Nothing would reject it
+  on its own: a text that is neither a JWK nor a JWK Set is an HMAC secret, so
+  a PEM public key would boot cleanly and Bier would then accept HS256 tokens
+  signed *with the public key's text* — which is public. Refusing it at boot,
+  with a pointer at the JWK form, turns that silent misconfiguration into a
+  message.
+
+  The test is on what leads the value (after any whitespace): every PEM block
+  opens with `-----BEGIN`, and no JWK does. Bier-only and boot-only — PostgREST
+  has no such check, so the CLI parse layer (`--dump-config`) does not run it,
+  like the `db-schemas` emptiness rules.
+  """
+  @spec validate_jwt_secret_not_pem(String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_jwt_secret_not_pem(nil), do: :ok
+
+  def validate_jwt_secret_not_pem(secret) when is_binary(secret) do
+    if secret |> String.trim_leading() |> String.starts_with?("-----BEGIN") do
+      {:error,
+       "The JWT secret is a PEM-encoded key, which is not supported: it would be used as a " <>
+         "shared HMAC secret. Convert the key to a JWK (a JSON object with \"kty\") or a " <>
+         "JWK Set and configure that as jwt-secret."}
+    else
+      :ok
     end
   end
 

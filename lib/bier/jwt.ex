@@ -41,18 +41,25 @@ defmodule Bier.JWT do
       not 'none'"`. That jose message is surfaced verbatim as the response
       `details`, so it is carried in the error term.
     * otherwise the key set is filtered by what can verify the header's `alg`
-      and each candidate is tried; nothing verifying is `KeyError`. Bier holds a
-      single configured key, so its "wrong secret", "wrong key type" and
-      "algorithm mismatch" outcomes are one bucket (`:jwt_invalid`), rendered
-      with jose's `"None of the keys was able to decode the JWT"` details.
+      and each candidate is tried; nothing verifying is `KeyError`. Bier does
+      the same over `Bier.JWT.Keys`, so its "wrong secret", "wrong key type",
+      "algorithm mismatch" and "no key of the set" outcomes are one bucket
+      (`:jwt_invalid`), rendered with jose's `"None of the keys was able to
+      decode the JWT"` details.
 
-  Signatures are verified through `:jose`. The configured secret selects the key:
-  a JWK (a JSON object with `kty`, or a JWK Set) verifies asymmetric algorithms
-  (RS*/ES*/PS*/EdDSA); any other secret is an HMAC `oct` key (HS256/384/512).
-  Routing on the secret — not just the token's `alg` — keeps a public JWK from
-  ever being used as an HMAC key (an algorithm-confusion attempt is rejected).
+  Signatures are verified through `:jose`. The configured secret selects the
+  keys (`Bier.JWT.Keys`): a JWK Set contributes every key it lists, a JWK (a
+  JSON object with `kty`) one key, and any other secret is the text of an HMAC
+  key. Each key verifies only the algorithms of its own type — an `oct` key
+  HS256/384/512, an RSA key RS*/PS*, an EC key ES*, an OKP key EdDSA — so
+  routing is on the key, not just the token's `alg`, and a public JWK can never
+  be used as an HMAC key (an algorithm-confusion attempt is rejected).
   `alg: none` never reaches that step: an unsecured token is rejected while the
   token is still being parsed, so it can never authenticate.
+
+  Wherever a `secret` is taken below it is either the secret's text or the
+  `Bier.JWT.Keys` already built from it. `Bier.Config` builds them once, as
+  `jwt_keys`; given the text, the keys are built for that one call.
 
   Returns `{:ok, %{role: role | nil, claims: map, claims_json: raw_json}}` where
   `claims_json` is the exact decoded payload JSON segment (re-encoded canonically)
@@ -66,7 +73,11 @@ defmodule Bier.JWT do
   results; `verify/4` recomposes all three for direct (uncached) use.
   """
 
+  alias Bier.JWT.Keys
   alias Bier.JWT.RoleClaim
+
+  @typedoc "A configured `jwt-secret`: its text, or the keys built from it."
+  @type secret :: String.t() | Keys.t()
 
   @default_role_claim_path [{:name, :dot, "role"}]
 
@@ -82,7 +93,7 @@ defmodule Bier.JWT do
   (`Bier.JWT.RoleClaim`) locating the role inside the claims; it defaults to
   PostgREST's `$.role`.
   """
-  @spec verify(String.t() | nil, String.t() | nil, String.t() | nil, RoleClaim.t()) ::
+  @spec verify(String.t() | nil, secret() | nil, String.t() | nil, RoleClaim.t()) ::
           {:ok, :anonymous}
           | {:ok, %{role: String.t() | nil, claims: map(), claims_json: String.t()}}
           | {:error, atom() | {atom(), term()}}
@@ -104,7 +115,7 @@ defmodule Bier.JWT do
   `verify_token/4` directly — keeping the check in one place means the two
   callers can't drift apart on it.
   """
-  @spec precheck(String.t() | nil, String.t() | nil) ::
+  @spec precheck(String.t() | nil, secret() | nil) ::
           {:ok, :anonymous} | {:ok, String.t()} | {:error, :empty | :no_secret}
   def precheck(nil, _secret), do: {:ok, :anonymous}
 
@@ -132,14 +143,17 @@ defmodule Bier.JWT do
   used for `request.jwt.claims`. Assumes a non-empty token and a present
   secret — callers keep the `:empty`/`:no_secret` pre-checks. `Bier.JwtCache`
   caches exactly this function's successful result, keyed by the token.
+
+  `secret` is the secret's text or, to skip parsing it, the `Bier.JWT.Keys`
+  built from it (`Bier.Config`'s `jwt_keys`).
   """
-  @spec decode_and_verify(String.t(), String.t()) ::
+  @spec decode_and_verify(String.t(), secret()) ::
           {:ok, map(), String.t()} | {:error, atom() | {atom(), term()}}
   def decode_and_verify(token, secret) do
     case String.split(token, ".") do
       [header_b64, payload_b64, signature_b64] ->
-        with {:ok, payload_raw} <- parse_compact(header_b64, payload_b64, signature_b64),
-             :ok <- verify_signature(token, secret),
+        with {:ok, alg, payload_raw} <- parse_compact(header_b64, payload_b64, signature_b64),
+             :ok <- verify_signature(token, alg, keys(secret)),
              {:ok, claims} <- decode_claims(payload_raw) do
           {:ok, claims, Bier.json_library().encode!(claims)}
         end
@@ -177,10 +191,10 @@ defmodule Bier.JWT do
   defp parse_compact(header_b64, payload_b64, signature_b64) do
     with {:ok, header_raw} <- base64url_decode(header_b64),
          {:ok, header} <- json_object(header_raw),
-         :ok <- check_header(header),
+         {:ok, alg} <- header_alg(header),
          {:ok, payload_raw} <- base64url_decode(payload_b64),
          {:ok, _signature} <- base64url_decode(signature_b64) do
-      {:ok, payload_raw}
+      {:ok, alg, payload_raw}
     else
       :error -> {:error, :bad_crypto}
       {:error, _reason} = error -> error
@@ -189,44 +203,35 @@ defmodule Bier.JWT do
 
   # jose-jwt's `FromJSON JwtHeader`: `alg: "none"` is the unsecured header;
   # every other header has to carry a string `alg` to parse at all.
-  defp check_header(%{"alg" => "none"}), do: {:error, {:bad_algorithm, @unsecured_details}}
-  defp check_header(%{"alg" => alg}) when is_binary(alg), do: :ok
-  defp check_header(_header), do: :error
+  defp header_alg(%{"alg" => "none"}), do: {:error, {:bad_algorithm, @unsecured_details}}
+  defp header_alg(%{"alg" => alg}) when is_binary(alg), do: {:ok, alg}
+  defp header_alg(_header), do: :error
 
   # ---- signature ----------------------------------------------------------
 
-  @hmac_algs ~w(HS256 HS384 HS512)
-  @asymmetric_algs ~w(RS256 RS384 RS512 ES256 ES384 ES512 PS256 PS384 PS512 EdDSA)
+  defp keys(%Keys{} = keys), do: keys
+  defp keys(secret) when is_binary(secret), do: Keys.build(secret)
 
-  # Verify the signature with `:jose`, routing on the SECRET rather than only the
-  # token's `alg`: a JWK-shaped secret (a public key) is verified asymmetrically,
-  # any other secret as an HMAC `oct` key. Each key type carries a fixed algorithm
-  # allowlist, so a token whose `alg` doesn't match the key type — an HS256 token
-  # presented against a public JWK (algorithm confusion) — is rejected, the same
-  # filtering jose-jwt's `canDecodeJws` does before it tries a key.
-  # `JOSE.JWS.verify_strict/3` compares HMACs in constant time, and a
-  # malformed-key raise is caught here as an unverifiable token.
-  defp verify_signature(token, secret) do
-    {jwk, allowed} = key_and_algs(secret)
-
-    case JOSE.JWS.verify_strict(jwk, allowed, token) do
-      {true, _payload, _jws} -> :ok
-      _ -> {:error, :jwt_invalid}
+  # Verify the signature with `:jose` against every key whose type can verify
+  # the token's `alg` — the filtering jose-jwt's `canDecodeJws` does before it
+  # tries a key — and accept the first that does. Routing is therefore on the
+  # KEY rather than only the token's `alg`: an HS256 token presented against a
+  # public JWK (algorithm confusion) finds no candidate at all. The token's
+  # `alg` is also the whole allowlist handed to `:jose` for the attempt.
+  defp verify_signature(token, alg, %Keys{} = keys) do
+    if keys |> Keys.for_alg(alg) |> Enum.any?(&verifies?(&1, alg, token)) do
+      :ok
+    else
+      {:error, :jwt_invalid}
     end
-  rescue
-    _ -> {:error, :jwt_invalid}
   end
 
-  # Build the verification key + its algorithm allowlist from the configured
-  # secret. A JWK (a JSON object with `kty`, or the first key of a JWK Set) is an
-  # asymmetric key; anything else is an HMAC `oct` key. Pinning the allowlist to
-  # the key type is what stops the two families from crossing.
-  defp key_and_algs(secret) do
-    case Bier.json_library().decode(secret) do
-      {:ok, %{"keys" => [key | _]}} when is_map(key) -> {JOSE.JWK.from_map(key), @asymmetric_algs}
-      {:ok, %{"kty" => _} = map} -> {JOSE.JWK.from_map(map), @asymmetric_algs}
-      _ -> {JOSE.JWK.from_oct(secret), @hmac_algs}
-    end
+  # `JOSE.JWS.verify_strict/3` compares HMACs in constant time; a key `:jose`
+  # raises on is one that did not verify.
+  defp verifies?(jwk, alg, token) do
+    match?({true, _payload, _jws}, JOSE.JWS.verify_strict(jwk, [alg], token))
+  rescue
+    _error -> false
   end
 
   # ---- claims validation --------------------------------------------------
