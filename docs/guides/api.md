@@ -488,7 +488,9 @@ primary key, `DELETE` removes rows. All four accept `?select=` to shape a
 `return=representation` body, and (except `DELETE`) `?columns=` to restrict
 which JSON payload keys become target columns (others are ignored; an
 unknown listed column is 400 `PGRST204`; a blank `?columns=` is 400
-`PGRST100`).
+`PGRST100`). A request body larger than `server_max_body_size` — 8 MB by
+default — is refused with 413 `BIER005`; raise the option for larger bulk
+loads.
 
 Inserting into `check_ins` requires the `brewery_member` role — `web_anon`
 has no `INSERT` grant. The examples below assume an authenticated request;
@@ -891,6 +893,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST205` | 404 | Unknown table/view. |
 | `PGRST300` | 500 | No `jwt_secret` is configured but a JWT was presented — a server misconfiguration, not a bad token. |
 | `PGRST301`–`PGRST303` | 401 | JWT verification failures (missing/malformed/expired token, audience mismatch) — see [Authentication](../tutorials/authentication.md). Note: the no-`jwt_secret`-configured case is also reported as `PGRST301` on some code paths, and like `PGRST300` above, as a **500** rather than 401 (`Bier.Plugs.FallbackController`). |
+| `BIER005` | 413 | The request body is larger than `server_max_body_size` (8 MB by default; see the [configuration guide](configuration.md)). A Bier code: PostgREST sets no limit. A body far over the limit (more than twice it, or chunked) is not read to its end, and the connection is closed with the response. |
 | `PGRSTX00` | 500 | The query string is not valid UTF-8 once percent-decoded (`?name=eq.%E9`). PostgREST reports it as an internal error rather than a 400, and Bier matches it: the message names the offending byte, and the response carries none of the CORS or trace headers. Applies to relation requests, `/rpc/<fn>` and the root; the events endpoint is unaffected. |
 
 Postgres errors raised from within a query or function pass through with

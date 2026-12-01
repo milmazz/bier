@@ -471,7 +471,33 @@ defmodule Bier.CLI.Config do
       end
     end)
     |> put_app_settings(env, file)
+    |> put_max_body_size(env)
     |> validate()
+  end
+
+  # `server_max_body_size` is Bier's own setting, not a PostgREST key: it has no
+  # `PGRST_*` variable, no config-file or in-database spelling, and no line in
+  # `--dump-config` (whose output is PostgREST's, key for key). The standalone
+  # server still needs a way to set it, so it is read from one `BIER_*`
+  # variable and carried under a key `dump/1` leaves out.
+  @max_body_size_env "BIER_SERVER_MAX_BODY_SIZE"
+  @max_body_size_key "bier.server-max-body-size"
+
+  defp put_max_body_size({:error, _} = err, _env), do: err
+
+  defp put_max_body_size({:ok, resolved}, env) do
+    case Map.fetch(env, @max_body_size_env) do
+      :error ->
+        {:ok, resolved}
+
+      {:ok, raw} ->
+        case Integer.parse(raw) do
+          # 0 lifts the limit (`nil` for `Bier.start_link/1`).
+          {0, ""} -> {:ok, Map.put(resolved, @max_body_size_key, :unlimited)}
+          {bytes, ""} when bytes > 0 -> {:ok, Map.put(resolved, @max_body_size_key, bytes)}
+          _ -> {:error, "#{@max_body_size_env} must be a number of bytes, or 0 for no limit"}
+        end
+    end
   end
 
   @app_settings_env_prefix "PGRST_APP_SETTINGS_"
@@ -698,7 +724,15 @@ defmodule Bier.CLI.Config do
 
     router = [port: resolved["server-port"], scheme: :http]
 
-    direct ++ [router: router] ++ db_uri_opts(resolved["db-uri"])
+    direct ++ [router: router] ++ max_body_size_opts(resolved) ++ db_uri_opts(resolved["db-uri"])
+  end
+
+  defp max_body_size_opts(resolved) do
+    case Map.fetch(resolved, @max_body_size_key) do
+      :error -> []
+      {:ok, :unlimited} -> [server_max_body_size: nil]
+      {:ok, bytes} -> [server_max_body_size: bytes]
+    end
   end
 
   @doc """
@@ -858,7 +892,8 @@ defmodule Bier.CLI.Config do
   """
   @spec dump(map()) :: iodata()
   def dump(resolved) do
-    {app_settings, keyed} = Map.pop(resolved, "app.settings", %{})
+    {app_settings, keyed} =
+      resolved |> Map.delete(@max_body_size_key) |> Map.pop("app.settings", %{})
 
     app_settings
     |> Map.new(fn {name, value} -> {@app_settings_key_prefix <> name, value} end)

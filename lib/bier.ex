@@ -402,6 +402,19 @@ defmodule Bier do
         effects must not be interrupted.
         """
       ],
+      server_max_body_size: [
+        type: {:or, [:pos_integer, nil]},
+        default: env(:server_max_body_size, 8_000_000),
+        doc: """
+        The largest request body, in bytes, the instance will read; a larger
+        one is refused with `413 BIER005`. Defaults to 8 MB, the limit
+        `Plug.Parsers` gives every other Plug application. `nil` lifts the
+        limit, which is PostgREST's behavior — only do that behind a proxy
+        that enforces one of its own, because the body is read before the
+        request is authenticated. A Bier extension; on the standalone server
+        it is set with `BIER_SERVER_MAX_BODY_SIZE` (`0` for no limit).
+        """
+      ],
       server_timing_enabled: [
         type: :boolean,
         default: env(:server_timing_enabled, false),

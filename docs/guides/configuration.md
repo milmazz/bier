@@ -137,10 +137,29 @@ set from the standalone/CLI surface at all).
 | `server_host` | `string` | `"!4"` | `PGRST_SERVER_HOST` |
 | `server_unix_socket` | `string \| nil` | `nil` | `PGRST_SERVER_UNIX_SOCKET` |
 | `server_unix_socket_mode` | `string` | `"660"` | `PGRST_SERVER_UNIX_SOCKET_MODE` |
+| `server_max_body_size` | `pos_integer \| nil` | `8_000_000` | — (Bier-only; the standalone server reads `BIER_SERVER_MAX_BODY_SIZE`) |
 
 `admin_server_port`, when set, starts a second Bandit listener serving `/live`,
 `/ready` and `/ready/wal` (see the [Observability guide](observability.md)); it must
 differ from `router[:port]` (see [Validators](#validators)).
+
+`server_max_body_size` is the largest request body, in bytes, Bier will read.
+A larger one is refused with `413 BIER005`, and nothing beyond the limit is
+ever held in memory. A body whose `Content-Length` is at most twice the limit
+is read and discarded before the answer is sent, so a client that is still
+uploading reliably receives it and the connection stays usable; one declared
+larger than that, or a chunked body that runs past the limit, is not read any
+further and (on HTTP/1.1) the connection is closed with the response, which a
+client still sending may see as a reset. The body is read
+before the request is authenticated and before its target is resolved, for
+every method, so this is the bound on what any client can make the server
+hold in memory per request. The default is the 8 MB `Plug.Parsers` gives
+every Plug application. `nil` lifts the limit, which is how PostgREST behaves;
+do that only behind a proxy that enforces a limit of its own. It is not a
+PostgREST key, so it has no `PGRST_*` variable, no config-file or in-database
+spelling and no line in `--dump-config`: the standalone server takes it from
+`BIER_SERVER_MAX_BODY_SIZE` (a number of bytes, `0` for no limit; anything
+else is a boot error).
 
 ### Postgres connection & pool
 

@@ -129,6 +129,7 @@ equivalents):
 | `jwt_role_claim_key` | `"$.role"` | RFC 9535 JSON Path to the role inside the JWT claims. |
 | `client_error_verbosity` | `"verbose"` | Error envelope shape; `"minimal"` drops `details`/`hint`. |
 | `url_use_legacy_target_names` | `true` | Allow filters/orders to address an aliased embed by its relation name (deprecated, warns). |
+| `server_max_body_size` | `8_000_000` | Largest request body, in bytes; a larger one is a 413. `nil` for no limit (a Bier extension). |
 | `server_cors_allowed_origins` | `nil` | Comma-separated CORS allow-list. |
 | `server_timing_enabled` | `false` | Emit a `Server-Timing` header. |
 | `server_trace_header` | `nil` | Request header (e.g. `X-Request-Id`) echoed on the response. |
