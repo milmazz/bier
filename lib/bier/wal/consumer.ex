@@ -43,6 +43,13 @@ defmodule Bier.Wal.Consumer do
   # knob — `events_max_tx_events` is the knob operators reason about.
   @max_tx_bytes 64 * 1024 * 1024
 
+  # A stream that ran at least this long was a working stream; one that ended
+  # sooner is treated as failing, and its successor is delayed (see
+  # `handle_disconnect/1`). Long enough to catch a stream that dies on its
+  # first change, short enough that a connection dropped now and then is
+  # still restarted at once.
+  @stable_stream_ms 5_000
+
   def start_link(%Bier.Config{} = conf) do
     {pg_opts, _} =
       Keyword.split(Bier.postgrex_opts(conf), [
@@ -79,7 +86,21 @@ defmodule Bier.Wal.Consumer do
 
   @impl true
   def init(conf) do
-    {:ok, %{conf: conf, registry: %{}, tx: nil, slot: nil, slot_backoff: nil, confirmed: 0}}
+    {:ok,
+     %{
+       conf: conf,
+       registry: %{},
+       tx: nil,
+       slot: nil,
+       slot_backoff: nil,
+       # When the current stream was started (monotonic ms), and how long to
+       # wait before starting the next one if it does not last — see
+       # `handle_disconnect/1`.
+       stream_started_at: nil,
+       stream_backoff: nil,
+       retry_timer: nil,
+       confirmed: 0
+     }}
   end
 
   @impl true
@@ -94,7 +115,22 @@ defmodule Bier.Wal.Consumer do
     # slot restarts at the current LSN, so the transaction is never resent.
     # `registry` stays: pgoutput re-sends every Relation per walsender
     # session before any row that needs it.
-    create_slot(%{state | slot_backoff: nil, tx: nil})
+    state = %{state | slot_backoff: nil, tx: nil}
+
+    # A stream that just failed is not restarted at once (see
+    # `handle_disconnect/1`): the slot is created when the delay is over.
+    case state.stream_backoff do
+      nil ->
+        create_slot(state)
+
+      backoff ->
+        Logger.warning(
+          "Bier WAL consumer for #{inspect(state.conf.name)}: the replication stream ended " <>
+            "within #{div(@stable_stream_ms, 1000)}s of starting — restarting it in #{backoff}ms"
+        )
+
+        {:noreply, schedule_slot_retry(state, backoff)}
+    end
   end
 
   # The same discard, at the moment the connection is lost. `handle_connect/1`
@@ -104,8 +140,58 @@ defmodule Bier.Wal.Consumer do
   # for the whole outage. The reset in `handle_connect/1` stays as cheap
   # insurance: it costs nothing and keeps a fresh session from ever starting
   # with leftover state, whatever path led to it.
+  #
+  # This is also where a stream that did not last is noticed. A stream error
+  # (a `START_REPLICATION` the server refuses, a publication dropped under a
+  # running feed, which then fails on every change it decodes) lands here and
+  # postgrex reconnects IMMEDIATELY — its `:reconnect_backoff` only covers a
+  # failing `connect`. `handle_connect/1` used to create a new slot just as
+  # immediately, so a stream that kept failing cycled at connection-setup
+  # speed: a slot, a Buffer generation bump and a `stream_restarted` pushed at
+  # every subscriber per cycle (37 a second were observed), each of which the
+  # documented client contract answers with a bootstrapping `GET`. The guard
+  # in `handle_result/2` below only ever covered a failing slot CREATION.
+  #
+  # So a stream that ended within `@stable_stream_ms` of starting earns the
+  # next attempt a delay, on the same escalating backoff slot creation uses;
+  # one that lasted clears it, and is restarted at once like any dropped
+  # connection. Each stream that does start is still announced — the changes
+  # between two streams are gone, and subscribers have to be told — but the
+  # announcements are now as far apart as the attempts.
   @impl true
-  def handle_disconnect(state), do: {:noreply, %{state | tx: nil}}
+  def handle_disconnect(state) do
+    cancel_slot_retry(state)
+
+    {:noreply,
+     %{
+       state
+       | tx: nil,
+         retry_timer: nil,
+         stream_started_at: nil,
+         stream_backoff: stream_backoff(state)
+     }}
+  end
+
+  # No stream was running (the connection was lost while waiting for, or
+  # creating, a slot): nothing new was learned, the delay stands.
+  defp stream_backoff(%{stream_started_at: nil, stream_backoff: backoff}), do: backoff
+
+  defp stream_backoff(%{stream_started_at: started_at, stream_backoff: backoff}) do
+    if System.monotonic_time(:millisecond) - started_at < @stable_stream_ms,
+      do: next_backoff(backoff),
+      else: nil
+  end
+
+  # One retry outstanding at a time: a second timer, left over from a
+  # connection that has since been replaced, would ask for a slot on a
+  # connection that is already streaming.
+  defp schedule_slot_retry(state, backoff) do
+    cancel_slot_retry(state)
+    %{state | retry_timer: Process.send_after(self(), :bier_wal_retry_slot, backoff)}
+  end
+
+  defp cancel_slot_retry(%{retry_timer: nil}), do: :ok
+  defp cancel_slot_retry(%{retry_timer: timer}), do: Process.cancel_timer(timer)
 
   # Minted fresh on every attempt, never in init/1: the slot is TEMPORARY
   # and tied to the connection that created it, so reusing a name minted
@@ -147,7 +233,7 @@ defmodule Bier.Wal.Consumer do
     {:stream,
      "START_REPLICATION SLOT #{state.slot} LOGICAL 0/0 " <>
        "(proto_version '1', publication_names '#{publication_names(state.conf)}')", [],
-     %{state | slot_backoff: nil}}
+     %{state | slot_backoff: nil, stream_started_at: System.monotonic_time(:millisecond)}}
   end
 
   # CREATE_REPLICATION_SLOT failed (e.g. max_replication_slots exhausted, or
@@ -173,8 +259,7 @@ defmodule Bier.Wal.Consumer do
         "slot: #{Exception.message(error)} — retrying in #{backoff}ms"
     )
 
-    Process.send_after(self(), :bier_wal_retry_slot, backoff)
-    {:noreply, %{state | slot_backoff: backoff}}
+    {:noreply, schedule_slot_retry(%{state | slot_backoff: backoff}, backoff)}
   end
 
   # pgoutput reads `publication_names` as a list of SQL identifiers
@@ -192,7 +277,7 @@ defmodule Bier.Wal.Consumer do
     do: ~s("#{publication}")
 
   @impl true
-  def handle_info(:bier_wal_retry_slot, state), do: create_slot(state)
+  def handle_info(:bier_wal_retry_slot, state), do: create_slot(%{state | retry_timer: nil})
   def handle_info(_message, state), do: {:noreply, state}
 
   # 500ms doubling to a 30s ceiling, with jitter so N instances that lost

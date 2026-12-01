@@ -237,7 +237,21 @@ transient — a dropped connection reconnects, a failed slot creation retries
 on a backoff — and when it does crash it restarts on that supervisor's
 budget, never the instance's: the HTTP API, RPC and `channel=` events keep
 serving throughout, and table subscribers get a `stream_restarted` reset
-(see [Resume and reset](#resume-and-reset)). A crash of the ring buffer
+(see [Resume and reset](#resume-and-reset)).
+
+A stream that fails *after* it started is restarted too, but not at any
+speed. One that had been running for at least five seconds is restarted at
+once, like any dropped connection. One that ended sooner — a
+`START_REPLICATION` the server refuses, or a publication dropped under a
+running feed, which then fails on every change it decodes — earns its
+successor a delay on the same backoff slot creation uses (500ms, doubling to
+a 30s ceiling), logged as a warning each time. Every stream that does start
+is announced with `stream_restarted`, because whatever changed between two
+streams is gone; the backoff is what keeps a feed that cannot stay up from
+turning that into a reset, and a re-bootstrapping `GET` from every
+subscriber, many times a second. Such a feed is not given up on: it heals by
+itself once the cause is removed (the publication recreated, say), and
+`GET /ready/wal` keeps answering `200` in the meantime — watch the log. A crash of the ring buffer
 restarts the consumer with it and ends in the same `stream_restarted`
 reset — possibly preceded by a `history_evicted` one for tables whose
 transaction committed in the instant the buffer was down.
