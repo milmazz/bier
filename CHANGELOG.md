@@ -6,16 +6,135 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v0.4.0 — 2026-11-30
+
+**A security release: upgrade from any earlier version.** A review of the
+whole codebase ahead of this release found a SQL injection through
+`select=<col>::<type>` and several kinds of request that ran outside the
+requesting role. Both are in every release since v0.1.0, both are fixed here,
+and the details are under **Security** below. The conformance target also
+moves from PostgREST v16.4 to **v16.6**.
+
+**Upgrading from 0.3.** These can change what a working client or deployment
+sees:
+
+- `Prefer: handling=strict` with an unrecognized preference is now a 400
+  `PGRST122` on writes as well as reads; v0.3.0 performed the write.
+- A self-referencing foreign key's constraint name no longer works as an
+  embed target or hint, as in PostgREST v16.6. Embed by the table name (the
+  one-to-many side) or the foreign-key column (the many-to-one side).
+- A `select` cast naming a double-quoted type (`select=x::"MyType"`) is now a
+  400.
+- With auth configured, `db_root_spec` now authenticates the request and
+  runs the function as the request's role, so that role needs `EXECUTE` on
+  it.
+- A WAL `table=` subscription now needs `USAGE` on the table's schema, and
+  the events endpoint now runs `db_pre_request`.
+- A JSON `null` RPC argument is now SQL `NULL`. A function that was being
+  handed the string `"null"` will see the difference.
+
+### Security
+
+- **SQL injection through `select=<col>::<type>`.** The cast is the one part
+  of a `select` that reaches the statement as text, and it was appended as an
+  open `::<type>` suffix after a check that admitted spaces, dots and double
+  quotes. SQL keywords are letters and spaces, so a cast could continue the
+  statement — `::text from pg_roles union all select null` read any relation
+  the request's role could read, in any schema, exposed or not — and one
+  unbalanced `"` turned the following alias, which a quoted field name lets a
+  request fill with arbitrary text, into SQL. It was reachable without
+  authentication on any exposed relation, on plain columns, embedded columns
+  and aggregates alike. Casts are now rendered as `CAST(<expr> AS <type>)`,
+  as PostgREST renders them, so the type sits in a context only a type name
+  can complete, and a request's cast may no longer contain a double quote.
+  [Injection safety](docs/injection_safety.md#request-casts) has the full
+  account.
+- **Requests that ran outside the requesting role.** With `jwt_secret` or
+  `db_anon_role` set, every statement is meant to run in a transaction that
+  first switches to the request's role, sets the `request.*` GUCs and calls
+  `db_pre_request`. Five kinds of statement were issued on the pool directly
+  instead, as the role Bier connects with: the `count(*)` behind
+  `Prefer: count=exact` on an empty page and the `EXPLAIN` behind
+  `count=planned`/`estimated`; a relation's `application/vnd.pgrst.plan`; a
+  custom media type handler over a relation; a custom media type handler on
+  an RPC; and the `db_root_spec` function, which did not verify the request's
+  JWT at all. Where the connecting role has privileges of
+  its own — a table owner or superuser, as in the README's first example —
+  that bypassed the role's grants and row-level security: an anonymous request
+  could read a table through its custom media handler, and an exact count
+  became an oracle over rows RLS hides. Where it has none — the `NOINHERIT`
+  `authenticator` of the authentication tutorial — the same requests failed
+  with 403 `42501` instead, so `count=exact` on any empty result, every
+  `count=planned`, every relation plan and every custom media handler was
+  broken there. All five now run inside the request's transaction. The
+  conformance suite could not see this: it connects as a superuser and serves
+  these features from an instance with no auth.
+- **The events endpoint now runs `db_pre_request`.** It verified the JWT and
+  opened no transaction, so a hook that refuses a request everywhere else —
+  an API-key check, a revoked-token list — did not apply to
+  `GET /events`. The hook now runs once, when the subscription is requested,
+  inside the same auth context an API request gets, and what it raises is the
+  response. An instance with no hook is unaffected.
+- **WAL change feed: a `table=` subscription now requires `USAGE` on the
+  table's schema.** The check asked whether the role may `SELECT` a column of
+  the table with `has_column_privilege`, which reads the table's own ACL and
+  nothing else. A role holding a table grant through
+  `PUBLIC`, a shared group role or default privileges, but walled off by
+  having no `USAGE` on the schema, was refused `GET /orders` and handed every
+  row image by `GET /events?table=orders`. It is now refused both, with the
+  same `404 BIER003`.
+- **`Bier.Config` no longer prints its secrets.** The struct is the
+  supervisor's registered value, every child's start argument and several
+  processes' state, so OTP wrote it to the log — database password and JWT
+  secret included — whenever one of them failed to start or crashed; a
+  listener port already in use at boot was enough. `inspect/1` now omits
+  `password`, `jwt_secret` and `app_settings`.
 
 ### Changed
 
+- `Prefer: handling=strict` with an unrecognized preference is rejected with
+  400 `PGRST122` for `POST`, `PATCH`, `PUT` and `DELETE` as well as reads,
+  and for the plan and custom media types; v0.3.0 performed the write. The
+  guard also moved to where PostgREST v16.5 put it: before the relation
+  lookup and media negotiation (so it is the 400, not a 404 `PGRST205` or a
+  406 `PGRST107`), and after the rest of the request parse (so `PGRST100`,
+  `PGRST103`, `PGRST114` and `PGRST102` outrank it). `OPTIONS /rpc/<fn>` no
+  longer applies it.
+- Self-referencing foreign keys resolve as in PostgREST v16.6. The table
+  name selects the one-to-many side — it was a 300 `PGRST201`, both sides
+  being candidates — and a hint, `table!fk_column(...)`, selects that side
+  through one column; the foreign-key column as the target still selects the
+  many-to-one side. The constraint name is no longer a target or a hint for a
+  self-reference (now 400 `PGRST200`).
 - The `Dockerfile` builds the standalone image on Elixir 1.20.5 / OTP 29.1,
   from the Elixir 1.20 / OTP 29 line the project pins and CI tests with (it
   was still on Elixir 1.19.5 / OTP 28.5).
+- CI also runs the suite on PostgreSQL 18.
+
+### Added
+
+- A relation can be embedded from the table it references by the foreign
+  key's constraint name or by the referenced column
+  (`/country?select=name,id(name)`), and a hint may name the referenced
+  column of a single-column foreign key (`/capital?select=country!id(name)`),
+  as in PostgREST v16.6.
+- A query string that is not valid UTF-8 once percent-decoded answers 500
+  `PGRSTX00`, PostgREST's envelope for it, on relation requests, `/rpc/<fn>`
+  and the root, instead of failing in whichever parser met the bytes first.
 
 ### Fixed
 
+- A write requested with `Accept: application/vnd.pgrst.plan` is now
+  explained instead of executed. With `db_plan_enabled`, the plan media type
+  is offered to writes as well as reads, and the write path never looked at
+  it: `DELETE /orders` with a plan `Accept` deleted every row and answered
+  204, or returned the deleted rows labelled as a plan.
+- A JSON `null` RPC argument is SQL `NULL`. `POST /rpc/f` with
+  `{"note": null}` handed a `text` parameter the four-character string
+  `null`, and failed any other type with `invalid input syntax … "null"`.
+- A custom media type handler on an RPC is called with the request's
+  arguments, read-only on `GET`/`HEAD`; it was called with none.
+- `Bier.postgrest_version/0` returns `"16.6"`. It still said `"16.0"`.
 - WAL change feed: a `table=` subscription request no longer waits behind a
   lock on a published table. Authorization decided publication membership
   by reading `pg_publication_tables`, which from PostgreSQL 16 on opens
@@ -32,6 +151,15 @@ and this project adheres to
   could now cause. Which tables are subscribable is unchanged. On
   PostgreSQL 19, tables a `FOR ALL TABLES EXCEPT` publication excludes are
   refused, and left out of the boot-time partition warnings (#164).
+
+### Conformance
+
+- `spec/` bumped to `v16.6.0-suite.1`, which moves the upstream pin from
+  PostgREST v16.4 to **v16.6** and takes the tree from 832 to 860 cases, with
+  no fixture change: the escaped-exception `PGRSTX00` envelope (1535), the
+  `handling=strict` guard's new place in the request (1585–1590), the
+  remaining spread shapes (11145–11154), and self-referencing relationships
+  and hint shapes (11155–11165). All 855 active cases pass.
 
 ## v0.3.0 — 2026-11-29
 

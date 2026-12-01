@@ -31,7 +31,7 @@ Add `bier` to your dependencies:
 ```elixir
 def deps do
   [
-    {:bier, "~> 0.3"}
+    {:bier, "~> 0.4"}
   ]
 end
 ```
