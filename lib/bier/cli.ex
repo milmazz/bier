@@ -185,9 +185,11 @@ defmodule Bier.CLI do
   """
   @spec main([String.t()]) :: no_return()
   def main(argv) do
-    case run(argv, env: System.get_env()) do
+    env = System.get_env()
+
+    case run(argv, env: env) do
       {:boot, resolved} ->
-        boot(resolved)
+        boot(resolved, env)
 
       %{stdout: out, stderr: err, exit: code} ->
         emit(out, err, code)
@@ -203,8 +205,10 @@ defmodule Bier.CLI do
   # Bier's boot schema is stricter than the parse layer (which --dump-config
   # pins), so the resolved config is validated here, at boot — a rejected value
   # is fatal with the message on stderr, like the jwt-secret/admin-port fatals.
-  defp boot(resolved) do
-    case Config.validated_start_opts(resolved) do
+  # `env` is the same environment the in-database config was read with, so the
+  # pool resolves `db-uri` exactly as that read did.
+  defp boot(resolved, env) do
+    case Config.validated_start_opts(resolved, env) do
       {:ok, opts} ->
         {:ok, _} = Application.ensure_all_started(:bier)
         {:ok, _pid} = Bier.start_link(opts)

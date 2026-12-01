@@ -529,9 +529,18 @@ accepts both libpq forms PostgREST does:
   (whitespace-separated `key=value` pairs; single-quoted values have their
   quotes stripped — libpq's full quoting/escaping is not modeled).
 
-The default, `postgresql://` (an empty URI), carries no fields, so Bier's own
-`hostname`/`port`/`database`/etc. defaults apply unchanged. Of the URI's
-query parameters, only `sslmode` maps onto anything Bier exposes:
+Whatever the value leaves out is filled the way libpq fills it, since that is
+what PostgREST connects through: first from the `PGHOST`, `PGPORT`,
+`PGDATABASE`, `PGUSER` and `PGPASSWORD` environment variables, then
+`localhost` and `5432` for the host and port, and the user name for a missing
+database name. The default, `postgresql://` (an empty URI), carries no fields,
+so with it the whole connection comes from those variables; only when no
+database name and no user name can be found does Bier's own `database`
+default (`bier`) apply. The same resolution is used for the connection that
+reads the [in-database configuration](#in-database-configuration) at boot and
+for the pool that serves the API, so the two always reach the same database.
+
+Of the URI's query parameters, only `sslmode` maps onto anything Bier exposes:
 `require`, `verify-ca`, and `verify-full` all set `ssl: true` (Bier does not
 separately model libpq's certificate-verification depth); `disable`,
 `allow`, and `prefer` leave `ssl` at its default (`false`) — Postgrex offers

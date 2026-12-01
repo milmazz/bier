@@ -63,7 +63,7 @@ defmodule Bier.Application do
       # exactly as it does on the escript's run path.
       with {:ok, resolved} <- Config.load(env, nil, %{}),
            {:ok, resolved} <- apply_db_settings(resolved, env),
-           {:ok, opts} <- Config.validated_start_opts(resolved) do
+           {:ok, opts} <- Config.validated_start_opts(resolved, env) do
         {:ok, {Bier, opts}}
       end
     else

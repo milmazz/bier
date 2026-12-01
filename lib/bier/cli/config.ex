@@ -678,11 +678,18 @@ defmodule Bier.CLI.Config do
 
   @doc """
   Translate a resolved config map into a keyword list for `Bier.start_link/1`.
-  `:unset` optional keys are omitted so Bier's own defaults apply. `db-uri` is
-  parsed into discrete connection fields; `server-port` maps to `router[:port]`.
+  `:unset` optional keys are omitted so Bier's own defaults apply;
+  `server-port` maps to `router[:port]`.
+
+  `db-uri` becomes discrete connection fields through `connection_opts/2`, so
+  what the URI leaves out is filled from `env`'s `PG*` variables and libpq's
+  defaults — the same resolution the in-database config read uses. The two
+  connect to one database by construction: resolving them separately once had
+  `postgresql://app:secret@db` read its configuration from database `app` and
+  serve the API from Bier's library default, `bier`.
   """
-  @spec to_start_opts(map()) :: keyword()
-  def to_start_opts(resolved) do
+  @spec to_start_opts(map(), map()) :: keyword()
+  def to_start_opts(resolved, env \\ %{}) do
     direct =
       [
         client_error_verbosity: resolved["client-error-verbosity"],
@@ -724,7 +731,7 @@ defmodule Bier.CLI.Config do
 
     router = [port: resolved["server-port"], scheme: :http]
 
-    direct ++ [router: router] ++ max_body_size_opts(resolved) ++ db_uri_opts(resolved["db-uri"])
+    direct ++ [router: router] ++ max_body_size_opts(resolved) ++ connection_opts(resolved, env)
   end
 
   defp max_body_size_opts(resolved) do
@@ -743,12 +750,13 @@ defmodule Bier.CLI.Config do
   The parse layer deliberately accepts values Bier's schema rejects — e.g.
   `db-max-rows = 0` or a non-positive `server-port` (`:pos_integer` means ≥ 1)
   — because `--dump-config` must print whatever was parsed (conformance-pinned).
-  Boot paths call this instead of `to_start_opts/1` so those values become a
-  clean fatal message rather than a raised `MatchError`/`ArgumentError`.
+  Boot paths call this instead of `to_start_opts/2` so those values become a
+  clean fatal message rather than a raised `MatchError`/`ArgumentError`. They
+  pass the process environment as `env`, for the `PG*` fallbacks.
   """
-  @spec validated_start_opts(map()) :: {:ok, keyword()} | {:error, String.t()}
-  def validated_start_opts(resolved) do
-    opts = to_start_opts(resolved)
+  @spec validated_start_opts(map(), map()) :: {:ok, keyword()} | {:error, String.t()}
+  def validated_start_opts(resolved, env \\ %{}) do
+    opts = to_start_opts(resolved, env)
 
     case Bier.Config.new(opts, Bier.schema()) do
       {:ok, _conf} -> {:ok, opts}
@@ -763,7 +771,11 @@ defmodule Bier.CLI.Config do
   fields, with missing fields filled from the libpq-style `PG*` environment
   variables — PostgREST connects through libpq, which applies exactly these
   fallbacks — then `localhost`/`5432` defaults. Like libpq, a missing database
-  name falls back to the user name.
+  name falls back to the user name. `sslmode` rides along as `ssl:`.
+
+  Both of the standalone server's connections are built from this one result:
+  the in-database config read (`Bier.CLI.DbSettings`) and, through
+  `to_start_opts/2`, the pool.
   """
   @spec connection_opts(map(), map()) :: keyword()
   def connection_opts(resolved, env) do
