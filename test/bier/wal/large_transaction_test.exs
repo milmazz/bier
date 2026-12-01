@@ -122,8 +122,12 @@ defmodule Bier.Wal.LargeTransactionTest do
 
       insert_in_one_transaction(ctx.db, 1..@rows)
 
-      [first_id | _] = sock |> SSETestClient.recv_until(~r/^id: \S+\.0$/m) |> ids()
-      [lsn, "0"] = String.split(first_id, ".")
+      [first_id | _] = sock |> SSETestClient.recv_until(~r/^id: \S+\.0@\d+$/m) |> ids()
+      # The cursors below are written by hand as `<lsn>.<n>`, without the
+      # timeline a real `id:` ends in: a cursor that names none resumes by
+      # position alone (`Bier.Wal.CursorEpochHttpTest`).
+      [position, timeline] = String.split(first_id, "@")
+      [lsn, "0"] = String.split(position, ".")
       :gen_tcp.close(sock)
 
       # The whole transaction is in the ring's hands once a later one lands.
@@ -132,7 +136,7 @@ defmodule Bier.Wal.LargeTransactionTest do
       SSETestClient.recv_until(probe, ~s("note":"row-#{@rows + 1}"), "", 30_000)
       :gen_tcp.close(probe)
 
-      %{lsn: lsn}
+      %{lsn: lsn, timeline: timeline}
     end
 
     test "a cursor from the part that was evicted gets history_evicted", ctx do
@@ -161,7 +165,7 @@ defmodule Bier.Wal.LargeTransactionTest do
       refute stream =~ "bier:reset"
       # Events `from + 1 .. @rows - 1` of the big transaction, then the later row.
       assert length(ids(stream)) == @rows - 1 - from + 1
-      assert hd(ids(stream)) == "#{ctx.lsn}.#{from + 1}"
+      assert hd(ids(stream)) == "#{ctx.lsn}.#{from + 1}@#{ctx.timeline}"
     end
   end
 end

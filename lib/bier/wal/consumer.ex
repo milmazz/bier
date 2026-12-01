@@ -99,6 +99,9 @@ defmodule Bier.Wal.Consumer do
        stream_started_at: nil,
        stream_backoff: nil,
        retry_timer: nil,
+       # The timeline of the server this connection reached, asked for on
+       # every connect — see `handle_connect/1`.
+       epoch: nil,
        confirmed: 0
      }}
   end
@@ -115,10 +118,24 @@ defmodule Bier.Wal.Consumer do
     # slot restarts at the current LSN, so the transaction is never resent.
     # `registry` stays: pgoutput re-sends every Relation per walsender
     # session before any row that needs it.
-    state = %{state | slot_backoff: nil, tx: nil}
+    #
+    # The first thing asked of a new connection is which timeline its server
+    # is on. This connection may have reached a different server than the
+    # last one did — a standby promoted after a failover, a restored copy —
+    # and that server may hand out, for other changes, the very LSNs clients
+    # already hold as cursors. The timeline is what tells the two histories
+    # apart (`Bier.Wal.Cursor`), so it is asked of the replication connection
+    # itself, never of the API pool, which may be attached elsewhere while a
+    # failover is in progress. Forgotten here first: the previous
+    # connection's answer says nothing about this one.
+    {:query, "IDENTIFY_SYSTEM", %{state | slot_backoff: nil, tx: nil, epoch: nil}}
+  end
 
-    # A stream that just failed is not restarted at once (see
-    # `handle_disconnect/1`): the slot is created when the delay is over.
+  # With the timeline known (or not: see `timeline/1`), go on to the slot.
+  #
+  # A stream that just failed is not restarted at once (see
+  # `handle_disconnect/1`): the slot is created when the delay is over.
+  defp identified(state) do
     case state.stream_backoff do
       nil ->
         create_slot(state)
@@ -132,6 +149,19 @@ defmodule Bier.Wal.Consumer do
         {:noreply, schedule_slot_retry(state, backoff)}
     end
   end
+
+  # `IDENTIFY_SYSTEM` answers one row of text values. Anything else — a
+  # server or proxy that answers differently — leaves the timeline unknown,
+  # which costs the cursor its epoch and nothing more: resume then works as
+  # it did before cursors carried one.
+  defp timeline(%Postgrex.Result{rows: [[_systemid, timeline | _rest]]}) do
+    case Integer.parse(to_string(timeline)) do
+      {timeline, ""} when timeline > 0 -> timeline
+      _other -> nil
+    end
+  end
+
+  defp timeline(_result), do: nil
 
   # The same discard, at the moment the connection is lost. `handle_connect/1`
   # only runs after a SUCCESSFUL reconnect: through a database outage
@@ -214,7 +244,15 @@ defmodule Bier.Wal.Consumer do
      %{state | slot: slot}}
   end
 
+  # The answer to `handle_connect/1`'s `IDENTIFY_SYSTEM`, told apart from a
+  # slot creation's by its columns.
   @impl true
+  def handle_result(
+        [%Postgrex.Result{columns: ["systemid", "timeline" | _columns]} = result],
+        state
+      ),
+      do: identified(%{state | epoch: timeline(result)})
+
   def handle_result(results, state) when is_list(results) do
     # The slot now exists, so this is a real restart rather than another
     # failed attempt at one: history restarts at the current LSN, announce
@@ -225,7 +263,7 @@ defmodule Bier.Wal.Consumer do
     # subscriber twice a second. The documented client contract answers each
     # one with a fresh bootstrapping `GET`, so that turns a slot outage into
     # a request storm. One reset per successful restart, none per failure.
-    Buffer.new_generation(state.conf.name)
+    Buffer.new_generation(state.conf.name, state.epoch)
 
     for pid <- Events.table_subscribers(state.conf.name),
         do: send(pid, {:bier_wal_reset, "stream_restarted"})

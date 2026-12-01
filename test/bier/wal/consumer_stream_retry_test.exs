@@ -28,9 +28,26 @@ defmodule Bier.Wal.ConsumerStreamRetryTest do
     %{name: name, state: state}
   end
 
+  # A connect asks the server for its timeline first (`IDENTIFY_SYSTEM`, see
+  # `Bier.Wal.ConsumerEpochTest`); what this file is about is what follows the
+  # answer: the slot, or the delay before it.
+  defp connect(state) do
+    {:query, "IDENTIFY_SYSTEM", asked} = Consumer.handle_connect(state)
+
+    Consumer.handle_result(
+      [
+        %Postgrex.Result{
+          columns: ["systemid", "timeline", "xlogpos", "dbname"],
+          rows: [["7412345678901234567", "1", "0/0", "bier_test"]]
+        }
+      ],
+      asked
+    )
+  end
+
   # connect -> slot created -> START_REPLICATION issued.
   defp start_stream(state) do
-    {:query, _sql, connected} = Consumer.handle_connect(state)
+    {:query, _sql, connected} = connect(state)
     start_stream_on_slot(connected)
   end
 
@@ -44,14 +61,14 @@ defmodule Bier.Wal.ConsumerStreamRetryTest do
   # immediately, and calls handle_connect/1.
   defp fail_stream(state) do
     {:noreply, disconnected} = Consumer.handle_disconnect(state)
-    Consumer.handle_connect(disconnected)
+    connect(disconnected)
   end
 
   # As if the stream had been running for `ms` when it failed.
   defp aged(state, ms), do: %{state | stream_started_at: state.stream_started_at - ms}
 
   test "the first connect creates its slot at once", %{state: state} do
-    assert {:query, sql, _state} = Consumer.handle_connect(state)
+    assert {:query, sql, _state} = connect(state)
     assert sql =~ "CREATE_REPLICATION_SLOT"
   end
 
@@ -92,7 +109,7 @@ defmodule Bier.Wal.ConsumerStreamRetryTest do
   end
 
   test "a connection lost before any stream started is not held back", %{state: state} do
-    {:query, _sql, connected} = Consumer.handle_connect(state)
+    {:query, _sql, connected} = connect(state)
 
     assert {:query, _sql, _state} = fail_stream(connected)
   end

@@ -337,10 +337,15 @@ defmodule Bier.Events do
         Enum.each(channels, &Bier.Events.Registry.register(config.name, &1))
         Enum.each(tables, &Bier.Events.Registry.register_table(config.name, &1, role))
 
+        # The epoch is read AFTER registering. A stream restart sets the
+        # Buffer's epoch before it announces itself to the registered
+        # subscribers, so this process either reads the new one here or is
+        # told to read it again (`deliver_reset/7`).
         sub = %{
           columns: columns,
           tables: tables,
-          names: table_names(tables, config)
+          names: table_names(tables, config),
+          epoch: wal_epoch(config.name, tables)
         }
 
         # Registration happens BEFORE replay, so an event landing while
@@ -424,12 +429,23 @@ defmodule Bier.Events do
         {:live, conn, 0}
 
       raw ->
-        case Cursor.parse(raw) do
+        case Cursor.parse_with_epoch(raw) do
           # A malformed id is not a protocol error; start at the live head.
           :error -> {:live, conn, 0}
-          {:ok, cursor} -> replay(conn, config, sub, cursor)
+          {:ok, cursor, epoch} -> replay(conn, config, sub, {cursor, epoch})
         end
     end
+  end
+
+  # The timeline the WAL feed is on, rendered into every `id:` this
+  # subscriber is sent (`Bier.Wal.Cursor`). `nil` — an `id:` without one —
+  # for a subscription with no tables, and when the Buffer cannot say.
+  defp wal_epoch(_name, []), do: nil
+
+  defp wal_epoch(name, _tables) do
+    Buffer.epoch(name)
+  catch
+    :exit, _reason -> nil
   end
 
   # Nothing to replay for a channel-only subscription: skip the Buffer
@@ -439,8 +455,8 @@ defmodule Bier.Events do
   # since `authorize_tables/4` already refuses table subscriptions there.
   defp replay(conn, _config, %{tables: []}, _cursor), do: {:live, conn, 0}
 
-  defp replay(conn, config, sub, cursor) do
-    case replay_from_buffer(config.name, sub.tables, cursor) do
+  defp replay(conn, config, sub, {cursor, epoch}) do
+    case replay_from_buffer(config.name, sub.tables, cursor, epoch) do
       # The Buffer says WHY it cannot resume, and that reason is passed
       # through verbatim: a client told `history_evicted` after a restart
       # would recover as if only its own subscription fell behind, when in
@@ -459,7 +475,8 @@ defmodule Bier.Events do
           allowed = Map.fetch!(sub.columns, table_key)
           json = Render.data(event, event.commit_at, allowed)
           name = Map.fetch!(sub.names, table_key)
-          frame = SSE.frame(name, Bier.json_library().encode!(json), Cursor.encode(c))
+          id = Cursor.encode(c, sub.epoch)
+          frame = SSE.frame(name, Bier.json_library().encode!(json), id)
 
           case chunk_or_halt(conn, frame) do
             {:live, conn} -> {:cont, {:live, conn, delivered + 1}}
@@ -474,8 +491,11 @@ defmodule Bier.Events do
   # same treatment, so a Buffer between crash and restart (or gone for good
   # with a WAL supervisor that gave up) costs the client a `bier:reset`,
   # never a request that crashes after its 200 was sent.
-  defp replay_from_buffer(name, tables, cursor) do
-    Buffer.replay_after(name, tables, cursor, Buffer.generation(name))
+  #
+  # The cursor's epoch goes with it: a cursor issued on another timeline is a
+  # position in another history, whatever the position (`Bier.Wal.Buffer`).
+  defp replay_from_buffer(name, tables, cursor, epoch) do
+    Buffer.replay_after(name, tables, cursor, Buffer.generation(name), epoch)
   catch
     :exit, _reason -> {:reset, "stream_restarted"}
   end
@@ -565,18 +585,7 @@ defmodule Bier.Events do
         deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event)
 
       {:bier_wal_reset, reset_reason} ->
-        payload = Bier.json_library().encode!(%{"reason" => reset_reason})
-
-        # `bier:reset` carries no `id:` — there is nothing to resume from a
-        # reset — and the loop keeps running: the client stays subscribed
-        # across the consumer's reconnect.
-        case chunk(conn, SSE.frame("bier:reset", payload)) do
-          {:ok, conn} ->
-            loop(conn, config, sub, delivered, start, metadata)
-
-          {:error, reason} ->
-            finish(conn, delivered, start, Map.put(metadata, :reason, reason))
-        end
+        deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason)
 
       {:bier_wal_recheck, verdict} ->
         recheck(conn, config, sub, delivered, start, metadata, verdict)
@@ -600,6 +609,31 @@ defmodule Bier.Events do
           {:error, reason} ->
             finish(conn, delivered, start, Map.put(metadata, :reason, reason))
         end
+    end
+  end
+
+  # `bier:reset` carries no `id:` — there is nothing to resume from a reset —
+  # and the loop keeps running: the client stays subscribed across the
+  # consumer's reconnect.
+  #
+  # A restarted stream may be a stream from another server (a failover), on
+  # another timeline. The consumer sends this message after the Buffer's new
+  # generation, and before any event of it, so this is the moment to read the
+  # epoch the following `id:`s are issued in.
+  defp deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason) do
+    payload = Bier.json_library().encode!(%{"reason" => reset_reason})
+
+    sub =
+      if reset_reason == "stream_restarted",
+        do: %{sub | epoch: wal_epoch(config.name, sub.tables)},
+        else: sub
+
+    case chunk(conn, SSE.frame("bier:reset", payload)) do
+      {:ok, conn} ->
+        loop(conn, config, sub, delivered, start, metadata)
+
+      {:error, reason} ->
+        finish(conn, delivered, start, Map.put(metadata, :reason, reason))
     end
   end
 
@@ -639,7 +673,7 @@ defmodule Bier.Events do
       json = Render.data(event, event.commit_at, allowed)
       payload = Bier.json_library().encode!(json)
       name = Map.fetch!(sub.names, table_key)
-      frame = SSE.frame(name, payload, Cursor.encode(cursor))
+      frame = SSE.frame(name, payload, Cursor.encode(cursor, sub.epoch))
 
       case chunk(conn, frame) do
         {:ok, conn} ->

@@ -301,7 +301,9 @@ defmodule Bier.Wal.EventsHttpTest do
     # return a keepalive instead of the event this test is waiting for.
     frame = SSETestClient.recv_until(sock, "data: {")
     assert frame =~ "event: orders\n"
-    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0\n/
+    # `<LSN>.<sequence>@<timeline>` — the timeline suffix is #185's cursor
+    # epoch (`Bier.Wal.CursorEpochHttpTest`).
+    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0@\d+\n/
     data = decode_frame(frame)
     assert data["type"] == "INSERT"
     assert data["schema"] == @schema and data["table"] == "orders"
