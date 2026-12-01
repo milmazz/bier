@@ -82,6 +82,7 @@ defmodule Bier.Events do
   @spec handle(Plug.Conn.t(), Bier.Config.t()) :: Plug.Conn.t() | {:error, term()}
   def handle(%Plug.Conn{method: "GET"} = conn, config) do
     with {:ok, conn} <- ActionController.maybe_auth(bearer_fallback(conn), config),
+         :ok <- pre_request(conn, config),
          {:ok, channels, tables} <- parse_subscriptions(conn, config),
          :ok <- authorize(channels, config),
          role = resolve_role(conn),
@@ -93,6 +94,29 @@ defmodule Bier.Events do
   end
 
   def handle(_conn, _config), do: {:error, :method_not_allowed}
+
+  # `db-pre-request` gates this endpoint like every other one. It is where an
+  # operator refuses a revoked token, checks an API key or downgrades a role,
+  # and a subscription is a long-lived read of the same data — so the hook runs
+  # once, when the subscription is requested, inside the auth context an API
+  # request gets (the role switch and the `request.*` GUCs). What it raises is
+  # the response, exactly as on a read. Nothing else on this endpoint opens the
+  # request's transaction, which is why this has to be explicit; an instance
+  # with no hook pays no round trip for it.
+  defp pre_request(_conn, %{db_pre_request: nil}), do: :ok
+
+  defp pre_request(conn, config) do
+    case ActionController.auth_setup(conn, config) do
+      nil ->
+        :ok
+
+      auth ->
+        pool = Bier.Registry.via(config.name, Postgrex)
+
+        with {:ok, _result} <- Bier.QueryExecutor.query_in_context(pool, "SELECT 1", [], auth),
+             do: :ok
+    end
+  end
 
   # Collect every `channel`/`table` query param, each split on commas and
   # deduplicated. Repeated params and comma lists are equivalent. Tables
