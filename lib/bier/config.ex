@@ -34,7 +34,7 @@ defmodule Bier.Config do
           database: String.t(),
           username: String.t() | nil,
           password: String.t() | nil,
-          ssl: boolean(),
+          ssl: boolean() | keyword(),
           pool_size: pos_integer(),
           db_pool_max_idletime: pos_integer() | nil,
           server_host: String.t(),

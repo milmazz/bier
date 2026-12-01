@@ -193,7 +193,7 @@ else is a boot error).
 | `database` | `string` | `"bier"` | via `PGRST_DB_URI` (path component) |
 | `username` | `string \| nil` | `nil` | via `PGRST_DB_URI` (userinfo) |
 | `password` | `string \| nil` | `nil` | via `PGRST_DB_URI` (userinfo) |
-| `ssl` | `boolean` | `false` | via `PGRST_DB_URI` (`sslmode=require\|verify-ca\|verify-full` → `true`) |
+| `ssl` | `boolean \| keyword` | `false` | via `PGRST_DB_URI` (`sslmode=require\|verify-ca\|verify-full` → `true`; the keyword form is library-only) |
 | `pool_size` | `pos_integer` | `10` | `PGRST_DB_POOL` |
 | `db_pool_max_idletime` | `pos_integer \| nil` | `nil` (defaults to `30` on the standalone binary) | `PGRST_DB_POOL_MAX_IDLETIME` (alias `db-pool-timeout` / `PGRST_DB_POOL_TIMEOUT`) |
 | `db_prepared_statements` | `boolean` | `true` | `PGRST_DB_PREPARED_STATEMENTS` |
@@ -209,6 +209,31 @@ run to completion. `db_pool_max_idletime` maps onto DBConnection's
 `nil` is the default for `Bier.start_link/1` and application env, and it
 defers to the driver default; the standalone/CLI surface instead defaults this
 key to `30` when it is not overridden.
+
+`ssl` decides whether, and how, Bier's database connections — the pool, the
+`LISTEN` connections and the replication connection — use TLS:
+
+* `false` (the default): plain TCP.
+* `true`: TLS, verifying the server's certificate against the operating
+  system's trust store **and** checking its host name. That is libpq's
+  `verify-full` against public CAs; a server whose certificate comes from a
+  private CA, or is self-signed, is refused.
+* a keyword list: TLS with those Erlang `:ssl` client options, handed to
+  Postgrex as they are, on top of the same defaults (so verification stays on
+  unless the list turns it off). This is how to trust a private CA, or to
+  encrypt without verifying:
+
+  ```elixir
+  # verify against a private CA (the host name is still checked)
+  {Bier, ssl: [cacertfile: "/etc/bier/db-ca.pem"], …}
+
+  # encrypt only — libpq's `sslmode=require`
+  {Bier, ssl: [verify: :verify_none], …}
+  ```
+
+The keyword form exists only for `Bier.start_link/1` and application env. The
+standalone server has just `sslmode` to go on, and maps it to the boolean —
+see [`PGRST_DB_URI`](#pgrst_db_uri) for what that leaves out.
 
 `db_prepared_statements` caches the hot-path statements (the auth preamble,
 reads, mutations, RPC) as named prepared statements on each pool connection,
@@ -506,6 +531,22 @@ no non-retrying "opportunistic TLS" mode to express `allow`/`prefer`
 precisely. A password embedded in the URI (`p%40ss`) is percent-decoded
 before use, since `@`/`:` inside a raw password would otherwise be read as
 URI delimiters.
+
+> #### TLS on the standalone server is verify-full or nothing {: .warning}
+>
+> `ssl: true` is stricter than two of the three modes that select it. It
+> verifies the server's certificate against the operating system's trust
+> store and checks the host name, which is what libpq does for `verify-full`
+> with a public CA — but libpq's `require` does not, by default, verify the
+> certificate at all, and `verify-ca` does not check the host name. So
+> `sslmode=require` against a
+> server with a self-signed or private-CA certificate connects with libpq and
+> PostgREST, and is **refused** by Bier. It fails closed: the connection is
+> never made unverified. `sslrootcert`, `sslcert` and `sslkey` are not read.
+> A deployment that needs a private CA, a client certificate or encryption
+> without verification has to embed Bier and pass `ssl:` a keyword list (see
+> [Postgres connection & pool](#postgres-connection-pool)); there is no
+> `PGRST_*` spelling for it.
 
 ```sh
 PGRST_DB_URI="postgresql://authenticator:secret@localhost:5432/brewery_dev?sslmode=require"

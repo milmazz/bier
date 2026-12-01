@@ -126,11 +126,18 @@ defmodule Bier do
         doc: "Postgres password."
       ],
       ssl: [
-        type: :boolean,
+        type: {:or, [:boolean, :keyword_list]},
         default: env(:ssl, false),
         doc: """
-        Whether the Postgrex pool connects over TLS (what PostgREST's `db-uri`
-        selects via `sslmode=require`/`verify-*`). Defaults to `false`.
+        Whether, and how, Bier's database connections use TLS (what PostgREST's
+        `db-uri` selects via `sslmode`). `false` (the default) is plain TCP.
+        `true` verifies the server's certificate against the operating
+        system's trust store and checks its host name. A keyword list is
+        handed to Postgrex as its `:ssl` options — Erlang `:ssl` client
+        options such as `cacertfile:` for a private CA, or
+        `verify: :verify_none` to encrypt without verifying — on top of the
+        same defaults. It applies to the pool, the LISTEN connections and the
+        replication connection alike.
         """
       ],
       pool_size: [
