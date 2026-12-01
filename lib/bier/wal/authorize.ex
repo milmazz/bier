@@ -63,8 +63,8 @@ defmodule Bier.Wal.Authorize do
   alone and combined, `TABLES IN SCHEMA` with relatives in another schema,
   `FOR ALL TABLES`, plain inheritance, column lists and row filters, and on
   PostgreSQL 19 the `EXCEPT` forms — under both `publish_via_partition_root`
-  settings. CI runs it on PostgreSQL 15, 16 and 17; the same comparison was
-  run by hand on 18 and 19 when the rule was written. The `EXCEPT` shapes
+  settings. CI runs it on PostgreSQL 15, 16, 17 and 18; the same comparison
+  was run by hand on 19 when the rule was written. The `EXCEPT` shapes
   need PostgreSQL 19, which CI does not have: there they are reported as
   skipped, not passed. And it speaks only for the shapes it lists: a release
   that adds a new kind of publication needs a shape added there, and the
@@ -99,6 +99,15 @@ defmodule Bier.Wal.Authorize do
   the authenticator cannot assume (a role claim sourced from a
   user-editable field, say) would be refused by `GET /orders` and accepted
   by `GET /events?table=orders`, which is the wrong way round.
+
+  The same goes for `USAGE` on the table's schema. `has_column_privilege`
+  given an OID reads the table's own ACL and nothing else, while a role
+  querying the table by name needs `USAGE` on its schema first — which is
+  how a schema walls off a role that holds a table grant through `PUBLIC`,
+  a shared group role or default privileges. `has_schema_privilege(…,
+  'USAGE')` reproduces that check; without it such a role would be refused
+  `GET /orders` (`42501 permission denied for schema`) and handed every
+  row image by `GET /events?table=orders`.
   """
 
   @type table_key :: {String.t(), String.t()}
@@ -176,6 +185,7 @@ defmodule Bier.Wal.Authorize do
       AND has_column_privilege(COALESCE($4, current_user), c.oid, a.attname, 'SELECT')
   ) cols ON c.oid IS NOT NULL
         AND ($4 IS NULL OR pg_has_role(current_user, $4::name, 'MEMBER'))
+        AND has_schema_privilege(COALESCE($4, current_user), c.relnamespace, 'USAGE')
   """
 
   @doc """

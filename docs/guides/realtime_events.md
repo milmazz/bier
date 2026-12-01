@@ -111,7 +111,7 @@ subscriptions follow the same "auth before existence" ordering:
 | 400 | `BIER002` | Neither a `channel` nor a `table` query parameter was supplied. |
 | 404 | `BIER001` | A requested channel is not in `events_channels`. |
 | 503 | `BIER004` | The instance's WAL change feed was given up on after repeated failures (see [Enabling](#enabling)): any request with a `table=` subscription — and so every `Last-Event-ID` resume — is refused until the instance is restarted. `channel=`-only requests are unaffected. Checked after authorization and the `BIER003` checks. |
-| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, leaves the role no `SELECT`-able column, or names a role the authenticator may not assume — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. |
+| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, is in a schema the role has no `USAGE` on, leaves the role no `SELECT`-able column, or names a role the authenticator may not assume — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. |
 | 400 | `42704` (raw `SQLSTATE`) | The JWT's role does not exist in `pg_roles` — surfaced like any other Postgres error (see the [API reference](api.md#errors)), never a 500 or a hang. |
 | 406 | `PGRST107` | `Accept` excludes `text/event-stream`. |
 | 405 | `PGRST117` | Any method other than `GET` or `OPTIONS`. |
@@ -259,8 +259,11 @@ always be written qualified (`billing.odd.name` resolves to schema
 first dot would be read as the schema separator.
 
 A table is subscribable only when it is in the publication, in an exposed
-schema, has no RLS enabled, and the connecting role has `SELECT` on at
-least one column — see [Errors](#errors) above for what an unmet condition
+schema, has no RLS enabled, and the subscriber's role has `USAGE` on that
+schema and `SELECT` on at least one column — the two privileges PostgreSQL
+itself requires to read the table by name, so a role that `GET /orders`
+refuses cannot subscribe to `orders` either. See [Errors](#errors) above for
+what an unmet condition
 returns. In short, an ordinary or partitioned table is subscribable when
 PostgreSQL's `pg_publication_tables` lists it for the publication, because
 that is exactly the name the replication stream reports its changes under.
