@@ -194,6 +194,18 @@ default) as PostgREST's `db-prepared-statements`. Set it to `false` when
 connecting through a transaction-mode pooler such as PgBouncer, which cannot
 track session-scoped prepared statements.
 
+The cache is bounded: each connection holds at most 512 prepared statements,
+however many distinct statements it is asked to run. A statement's name is one
+of 512 slots, chosen by a hash of its SQL, and two statements that land in the
+same slot replace each other — which costs a re-parse, never a wrong result.
+That matters because much of a statement's text comes from the request (an
+alias, the size of an `in` list, a literal `limit` or `offset`), so without a
+bound a client could make every connection, and its PostgreSQL backend,
+accumulate statements for as long as the connection lived. The cost of the
+bound is that a workload with far more than a few hundred statement shapes in
+constant use — or one that pages deep with ever-changing `offset` values —
+re-parses more often than it would with an unbounded cache.
+
 ### Schema & relation exposure
 
 | Option | Type | Default | `PGRST_*` var |
