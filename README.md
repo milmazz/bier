@@ -242,7 +242,7 @@ Supported `PGRST_*` keys mirror the [Configuration](#configuration) table
 `PGRST_LOG_LEVEL`, …) plus their deprecated PostgREST aliases. A handful of
 PostgREST keys are accepted and echoed without having an effect, so an existing
 PostgREST config can be pointed at Bier unedited; anything outside that set is
-rejected. The [configuration guide](docs/guides/configuration.md) has the full
+ignored, as PostgREST ignores it. The [configuration guide](docs/guides/configuration.md) has the full
 list, along with the in-database (`ALTER ROLE … SET pgrst.*`) configuration
 source, which outranks both the environment and the config file.
 

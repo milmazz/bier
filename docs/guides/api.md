@@ -883,6 +883,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST205` | 404 | Unknown table/view. |
 | `PGRST300` | 500 | No `jwt_secret` is configured but a JWT was presented — a server misconfiguration, not a bad token. |
 | `PGRST301`–`PGRST303` | 401 | JWT verification failures (missing/malformed/expired token, audience mismatch) — see [Authentication](../tutorials/authentication.md). Note: the no-`jwt_secret`-configured case is also reported as `PGRST301` on some code paths, and like `PGRST300` above, as a **500** rather than 401 (`Bier.Plugs.FallbackController`). |
+| `PGRSTX00` | 500 | The query string is not valid UTF-8 once percent-decoded (`?name=eq.%E9`). PostgREST reports it as an internal error rather than a 400, and Bier matches it: the message names the offending byte, and the response carries none of the CORS or trace headers. Applies to relation requests, `/rpc/<fn>` and the root; the events endpoint is unaffected. |
 
 Postgres errors raised from within a query or function pass through with
 their raw 5-character `SQLSTATE` as `code`. A few notable mappings: unique

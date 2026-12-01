@@ -40,7 +40,7 @@ defmodule Bier do
   # The PostgREST release this build is wire-conformant with (see
   # `postgrest_version/0`); `spec/` is pinned to the same release. This is the
   # *dialect* version, not Bier's own — see `version/0`.
-  @postgrest_version "16.0"
+  @postgrest_version "16.6"
 
   # The option schema is built at runtime so that DB defaults are sourced from
   # application env. This matters because `Bier.ConformanceServer` starts an

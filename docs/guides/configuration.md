@@ -396,19 +396,19 @@ Two more `PGRST_*` keys exist on the standalone surface without a
 
 ### Accepted but inert
 
-Four PostgREST keys are parsed, type-checked and echoed by `--dump-config`,
+Three PostgREST keys are parsed, type-checked and echoed by `--dump-config`,
 but have **no effect** on the running server, because the behavior behind them
 is not implemented:
 
-* `db-prepared-statements` — Bier always uses prepared statements (Postgrex's
-  default); there is nothing to turn off.
 * `server-reuseport` — Bier does not set `SO_REUSEPORT` on the listener.
 * `admin-server-unix-socket`, `admin-server-unix-socket-mode` — the admin
   listener is TCP-only (`admin-server-port`).
 
-They are accepted rather than rejected so that a PostgREST config file or
-environment can be pointed at Bier unedited. Any key *not* in this page's
-tables is rejected outright.
+They are accepted so that a PostgREST config file or environment can be
+pointed at Bier unedited. A key that is *not* in this page's tables is
+ignored, as it is by PostgREST: it neither fails the boot nor appears in
+`--dump-config`, so a misspelled key is silently without effect — check the
+dump when a setting does not seem to apply.
 
 ## `PGRST_DB_URI`
 
@@ -544,8 +544,8 @@ app.settings.anthem = "Rocky Top"
 ```
 
 Supported `PGRST_*` keys mirror the [Option reference](#option-reference)
-tables above (plus their deprecated aliases and the four
-[accepted-but-inert](#accepted-but-inert) keys); anything else is rejected.
+tables above (plus their deprecated aliases and the three
+[accepted-but-inert](#accepted-but-inert) keys); anything else is ignored.
 
 ## Validators
 

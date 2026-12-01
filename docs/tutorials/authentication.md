@@ -327,9 +327,11 @@ has the full token to reason about.
   secret in production.
 * **Set an `exp`.** Tokens without an expiry are valid forever. Give real
   tokens a short lifetime and re-issue them.
-* **Audience.** If you set the `jwt_aud` option, Bier additionally requires
-  the token's `aud` claim to match, rejecting tokens minted for a different
-  service. It is unset (unchecked) by default.
+* **Audience.** If you set the `jwt_aud` option, Bier rejects a token whose
+  `aud` claim names a different audience — one minted for another service.
+  As in PostgREST, a token with *no* `aud` claim (or an empty one) is still
+  accepted, so `jwt_aud` does not by itself require tokens to carry an
+  audience. It is unset (unchecked) by default.
 * Every JWT-related knob — `jwt_secret`, `jwt_aud`, `jwt_role_claim_key`,
   `jwt_secret_is_base64`, and the asymmetric (RS/ES/EdDSA) verification Bier
   also supports — is documented in the
