@@ -19,10 +19,42 @@ sees:
 - **A value too long for a `varchar(n)` or `char(n)` column is now refused
   with 400 `22001` on a write**, and a `numeric(p,s)` value is no longer
   rounded to the column's scale before a filter compares it. Both used to be
-  cut to fit, silently.
+  cut to fit, silently. The same holds for a column whose type is a domain
+  over such a type, and for a `char(n)` or `bit(n)` RPC parameter, which was
+  cut to one character.
+- **A PEM-encoded key in `jwt_secret` is a boot error**, with or without its
+  armor (the bare base64 of a DER public key or certificate included), and
+  under `jwt_secret_is_base64` too. It was accepted and used as an HMAC
+  secret, text and all. Convert the key to a JWK.
+- **`router: [scheme: :https]` needs `keyfile` and `certfile`.** It could not
+  start at all before; without them it is now a boot error.
+- **`Bier.start_link/1` returns once the API port accepts connections, and
+  fails if it cannot bind.** It used to return `{:ok, pid}` and fail
+  afterwards, in a loop. A `router[:port]` or `admin_server_port` above 65535
+  and a `<name>.Router` module the host application already defines are boot
+  errors too.
+- **The `id:` of a table event now ends in the cluster and timeline it was
+  issued on: `1A/2B3C40.2@7412345678901234567:1`.** Treat the cursor as
+  opaque. Cursors issued by v0.4.0 keep working, but a v0.4.0 node does not
+  recognize the new form and starts such a client at the live head with no
+  reset: finish upgrading every node before clients holding new cursors can
+  reach an old one.
+- **The events endpoint switches to the token's role whenever auth is
+  configured.** A token naming a role the connecting role cannot assume is a
+  403 `42501`, one naming a role that does not exist a 401 `22023` (it was a
+  400 `42704` on `table=`); a channel-only subscription used to get a stream.
+  It costs one short transaction per subscription request.
 - **A CSV request body is read as RFC 4180.** Fields are no longer trimmed, so
   `a, b` names a column called ` b`; a quoted field may hold commas and line
-  breaks.
+  breaks. Each record is zipped with the header, as in PostgREST: extra fields
+  are dropped, records that are all short write fewer columns, and only
+  records that disagree are refused. `?columns=` no longer narrows a CSV or
+  form body.
+- **The representation a write returns is every row it wrote.** `limit`,
+  `offset`, an embed's `limit` and `db_max_rows` used to cut the body, and a
+  singular response was judged on the cut body: a `PATCH` of three rows could
+  commit and answer 200 with one object. `return=headers-only` now needs
+  `SELECT` on the columns `?select=` names, like a representation.
 - **`db_max_rows` now bounds every embedded resource**, not only the top-level
   rows.
 - **A filter on the name of an embedded resource is a null test only for
@@ -46,21 +78,79 @@ sees:
 - `Location` and `Content-Location` are percent-encoded.
 - A repeated `select`, `columns`, `on_conflict`, `limit` or `offset` parameter
   is no longer a 500: the first `select`/`columns`/`on_conflict` and the last
-  `limit`/`offset` win, as in PostgREST. Repeated filters on an embedded
-  resource are ANDed; only the last used to apply.
+  `limit`/`offset` win, as in PostgREST. A repeated `order` takes the first
+  (it took the last). Repeated filters on an embedded resource are ANDed;
+  only the last used to apply.
+- A quantifier on an operator that takes none (`in(any)`, `neq(any)`,
+  `is(all)`) is a 400 `PGRST100`; it was dropped and the filter run.
+- A `response.status` the server has no reason phrase for is a 500 `PGRST112`
+  raised before the transaction commits. It used to commit and then fail to
+  write the response. Register non-standard codes with
+  `config :plug, :statuses`.
+- In a JWK Set, a key marked `"use": "enc"` verifies nothing, a key naming an
+  `"alg"` verifies that algorithm only, and a key naming a `"kid"` is not
+  tried for a token naming another.
 - With `db_pre_request` set, `GET /` runs the hook before it answers.
 - `Accept-Profile: multi` or `headers` is a 406 `PGRST106` unless
   `db_profile_default` is set.
 
+### Added
+
+- `router: [scheme: :https, keyfile: …, certfile: …]` serves the API, and the
+  admin listener, over TLS (#184).
+- `ssl:` accepts a keyword list of TLS options (`cacertfile`, `verify`,
+  `server_name_indication`, …) as well as `true`/`false` (#184). The
+  standalone server's `sslmode=` handling is unchanged: verify-full or
+  nothing.
+- A boot warning when neither `jwt_secret` nor `db_anon_role` is set: every
+  request then runs as the connecting role, tokens are ignored and
+  `db_pre_request` does not run (#183). The README and the configuration
+  guide now say so, and that the database must be reachable at boot.
+
 ### Fixed
 
+- **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
+  first was used, so a token signed by the second key — the normal state
+  during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an
+  HMAC key for HS256/384/512; such a secret verified nothing before. Each key
+  verifies only the algorithms of its own type, and honors its own `use`,
+  `alg` and `kid`. The secret is parsed once at boot rather than on every
+  token that misses the cache.
+- **Boot and lifecycle** (#184). `/ready` answered 503 forever on a database
+  whose exposed schemas hold no tables or views. A failed bind (port in use,
+  unresolvable `server_host`, unusable unix socket path) fails
+  `Bier.start_link/1` instead of looping behind an `{:ok, pid}`, and the
+  listener comes back after its supervisor restarts. A host-defined
+  `<name>.Router` is refused rather than replaced. Every session sets
+  `standard_conforming_strings = on` (#180). The standalone server resolves
+  `db-uri` for its pool the way it already did for the in-database
+  configuration read (`PG*` variables, the user name as the database), and
+  its child spec no longer carries the database password and JWT secret in
+  the clear.
+- **Realtime** (#185). A channel subscription that ended on a kept-alive
+  connection kept delivering: after `bier:closed` and a reopen on the same
+  HTTP/1.1 connection every notification arrived twice, and behind a proxy
+  that reuses connections the next client could receive events for channels
+  it never asked for. A transaction of more than about 1,000 events
+  disconnected that table's subscribers (the backlog mark is now
+  `events_max_tx_events` + 1,000, and applies to `channel=` subscribers too,
+  whose backlog was unbounded). `events_publication` is matched exactly,
+  including case, by the replication stream: a name with upper-case letters
+  passed the boot check and then streamed nothing, or a lower-case namesake.
+  A replication stream that keeps failing right after it starts is restarted
+  on a backoff instead of dozens of times a second. The WAL consumer confirms
+  its position on every keepalive; it answered only when asked, which left
+  WAL retention to `wal_sender_timeout`, and unbounded when that is `0`. A
+  cursor from another cluster or timeline is answered with `bier:reset`
+  instead of being resumed from the middle of a different history.
 - **Calls settle inside their transaction** (#175). The singular check
   (`Accept: application/vnd.pgrst.object+json`) and `Prefer: max-affected` ran
   after a call had committed, so a `.rpc().single()` request that matched two
   rows wrote them and then answered 406. Both now fail the transaction.
   `max-affected` is enforced on set-returning routines and echoed in
-  `Preference-Applied`, `db_tx_end: :rollback` applies to calls, and
-  `Prefer: timezone` to a call returning `SETOF <table>`.
+  `Preference-Applied` — under a custom media handler too —
+  `db_tx_end: :rollback` applies to calls, and `Prefer: timezone` to a call
+  returning `SETOF <table>`.
 - **`GET`/`HEAD` are read-only on every call path, and a transaction's mode
   follows the routine's volatility** (#183): `GET /rpc/<volatile function
   returning SETOF table>` executed and committed; `POST` to a `STABLE` or

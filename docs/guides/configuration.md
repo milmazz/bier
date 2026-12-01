@@ -308,7 +308,7 @@ binary.
 
 `db_max_rows` caps the rows of a read at every level: the top-level resource
 and each embedded resource, however deeply nested (PostgREST's `db-max-rows`).
-It does not bound the representation a write returns.
+It does not bound the representation a write returns, at any level.
 
 `db_extra_search_path` is applied in two places. Every pooled connection
 starts with `search_path` set to the configured extras, so schemas listed here
@@ -409,7 +409,10 @@ See [Schema-cache reload](#schema-cache-reload) below.
 > the pool connected with, with that role's full privileges; an
 > `Authorization` header is ignored — not verified, not rejected;
 > `db_pre_request` never runs, since it runs inside the auth context; and no
-> `request.*` setting is populated. The listener meanwhile binds every IPv4
+> `request.*` setting is populated; and a relation `GET` is a single
+> autocommitted statement rather than a read-only transaction, so a function
+> the read calls (a volatile computed column, say) is free to write. The
+> listener meanwhile binds every IPv4
 > interface by default (`server_host`). This is a supported mode — a trusted
 > network, or a connecting role that is itself the whole policy — but it is
 > also exactly what a forgotten setting looks like, so Bier logs a warning
