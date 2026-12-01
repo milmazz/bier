@@ -662,7 +662,13 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
   ceiling in mind.
 * **One temporary replication slot per instance**, minted at boot and
   re-minted on every consumer restart; it counts against PostgreSQL's
-  `max_replication_slots` (default `10`) like any other slot.
+  `max_replication_slots` (default `10`) like any other slot. The slot holds
+  back WAL only as far as the consumer has confirmed, and it confirms on
+  every keepalive PostgreSQL sends — also for WAL it had nothing to deliver
+  from, such as writes to unpublished tables — not just when the server asks
+  for a reply. How promptly the slot's `confirmed_flush_lsn` advances
+  therefore does not depend on `wal_sender_timeout`, including when that is
+  set to `0`.
 * **RLS tables refuse subscription** in v1 — per-event row-security
   evaluation is future work.
 * **Partitioned tables need `publish_via_partition_root = true`.** Without

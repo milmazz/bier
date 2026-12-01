@@ -297,18 +297,26 @@ defmodule Bier.Wal.Consumer do
     {:noreply, handle_event(event, %{state | registry: registry})}
   end
 
-  def handle_data(<<?k, wal_end::64, _clock::64, reply>>, state) do
-    messages =
-      case reply do
-        1 ->
-          ack = ack_lsn(state, wal_end)
-          [<<?r, ack::64, ack::64, ack::64, now()::64, 0>>]
-
-        _ ->
-          []
-      end
-
-    {:noreply, messages, state}
+  # A keepalive carries the server's end of WAL. Every one is answered with a
+  # standby status update, whether or not its "reply requested" flag is set.
+  #
+  # The server sets that flag from `wal_sender_timeout` alone: once half of it
+  # has passed without hearing from the client (30s at the default), and
+  # never when the timeout is disabled. But it also sends keepalives WITHOUT
+  # the flag, which is how it reports WAL the stream had nothing to deliver
+  # from (seen on PostgreSQL 17 after writes to an unpublished table, with
+  # the timeout at its default and disabled alike). Answering only the
+  # flagged ones left the slot's `confirmed_flush_lsn`, and so the WAL the
+  # server must keep, to that timeout: measured there, the slot caught up
+  # with skipped WAL after 30 seconds at the default, and not at all (45
+  # seconds and counting) with `wal_sender_timeout = 0`. Answered, it
+  # catches up at once in both.
+  #
+  # The answer never asks for a reply itself, so the two sides cannot ping
+  # each other forever.
+  def handle_data(<<?k, wal_end::64, _clock::64, _reply_requested>>, state) do
+    ack = ack_lsn(state, wal_end)
+    {:noreply, [<<?r, ack::64, ack::64, ack::64, now()::64, 0>>], state}
   end
 
   # CopyDone: Postgres ended the replication stream gracefully (e.g. the
