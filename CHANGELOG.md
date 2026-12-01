@@ -10,14 +10,23 @@ and this project adheres to
 
 **A security release: upgrade from any earlier version.** A review of the
 whole codebase ahead of this release found a SQL injection through
-`select=<col>::<type>` and several kinds of request that ran outside the
-requesting role. Both are in every release since v0.1.0, both are fixed here,
-and the details are under **Security** below. The conformance target also
-moves from PostgREST v16.4 to **v16.6**.
+`select=<col>::<type>`, several kinds of request that ran outside the
+requesting role, and three ways for a client to exhaust the server's memory
+or CPU. All are in every release since v0.1.0, all are fixed here, and the
+details are under **Security** below. The conformance target also moves from
+PostgREST v16.4 to **v16.6**.
 
 **Upgrading from 0.3.** These can change what a working client or deployment
 sees:
 
+- **A request body larger than 8 MB is now refused with 413 `BIER005`.** There
+  was no limit. Raise `server_max_body_size` (or, on the standalone server,
+  `BIER_SERVER_MAX_BODY_SIZE`) for larger bulk loads; `nil` (`0`) restores the
+  old behavior, which is only safe behind a proxy with a limit of its own.
+- A `select` or an `and`/`or` logic tree nested deeper than 32 levels is now
+  a 400 `PGRST100`.
+- Each connection now keeps at most 512 prepared statements. A workload with
+  more statement shapes than that in constant use re-parses more often.
 - `Prefer: handling=strict` with an unrecognized preference is now a 400
   `PGRST122` on writes as well as reads; v0.3.0 performed the write.
 - A self-referencing foreign key's constraint name no longer works as an
@@ -89,6 +98,39 @@ sees:
   secret included — whenever one of them failed to start or crashed; a
   listener port already in use at boot was enough. `inspect/1` now omits
   `password`, `jwt_secret` and `app_settings`.
+- **Request bodies are limited (`server_max_body_size`, 8 MB by default).**
+  Bier reads the raw body itself, in place of `Plug.Parsers`, and with that
+  had dropped the limit every other Plug application gets: it buffered
+  whatever arrived, before authentication and before resolving the target,
+  for every method and path. One unauthenticated chunked request with no end
+  could grow the BEAM's heap — the host application's — without bound.
+  A body over the limit is now refused with 413 `BIER005`, and nothing beyond
+  the limit is held in memory: one declared at most twice the limit is read
+  and discarded first, so a client still uploading receives the answer, and
+  anything larger — or chunked with no declared end — is left unread and the
+  connection closed. JSON bodies are also no longer decoded a second time into
+  `conn.body_params`, which nothing read.
+- **The prepared-statement cache is bounded.** With `db_prepared_statements`
+  (the default), every distinct SQL text became a named statement that each
+  pool connection, and its PostgreSQL backend, kept for as long as the
+  connection lived — and much of the text is the request's: an alias, the
+  size of an `in` list, a literal `limit` or `offset`. A crawler paging
+  through a table added one statement per page; a loop varying an alias added
+  them as fast as it could send requests, with nothing to evict them. A
+  statement's name is now one of 512 slots chosen by a hash of
+  its SQL, so a connection never holds more than 512; two statements sharing
+  a slot replace each other, which costs a re-parse and can never run the
+  wrong statement.
+- **Parsing a request costs time in proportion to its size.** Several parsers
+  re-read or re-copied what they had already seen, so their cost grew with
+  the square of an input the client chose. A 10 kB URL of nested embeds
+  (`select=a(a(a(…`) took over a second of CPU to parse, and a 40 kB one over
+  HTTP/2 eighteen; nested logic trees, an `order` term of closing
+  parentheses, an aggregate with many `::`, a repeated query-string key, a
+  repeated RPC argument in a form body, and the column list of a bulk insert
+  with very wide rows behaved the same way to a lesser degree. A `select` or
+  logic tree may now nest at most 32 levels — one level is one embedded
+  relationship or one `and`/`or` group — and the rest are linear.
 
 ### Changed
 
@@ -113,6 +155,10 @@ sees:
 
 ### Added
 
+- `server_max_body_size` (default `8_000_000` bytes; `nil` for no limit): the
+  largest request body an instance reads. A Bier extension with no PostgREST
+  key, so the standalone server reads it from `BIER_SERVER_MAX_BODY_SIZE` (`0`
+  for no limit) and `--dump-config` does not print it.
 - A relation can be embedded from the table it references by the foreign
   key's constraint name or by the referenced column
   (`/country?select=name,id(name)`), and a hint may name the referenced
