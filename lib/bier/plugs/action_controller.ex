@@ -180,6 +180,12 @@ defmodule Bier.Plugs.ActionController do
       doc = build_openapi_document(config, role)
       root_doc_body(conn, Bier.json_library().encode!(doc))
     end
+  rescue
+    # The privileges lookup behind `follow-privileges` names the request's role
+    # to PostgreSQL, which raises for one that does not exist (a typo in
+    # `db_anon_role`, a signed token naming an unknown role). That is the
+    # request's error, with an envelope, like any other the database reports.
+    error in Postgrex.Error -> {:error, error}
   end
 
   # The document is filtered by the request's role when auth is configured
@@ -221,7 +227,8 @@ defmodule Bier.Plugs.ActionController do
       Bier.ServerTiming.measure(:transaction, fn ->
         Bier.QueryExecutor.query_in_context(
           Registry.via(config.name, Postgrex),
-          "SELECT (#{fun}())::text",
+          # A NULL result is the JSON `null`, as it is for any call.
+          "SELECT coalesce((#{fun}())::text, 'null')",
           [],
           auth_setup(conn, config)
         )
@@ -512,8 +519,17 @@ defmodule Bier.Plugs.ActionController do
   # Content-Location is the canonical request URL: the path plus the query
   # parameters re-emitted in alphabetical (key) order. With no params the path is
   # emitted alone (no trailing `?`). PostgREST renders this on table GET reads
-  # (QuerySpec L1234-1246). Values are kept verbatim (the conformance harness
-  # compares the raw header string).
+  # (QuerySpec L1234-1246).
+  #
+  # The query is upstream's `qsCanonical` (`QueryParams.hs`):
+  # `HTTP.urlEncodeVars` over the DECODED pairs, sorted by key. So every byte
+  # but an ASCII letter, a digit or `-_.~` is percent-encoded again, a key that
+  # repeats lists its values under one name (`id=gt.1,lt.5`), and a key with no
+  # value still gets its `=`. Emitting the decoded values as they were put a
+  # `%0A` from a filter value into the header as a raw line feed, which Plug
+  # refuses, so any such request was a 500 before it reached the database.
+  # (Upstream encodes a non-ASCII byte as if it were a Latin-1 character; this
+  # encodes the UTF-8 bytes as they are.)
   defp put_content_location(conn) do
     location =
       case canonical_query(conn.query_string) do
@@ -530,11 +546,13 @@ defmodule Bier.Plugs.ActionController do
     query_string
     |> URI.query_decoder()
     |> Enum.sort_by(fn {k, _v} -> k end)
-    |> Enum.map_join("&", fn
-      {k, ""} -> k
-      {k, v} -> k <> "=" <> v
+    |> Enum.chunk_by(fn {k, _v} -> k end)
+    |> Enum.map_join("&", fn [{k, _v} | _] = same_key ->
+      url_encode(k) <> "=" <> Enum.map_join(same_key, ",", fn {_k, v} -> url_encode(v) end)
     end)
   end
+
+  defp url_encode(text), do: URI.encode(text, &URI.char_unreserved?/1)
 
   # ---- handlers (relations) ------------------------------------------------
 

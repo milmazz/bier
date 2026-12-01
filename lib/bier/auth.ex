@@ -303,10 +303,15 @@ defmodule Bier.Auth do
 
   # The request.headers GUC is a JSON object of lowercased header name -> value.
   # Multiple values for one header are joined with ", " (PostgREST behavior).
+  #
+  # A header value is bytes, not necessarily UTF-8 (HTTP allows obs-text), and
+  # the GUC is JSON. Upstream decodes leniently, so a byte that is not UTF-8
+  # becomes U+FFFD here too rather than failing the request in the encoder.
   defp headers_json(conn) do
     conn.req_headers
     |> Enum.reduce(%{}, fn {name, value}, acc ->
       key = String.downcase(name)
+      value = lenient_utf8(value)
 
       Map.update(acc, key, value, fn existing -> existing <> ", " <> value end)
     end)
@@ -317,9 +322,14 @@ defmodule Bier.Auth do
   defp cookies_json(conn) do
     conn
     |> Plug.Conn.get_req_header("cookie")
+    |> Enum.map(&lenient_utf8/1)
     |> Enum.flat_map(&parse_cookie_header/1)
     |> Map.new()
     |> Bier.json_library().encode!()
+  end
+
+  defp lenient_utf8(value) do
+    if String.valid?(value), do: value, else: String.replace_invalid(value)
   end
 
   # Cookies are separated by `;` (PostgREST also tolerates the `;`-without-space

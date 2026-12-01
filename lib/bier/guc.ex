@@ -63,20 +63,30 @@ defmodule Bier.Guc do
     end
   end
 
-  # Each element must be an object with EXACTLY one key whose value is a string.
+  # Each element must be an object with EXACTLY one key whose value is a string
+  # — and the pair must be something that can go on the wire as a header: a
+  # token for a name, and no CR, LF or NUL in the value. That is judged HERE,
+  # while the transaction is still open, so a function that builds a bad header
+  # fails the request before its writes commit. Left to `put_resp_header/3` it
+  # raised after the commit, and a repeated `Set-Cookie`, which is appended to
+  # the response without going through it, went out as written.
   defp collect_header_objects([], acc), do: {:ok, Enum.reverse(acc)}
 
   defp collect_header_objects([obj | rest], acc) when is_map(obj) do
-    case Map.to_list(obj) do
-      [{name, value}] when is_binary(name) and is_binary(value) ->
-        collect_header_objects(rest, [{name, value} | acc])
-
-      _ ->
-        {:error, :bad_response_headers_guc}
+    with [{name, value}] when is_binary(name) and is_binary(value) <- Map.to_list(obj),
+         true <- header_name?(name) and header_value?(value) do
+      collect_header_objects(rest, [{name, value} | acc])
+    else
+      _ -> {:error, :bad_response_headers_guc}
     end
   end
 
   defp collect_header_objects(_other, _acc), do: {:error, :bad_response_headers_guc}
+
+  # RFC 9110 `token`.
+  defp header_name?(name), do: name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+
+  defp header_value?(value), do: not String.contains?(value, ["\r", "\n", <<0>>])
 
   # Emit each header preserving order/duplicates. `Plug.Conn.put_resp_header/3`
   # replaces an existing header, so a repeatable name (Set-Cookie) that appears

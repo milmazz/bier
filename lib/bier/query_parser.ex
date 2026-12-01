@@ -1,5 +1,5 @@
 # Generated from lib/bier/query_parser.ex.exs, do not edit.
-# Generated at 2026-12-01 00:16:33Z.
+# Generated at 2026-12-01 00:58:16Z.
 
 defmodule Bier.QueryParser do
   @moduledoc """
@@ -1745,8 +1745,8 @@ defmodule Bier.QueryParser do
          {:ok, select} <- pg_select(params),
          {:ok, order} <- pg_order(params["order"]),
          {:ok, embed_orders} <- pg_embed_orders(params),
-         {:ok, limit} <- pg_limit(params["limit"]),
-         {:ok, offset} <- pg_offset(params["offset"]),
+         {:ok, limit} <- pg_limit(last_value(params["limit"])),
+         {:ok, offset} <- pg_offset(last_value(params["offset"])),
          {:ok, embed_limits} <- pg_embed_paged(params, "limit", &pg_limit/1),
          {:ok, embed_offsets} <- pg_embed_paged(params, "offset", &pg_offset/1),
          {:ok, columns} <- pg_columns(params),
@@ -1832,7 +1832,7 @@ defmodule Bier.QueryParser do
   # is a PGRST100 parse error; an absent param means "derive columns from the
   # payload keys" (signalled by `nil`).
   defp pg_columns(params) do
-    case Map.get(params, "columns") do
+    case first_value(Map.get(params, "columns")) do
       nil ->
         {:ok, nil}
 
@@ -1856,7 +1856,7 @@ defmodule Bier.QueryParser do
   # `?on_conflict=a,b` names the columns of the unique/exclusion constraint to
   # use as the upsert conflict target. Absent => nil (use the PK).
   defp pg_on_conflict(params) do
-    case Map.get(params, "on_conflict") do
+    case first_value(Map.get(params, "on_conflict")) do
       nil ->
         {:ok, nil}
 
@@ -1908,8 +1908,20 @@ defmodule Bier.QueryParser do
 
   # ---- select --------------------------------------------------------------
 
+  # A parameter repeated in the query string arrives as the list of its values,
+  # in request order. Which one counts is upstream's choice, parameter by
+  # parameter (`QueryParams.parse`): `select`, `columns` and `on_conflict` are
+  # looked up with `L.lookup`, which finds the FIRST; the ranges are a
+  # `HM.fromList` over every `limit`/`offset`, which keeps the LAST. Filters and
+  # logic trees are not chosen between at all — each occurrence applies.
+  defp first_value([first | _rest]), do: first
+  defp first_value(value), do: value
+
+  defp last_value(values) when is_list(values), do: List.last(values)
+  defp last_value(value), do: value
+
   defp pg_select(params) do
-    case Map.get(params, "select") do
+    case first_value(Map.get(params, "select")) do
       nil ->
         {:ok, [:star]}
 
@@ -2329,8 +2341,14 @@ defmodule Bier.QueryParser do
   # `and`/`or`/`not.and`/`not.or` segment is an embedded logic tree
   # (`child_entities.or=(...)`, case 1182), parsed into a logic node rather than
   # a column filter. Returns a map: %{["clients"] => [filter_node, ...]}.
+  #
+  # A key repeated in the query string yields one node per occurrence, ANDed
+  # like the top-level filters: the pair arrives carrying the list of its
+  # values, and was passed on whole — a column filter kept only the last value
+  # and a logic tree crashed on the list.
   defp reduce_embed_filters(pairs) do
     pairs
+    |> Enum.flat_map(fn {key, val} -> val |> List.wrap() |> Enum.map(&{key, &1}) end)
     |> Enum.reduce_while(%{}, fn {key, val}, acc ->
       case parse_embed_filter(key, val) do
         {:ok, path, node} -> {:cont, Map.update(acc, path, [node], &[node | &1])}

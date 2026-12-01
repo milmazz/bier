@@ -284,9 +284,7 @@ defmodule Bier.Mutation do
     result =
       Bier.Cancellation.run(conn, write.config, fn ->
         Bier.ServerTiming.measure(:transaction, fn ->
-          Postgrex.transaction(pool, fn tx ->
-            run_execute(tx, context, write, wrapped, wparams)
-          end)
+          in_transaction(pool, context, write, wrapped, wparams)
         end)
       end)
 
@@ -297,6 +295,14 @@ defmodule Bier.Mutation do
       {:error, :client_disconnected} = err -> err
       {:error, reason} -> map_write_error(context, reason)
     end
+  end
+
+  # `checked_out/1`: a pool with no connection to give RAISES out of
+  # `Postgrex.transaction/3`; it is the request's error, to be answered.
+  defp in_transaction(pool, context, write, wrapped, wparams) do
+    QueryExecutor.checked_out(fn ->
+      Postgrex.transaction(pool, fn tx -> run_execute(tx, context, write, wrapped, wparams) end)
+    end)
   end
 
   # No auth configured for this request's schema: run the write as the
@@ -467,8 +473,15 @@ defmodule Bier.Mutation do
            [Bier.json_library().encode!(rows)],
            Bier.StatementCache.opts(cache?, sql)
          ) do
-      {:ok, %Postgrex.Result{rows: [[exists]]}} -> exists
-      _ -> false
+      {:ok, %Postgrex.Result{rows: [[exists]]}} ->
+        exists
+
+      # The probe casts the key values exactly as the write will, so a key that
+      # does not cast fails here first. That error is the request's answer.
+      # Swallowing it left the transaction aborted, and the write then reported
+      # 25P02 "current transaction is aborted" as a 500.
+      {:error, _reason} = error ->
+        Postgrex.rollback(tx, error)
     end
   end
 
@@ -813,7 +826,14 @@ defmodule Bier.Mutation do
   # escapes, and the HashMap keeps the last value of a repeated field — which is
   # exactly `URI.decode_query/1`.
   defp parse_form_body(raw) do
-    {:ok, [URI.decode_query(raw)]}
+    row = URI.decode_query(raw)
+
+    # The row is re-encoded as JSON for the statement, and JSON is UTF-8. A
+    # field NAME that is not UTF-8 is left for the column check to refuse
+    # (PGRST204), like any other name that is not a column.
+    if Enum.all?(row, fn {_name, value} -> String.valid?(value) end),
+      do: {:ok, [row]},
+      else: {:error, :invalid_body_encoding}
   rescue
     ArgumentError -> {:error, :invalid_json}
   end
@@ -838,10 +858,17 @@ defmodule Bier.Mutation do
   defp csv_rows(columns, lines) do
     width = length(columns)
 
-    if Enum.all?(lines, &(length(&1) == width)) do
-      {:ok, Enum.map(lines, &csv_row(columns, &1))}
-    else
-      {:error, :ragged_csv}
+    cond do
+      not Enum.all?(lines, &(length(&1) == width)) ->
+        {:error, :ragged_csv}
+
+      # The rows are re-encoded as JSON for the statement, and JSON is UTF-8.
+      # (A header that is not UTF-8 goes on to the column check: PGRST204.)
+      not Enum.all?(lines, fn fields -> Enum.all?(fields, &String.valid?/1) end) ->
+        {:error, :invalid_body_encoding}
+
+      true ->
+        {:ok, Enum.map(lines, &csv_row(columns, &1))}
     end
   end
 
@@ -881,14 +908,19 @@ defmodule Bier.Mutation do
     end
   end
 
-  # Every object in a bulk array must share the same set of keys (PGRST102).
+  # Every element of a bulk array must be an object, and every object must have
+  # the first one's keys (`payloadAttributes`, `Payload.hs`: PGRST102 "All
+  # object keys must match" otherwise). An array of anything else — `[1, 2]`,
+  # `["a"]` — fails the same check upstream; here `[1, 2]` raised and `[1]`
+  # inserted a row of defaults.
   defp uniform_keys?([]), do: true
-  defp uniform_keys?([_one]), do: true
 
-  defp uniform_keys?([first | rest]) do
+  defp uniform_keys?([first | rest]) when is_map(first) do
     keys = first |> Map.keys() |> MapSet.new()
     Enum.all?(rest, fn row -> is_map(row) and MapSet.new(Map.keys(row)) == keys end)
   end
+
+  defp uniform_keys?(_not_objects), do: false
 
   defp single_row([row | _]), do: row
   defp single_row(_), do: %{}

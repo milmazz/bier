@@ -151,6 +151,18 @@ defmodule Bier.Plugs.FallbackController do
     })
   end
 
+  # A CSV or form body that is not UTF-8. A JSON one already fails to decode
+  # (`:invalid_json`); these two are split on bytes and would only fail later,
+  # when the rows are re-encoded as JSON for the statement.
+  def call(conn, {:error, :invalid_body_encoding}) do
+    error(conn, 400, %{
+      code: "PGRST102",
+      message: "The request body is not valid UTF-8",
+      details: nil,
+      hint: nil
+    })
+  end
+
   def call(conn, {:error, :non_uniform}) do
     error(conn, 400, %{
       code: "PGRST102",
@@ -554,6 +566,11 @@ defmodule Bier.Plugs.FallbackController do
   def call(conn, {:error, {:invalid_range, reason}}) do
     range_not_satisfiable(conn, range_details(reason))
   end
+
+  # A filter the executor could not render (an unknown operator or quantifier,
+  # a bad `is` value), reported as a value rather than thrown: the call path
+  # returning SETOF relation catches the throw to keep its own error shape.
+  def call(conn, {:error, {:bad_request, _reason}}), do: call(conn, {:error, :unprocessable})
 
   # ---- query parsing errors (PGRST100) ------------------------------------
   def call(conn, {:error, reason})

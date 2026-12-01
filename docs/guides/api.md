@@ -919,3 +919,13 @@ violations (`23505`) and foreign-key violations (`23503`) both return 409;
 `insufficient_privilege` (`42501`) returns 401 for the anonymous role or 403
 for an authenticated one; calling a `VOLATILE` function via `GET`/`HEAD`
 (`25006`, read-only transaction) returns 405.
+
+A function can pick the status itself by raising with a SQLSTATE of the form
+`PT<nnn>` (`RAISE sqlstate 'PT402' USING message = …`), and can set response
+headers through the `response.headers` setting. A status that is not one of the
+standard HTTP codes has no reason phrase for the server to send, so register
+it in the host application first — `config :plug, :statuses, %{498 => "Token
+Expired"}` — or the response cannot be written. A `response.headers` value
+that is not a JSON array of single-key objects, or that holds a header name or
+value that cannot go on the wire (a space in a name, a line break in a value),
+is a 500 `PGRST111` raised before the request's transaction commits.

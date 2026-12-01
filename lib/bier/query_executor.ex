@@ -201,14 +201,16 @@ defmodule Bier.QueryExecutor do
     cache? = Keyword.get(context, :statement_cache, false)
 
     result =
-      Postgrex.transaction(pool, fn tx ->
-        with :ok <- begin_context(tx, auth, context[:tx]),
-             :ok <- set_local_timezone(tx, context[:timezone], cache?),
-             {:ok, value} <- fun.(tx) do
-          end_transaction(tx, value, context[:rollback] == true)
-        else
-          {:error, reason} -> Postgrex.rollback(tx, reason)
-        end
+      checked_out(fn ->
+        Postgrex.transaction(pool, fn tx ->
+          with :ok <- begin_context(tx, auth, context[:tx]),
+               :ok <- set_local_timezone(tx, context[:timezone], cache?),
+               {:ok, value} <- fun.(tx) do
+            end_transaction(tx, value, context[:rollback] == true)
+          else
+            {:error, reason} -> Postgrex.rollback(tx, reason)
+          end
+        end)
       end)
 
     case {result, auth} do
@@ -216,6 +218,24 @@ defmodule Bier.QueryExecutor do
       {{:error, %Postgrex.Error{} = err}, {context, _config}} -> Bier.Auth.map_error(context, err)
       {other, _auth} -> other
     end
+  end
+
+  @doc """
+  Run `fun` — a `Postgrex.transaction/3` call — and turn a failed checkout into
+  an error value.
+
+  `Postgrex.query/4` RETURNS `{:error, %DBConnection.ConnectionError{}}` when
+  the pool has no connection to give, but `Postgrex.transaction/3` RAISES it.
+  Once an instance has auth configured every request runs in a transaction, so
+  a saturated pool raised in the request process: a bare 500 with no envelope,
+  and neither the PGRST001 log line nor the `[:bier, :pool, :checkout_timeout]`
+  counter that `Bier.Plugs.FallbackController` owes such a failure.
+  """
+  @spec checked_out((-> term())) :: term()
+  def checked_out(fun) do
+    fun.()
+  rescue
+    error in DBConnection.ConnectionError -> {:error, error}
   end
 
   # `db_tx_end: :rollback`: the response is already computed, so the
@@ -1115,6 +1135,9 @@ defmodule Bier.QueryExecutor do
         # eq(any).{...} -> col = ANY('{...}'::coltype[])
         {ph, state} = bind(f.value, array_of(coltype(f, state)), state)
         {"#{col} #{cmp(op)} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1144,6 +1167,9 @@ defmodule Bier.QueryExecutor do
         vals = f.value |> parse_array_braces() |> Enum.map(&like_value/1)
         {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
         {"#{col} #{like_sql(op)} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1160,6 +1186,9 @@ defmodule Bier.QueryExecutor do
         vals = parse_array_braces(f.value)
         {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
         {"#{col} #{sql_op} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1197,6 +1226,10 @@ defmodule Bier.QueryExecutor do
   end
 
   defp operator_sql(_op, _col, _f, _state), do: throw({:bad_request, :unknown_operator})
+
+  # `eq(foo).1`: the only quantifiers are `any` and `all` (`pQuantifier`,
+  # `QueryParams.hs`); anything else is a filter that does not parse.
+  defp unknown_quantifier, do: throw({:bad_request, :unknown_operator})
 
   # `fts` does not require a tsvector operand: PostgREST sets `cfToTsVector` on
   # the field of every fts-family filter whose BASE type is not already
@@ -1389,12 +1422,21 @@ defmodule Bier.QueryExecutor do
     end
   end
 
+  # A computed field has a type too — its function's return type. Treating it
+  # as text bound a bare `$n`, which PostgreSQL then typed from the function
+  # (`age(people) > $1` makes `$1` an integer) and the driver could not encode
+  # the request's string as.
   defp coltype(%{column: col}, %State{relation: rel}) do
     case Enum.find(rel.columns, &(&1.name == col)) do
       %{type: type} -> type
-      _ -> :text
+      _ -> computed_type(rel, col)
     end
   end
+
+  defp computed_type(%Relation{computed_column_types: types}, col) when is_map(types),
+    do: Map.get(types, col, :text)
+
+  defp computed_type(_rel, _col), do: :text
 
   # Bind a comparison value for filter `f`. When the filter's column is a DOMAIN
   # with a `text AS <domain>` cast (a data representation), the raw query-string
