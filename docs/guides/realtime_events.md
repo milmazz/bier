@@ -220,6 +220,16 @@ connecting role has the `REPLICATION` attribute (or is a superuser). The
 raised error names the exact statement to run for whichever precondition is
 missing.
 
+`events_publication` is the publication's name exactly as PostgreSQL stores
+it, case included, and that one spelling is used everywhere: for the boot
+check, for authorizing subscriptions, and for the replication stream.
+PostgreSQL folds an unquoted name to lower case, so `CREATE PUBLICATION
+BierEvents …` creates `bierevents` and that is the name to configure; a
+publication created as `"BierEvents"` is configured as `BierEvents`. When
+the configured name does not exist but one differing only in case does, the
+boot error names it. (A name may not contain quotes, backslashes, commas or
+null bytes — see [Configuration](configuration.md#validators).)
+
 The feed runs under its own supervisor inside the instance
 (`Bier.Wal.Supervisor`: the ring buffer, then the replication consumer), so
 its failures stay its own. The consumer is built not to crash on anything

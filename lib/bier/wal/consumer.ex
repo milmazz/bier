@@ -146,7 +146,7 @@ defmodule Bier.Wal.Consumer do
 
     {:stream,
      "START_REPLICATION SLOT #{state.slot} LOGICAL 0/0 " <>
-       "(proto_version '1', publication_names '#{state.conf.events_publication}')", [],
+       "(proto_version '1', publication_names '#{publication_names(state.conf)}')", [],
      %{state | slot_backoff: nil}}
   end
 
@@ -176,6 +176,20 @@ defmodule Bier.Wal.Consumer do
     Process.send_after(self(), :bier_wal_retry_slot, backoff)
     {:noreply, %{state | slot_backoff: backoff}}
   end
+
+  # pgoutput reads `publication_names` as a list of SQL identifiers
+  # (`SplitIdentifierString`): an unquoted name is folded to lower case, and
+  # whitespace ends it. The boot check and `Bier.Wal.Authorize` compare
+  # `pg_publication.pubname` with the configured name exactly, so the stream
+  # has to ask for exactly that name too — double-quoted. Left bare,
+  # `events_publication: "BierEvents"` passed boot and authorized
+  # subscriptions against "BierEvents" while the stream asked for
+  # `bierevents`: no such publication (the stream fails on its first change)
+  # or, worse, a different one with a different table set. Both were observed
+  # on PostgreSQL 17. `Bier.Config` already refuses the characters that could
+  # not be written here: `"`, `'`, `\`, a comma and NUL.
+  defp publication_names(%Bier.Config{events_publication: publication}),
+    do: ~s("#{publication}")
 
   @impl true
   def handle_info(:bier_wal_retry_slot, state), do: create_slot(state)
