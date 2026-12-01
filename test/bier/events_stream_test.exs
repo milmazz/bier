@@ -94,7 +94,10 @@ defmodule Bier.EventsStreamTest do
 
   test "a valid JWT via the access_token query param opens the stream" do
     {port, _name} = boot(jwt_secret: @secret)
-    token = sign_hs256(%{"role" => "events_subscriber"}, @secret)
+    # A role that exists: the subscription enters the request's auth context
+    # (#183), so the token's role has to be one the connecting role can assume,
+    # as on every other endpoint.
+    token = sign_hs256(%{"role" => "postgrest_test_anonymous"}, @secret)
 
     sock = connect_sse(port, "/events?channel=events_it_chat&access_token=#{token}")
     assert recv_until(sock, ": connected") =~ "200 OK"

@@ -82,7 +82,7 @@ defmodule Bier.Events do
   @spec handle(Plug.Conn.t(), Bier.Config.t()) :: Plug.Conn.t() | {:error, term()}
   def handle(%Plug.Conn{method: "GET"} = conn, config) do
     with {:ok, conn} <- ActionController.maybe_auth(bearer_fallback(conn), config),
-         :ok <- pre_request(conn, config),
+         :ok <- enter_auth_context(conn, config),
          {:ok, channels, tables} <- parse_subscriptions(conn, config),
          :ok <- authorize(channels, config),
          role = resolve_role(conn),
@@ -95,17 +95,30 @@ defmodule Bier.Events do
 
   def handle(_conn, _config), do: {:error, :method_not_allowed}
 
-  # `db-pre-request` gates this endpoint like every other one. It is where an
-  # operator refuses a revoked token, checks an API key or downgrades a role,
-  # and a subscription is a long-lived read of the same data — so the hook runs
-  # once, when the subscription is requested, inside the auth context an API
-  # request gets (the role switch and the `request.*` GUCs). What it raises is
-  # the response, exactly as on a read. Nothing else on this endpoint opens the
-  # request's transaction, which is why this has to be explicit; an instance
-  # with no hook pays no round trip for it.
-  defp pre_request(_conn, %{db_pre_request: nil}), do: :ok
-
-  defp pre_request(conn, config) do
+  # A subscription is a long-lived read, and it is admitted the way a read is:
+  # by entering the request's auth context — the role switch, the `request.*`
+  # GUCs and, when one is configured, `db-pre-request` — once, when the
+  # subscription is requested. What that raises is the response, exactly as on
+  # `GET /<relation>`. Nothing else on this endpoint opens the request's
+  # transaction, which is why it has to be explicit.
+  #
+  # Two things are decided there and nowhere else here:
+  #
+  #   * whether the connecting role may become the token's role at all. A
+  #     verified signature says who issued the token, not that this database
+  #     lets the authenticator assume the role it names; a role that does not
+  #     exist, or one the authenticator was never granted, fails the switch
+  #     (`22023`, `42501`). `table=` subscriptions check membership in
+  #     `Bier.Wal.Authorize`, but a `channel=` subscription touches the
+  #     database nowhere else, so without this such a token was handed a
+  #     stream;
+  #   * whatever the operator's `db-pre-request` hook enforces: a revoked
+  #     token, an API key, a downgraded role.
+  #
+  # It costs one round trip per subscription request on an instance with auth
+  # configured. An instance with none (`Bier.Auth.applicable?/1`) has no
+  # context to enter and pays nothing.
+  defp enter_auth_context(conn, config) do
     case ActionController.auth_setup(conn, config) do
       nil ->
         :ok
@@ -172,7 +185,9 @@ defmodule Bier.Events do
 
   # The refusals below are byte-identical, but they are not all equally
   # EXPENSIVE: the exposure/reserved-name gate and the `events_publication:
-  # nil` gate answer with no database round trip, while the
+  # nil` gate answer with no database round trip of their own (the request
+  # has made one already, in `enter_auth_context/2`, when auth is
+  # configured), while the
   # publication/RLS/privilege gate costs one short transaction. A determined
   # observer can time the difference and learn which gate fired — that leaks
   # configuration (whether a schema is exposed, whether the feature is on),
@@ -183,7 +198,8 @@ defmodule Bier.Events do
   #
   # `table=` may only reference schemas this instance actually exposes
   # (`db_schemas`) — a request naming an unexposed schema is refused before
-  # anything else (no DB round trip, no publication check), through the
+  # any table is looked at (no further DB round trip, no publication check),
+  # through the
   # SAME uniform shape as every other refusal below: the first offending
   # table in request order, so a qualified name still can't be used to
   # probe which schemas are configured.
@@ -644,7 +660,7 @@ defmodule Bier.Events do
   # A bare close is indistinguishable, from the client's side, from a
   # network drop, and `EventSource` answers a drop by reconnecting on its
   # own. Each of these reconnects is doomed: re-authorization fails (`404
-  # BIER003`, or `400 42704` for a dropped role), the expired token is
+  # BIER003`, or `401 22023` for a dropped role), the expired token is
   # resent (`401`), or the feed is gone (`503 BIER004`) — and `EventSource`
   # treats any response other than `200 text/event-stream` as fatal and
   # stops retrying FOR GOOD: a silently dead subscription that nothing short

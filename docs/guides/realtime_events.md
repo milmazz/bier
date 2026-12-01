@@ -87,6 +87,19 @@ const es = new EventSource(`/events?channel=orders&access_token=${jwt}`);
 Note that query strings tend to end up in server logs; prefer the
 `Authorization` header for non-browser clients.
 
+"Exactly like API requests" includes what happens after the signature
+checks out. A subscription request enters the same auth context a read does,
+once, before anything else is looked at: the connecting role switches to the
+token's role (or the anonymous role), the `request.*` settings are
+populated, and `db_pre_request` runs if one is configured. So a token naming
+a role that does not exist, or one the connecting role was never granted, is
+refused here as it is on `GET /<relation>` — also for a `channel=`-only
+subscription, which is otherwise not role-gated — and whatever your
+`db_pre_request` hook raises (a revoked token, a missing API key) is the
+response. This costs one database round trip per subscription request. An
+instance with neither `jwt_secret` nor `db_anon_role` has no auth context:
+it skips all of this, and ignores a token entirely.
+
 The token is verified at connect time, and the stream is then bounded by
 its `exp` (plus the same 30s skew allowance the request path uses): when
 the token lapses the stream ends with a terminal
@@ -108,11 +121,13 @@ subscriptions follow the same "auth before existence" ordering:
 | Status | Code | When |
 |---|---|---|
 | 401 | `PGRST3xx` | JWT missing/invalid, same as the rest of the API. Checked first. |
+| 401 | `22023` (raw `SQLSTATE`) | The JWT's role does not exist in `pg_roles`. The role switch fails exactly as it does for an API request with the same token (see the [API reference](api.md#errors)) — never a 500 or a hang. Checked second, with the two rows below, when the request enters its auth context (see [Authentication](#authentication)). |
+| 403 | `42501` (raw `SQLSTATE`) | The JWT's role exists, but the connecting role may not assume it (`permission denied to set role`). |
+| *varies* | *varies* | Whatever `db_pre_request` raises, rendered as it is for an API request. |
 | 400 | `BIER002` | Neither a `channel` nor a `table` query parameter was supplied. |
 | 404 | `BIER001` | A requested channel is not in `events_channels`. |
 | 503 | `BIER004` | The instance's WAL change feed was given up on after repeated failures (see [Enabling](#enabling)): any request with a `table=` subscription — and so every `Last-Event-ID` resume — is refused until the instance is restarted. `channel=`-only requests are unaffected. Checked after authorization and the `BIER003` checks. |
-| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, is in a schema the role has no `USAGE` on, leaves the role no `SELECT`-able column, or names a role the authenticator may not assume — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. |
-| 400 | `42704` (raw `SQLSTATE`) | The JWT's role does not exist in `pg_roles` — surfaced like any other Postgres error (see the [API reference](api.md#errors)), never a 500 or a hang. |
+| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, is in a schema the role has no `USAGE` on, or leaves the role no `SELECT`-able column — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. (A role the connecting role may not assume never gets this far: it is the `403 42501` above.) |
 | 406 | `PGRST107` | `Accept` excludes `text/event-stream`. |
 | 405 | `PGRST117` | Any method other than `GET` or `OPTIONS`. |
 
@@ -290,13 +305,21 @@ Every `table=` refusal is **byte-identical** — the same `404 BIER003` body
 for a given request, whatever the reason — but **not time-identical**. A name in a schema outside
 `db_schemas`, one using the reserved `bier:` prefix, and any `table=`
 request when `events_publication` is not configured are all refused without
-a database round trip; the existence, table-kind, publication, RLS,
-privilege and role-membership checks all run in one query, in a short
+a database round trip *of their own*; the existence, table-kind, publication,
+RLS, privilege and role-membership checks all run in one query, in a short
 transaction of its own. A client timing refusals can therefore tell
 "refused by the instance's configuration" from "checked against the
 database". That is a deliberate trade: the round-trip gap reveals only
 configuration the operator chose. The one query's own cost is not equalized
 either, but bier adds no data- or existence-dependent branch around it.
+
+What the gap is measured against depends on whether auth is configured. With
+`jwt_secret` or `db_anon_role` set, every subscription request has already
+made one round trip by this point — entering its auth context (see
+[Authentication](#authentication)) — so a configuration-only refusal costs
+that one round trip and a database-checked refusal costs two. On an instance
+with no auth configured there is no auth context, and a configuration-only
+refusal touches the database not at all.
 
 ### Partitioned tables
 
@@ -567,7 +590,7 @@ data: {"reason":"revoked"}
 
 | Reason | When | What the client should do |
 |---|---|---|
-| `revoked` | A schema reload found the role no longer authorized for a subscribed table (its last visible column, the table's publication membership, or the table itself is gone), or the role itself was dropped. A failed or interrupted re-check never revokes — the subscription stands until a reload can actually confirm the loss. | Stop. Reconnecting gets the refusal instead of a stream — `404 BIER003`, or `400 42704` for a dropped role (see [Errors](#errors)). Subscribe again once access is restored. |
+| `revoked` | A schema reload found the role no longer authorized for a subscribed table (its last visible column, the table's publication membership, or the table itself is gone), or the role itself was dropped. A failed or interrupted re-check never revokes — the subscription stands until a reload can actually confirm the loss. | Stop. Reconnecting gets the refusal instead of a stream — `404 BIER003`, or `401 22023` for a dropped role (see [Errors](#errors)). Subscribe again once access is restored. |
 | `token_expired` | The JWT that opened the stream reached its `exp` (plus 30s skew). | Open a new `EventSource` with a fresh token, passing `?last_event_id=` to resume (see [Authentication](#authentication)). |
 | `feed_stopped` | The instance's WAL change feed was given up on (see [Enabling](#enabling)). Also closes a subscription mixing `channel=` and `table=`. | Stop. Table subscriptions get `503 BIER004` until the instance is restarted; a `channel=`-only subscription still works. |
 
