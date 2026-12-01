@@ -219,8 +219,9 @@ curl "http://localhost:4040/beers?name=ilike(any).{*ipa*,*stout*}"
 `and=(cond,cond,...)` / `or=(cond,cond,...)` combine conditions; each
 condition is a `field.op.value` filter or a nested `and(...)`/`or(...)`
 group. Groups may be negated with a `not.` prefix on the key or inside the
-group, and nest arbitrarily. A value containing `(`, `)`, or `,` must be
-double-quoted.
+group, and nest up to 32 levels deep; a tree nested deeper is a 400
+`PGRST100` (a Bier limit — see [Resource embedding](#resource-embedding)).
+A value containing `(`, `)`, or `,` must be double-quoted.
 
 ```bash
 curl "http://localhost:4040/beers?or=(ibu.gte.65,style_id.eq.2)"
@@ -391,6 +392,13 @@ curl "http://localhost:4040/breweries?select=name,beers(name,abv)"
 **Many-to-many** (through a junction table) embeds the far-side rows as a
 JSON array, e.g. `GET /<a>?select=*,<junction>(<b>(*))`. The brewery schema
 has no many-to-many relationship, so this pattern is illustrative only.
+
+Embeds nest — `breweries(beers(check_ins(*)))` — up to 32 levels deep. A
+`select` nested deeper, like an `and`/`or` logic tree nested deeper, is
+refused with a 400 `PGRST100` before it is parsed. PostgREST has no
+such limit; Bier sets one because the cost of parsing either grows with the
+nesting depth, and the depth is the client's to choose. Parentheses count
+wherever they appear in the parameter, quoted or not.
 
 ### Alias
 
@@ -860,7 +868,7 @@ status, `Content-Type` or `Proxy-Status`.
 
 | Code | HTTP | Meaning |
 |---|---|---|
-| `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter. |
+| `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter, or a `select` or logic tree nested deeper than 32 levels. |
 | `PGRST101` | 405 | Unsupported HTTP method on `/rpc/<fn>`. |
 | `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or ragged CSV. |
 | `PGRST103` | 416 | Requested range not satisfiable (negative `limit`, offside `Range`, out-of-bounds `offset`). |

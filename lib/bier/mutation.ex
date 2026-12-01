@@ -899,21 +899,29 @@ defmodule Bier.Mutation do
   # columns are used (payload keys not listed are ignored); each must exist on
   # the relation or it is a PGRST204 error. Without it, the payload keys are the
   # columns (and each must exist).
-  defp resolve_columns(%{columns: cols}, _rows, relation) when is_list(cols) do
+  @doc false
+  def resolve_columns(%{columns: cols}, _rows, relation) when is_list(cols) do
     validate_columns(cols, relation)
   end
 
-  defp resolve_columns(_plan, [], _relation), do: {:ok, []}
+  def resolve_columns(_plan, [], _relation), do: {:ok, []}
 
-  defp resolve_columns(_plan, rows, relation) do
-    cols =
-      rows
-      |> Enum.reduce([], fn row, acc ->
+  # The rows' keys in first-seen order. Membership is a set lookup: testing each
+  # key against the list built so far, and appending to that list, made this
+  # rows × keys × keys — quadratic in the width of a payload the client chose.
+  def resolve_columns(_plan, rows, relation) do
+    {newest_first, _seen} =
+      Enum.reduce(rows, {[], MapSet.new()}, fn row, acc ->
         keys = if is_map(row), do: Map.keys(row), else: []
-        acc ++ Enum.reject(keys, &(&1 in acc))
+
+        Enum.reduce(keys, acc, fn key, {cols, seen} ->
+          if MapSet.member?(seen, key),
+            do: {cols, seen},
+            else: {[key | cols], MapSet.put(seen, key)}
+        end)
       end)
 
-    validate_columns(cols, relation)
+    validate_columns(Enum.reverse(newest_first), relation)
   end
 
   defp validate_columns(cols, relation) do

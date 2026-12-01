@@ -240,12 +240,22 @@ defmodule Bier.Rpc do
   # that repeats into a `{:list, …}` in occurrence order. `URI.query_decoder/1`
   # applies the same `+`-to-space and percent-decoding `parseSimpleQuery` does,
   # so a query string and a form body fold identically.
-  defp repeated_args(pairs) do
-    Enum.reduce(pairs, %{}, fn {k, v}, acc ->
+  #
+  # A repeated key's values are collected newest-first and reversed once at the
+  # end. Appending each one copied the whole list per repetition — quadratic in
+  # a key that a form body can repeat as often as the body has room for.
+  @doc false
+  def repeated_args(pairs) do
+    pairs
+    |> Enum.reduce(%{}, fn {k, v}, acc ->
       Map.update(acc, k, {:scalar, v}, fn
-        {:scalar, prev} -> {:list, [prev, v]}
-        {:list, list} -> {:list, list ++ [v]}
+        {:scalar, prev} -> {:list, [v, prev]}
+        {:list, newest_first} -> {:list, [v | newest_first]}
       end)
+    end)
+    |> Map.new(fn
+      {k, {:list, newest_first}} -> {k, {:list, Enum.reverse(newest_first)}}
+      scalar -> scalar
     end)
   end
 
