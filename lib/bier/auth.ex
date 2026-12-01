@@ -162,10 +162,10 @@ defmodule Bier.Auth do
   The caller is responsible for ending the transaction (commit/rollback) inside
   `fun`, matching the existing read/mutation/rpc execution code.
   """
-  @spec with_context(term(), t(), Bier.Config.t(), (term() -> any())) ::
+  @spec with_context(term(), t(), Bier.Config.t(), (term() -> any()), keyword()) ::
           {:ok, any()} | {:error, term()}
-  def with_context(tx, context, config, fun) do
-    apply_preamble(tx, context, config)
+  def with_context(tx, context, config, fun, opts \\ []) do
+    apply_preamble(tx, context, config, Keyword.get(opts, :read_only, false))
     run_pre_request(tx, config)
     fun.(tx)
   end
@@ -178,8 +178,13 @@ defmodule Bier.Auth do
   # roles fail with upstream's error shape. Every name and value is a bind
   # parameter; nothing is interpolated. A failure rolls the transaction back so
   # it surfaces as a `{:error, %Postgrex.Error{}}`.
-  defp apply_preamble(tx, context, config) do
-    pairs = guc_pairs(context, config)
+  #
+  # A read-only request makes its transaction read-only in the same statement:
+  # `set_config('transaction_read_only', 'on', true)` is `SET TRANSACTION READ
+  # ONLY`, and it leads the list so that everything after it — `db-pre-request`
+  # included — already runs under it. That costs no round trip of its own.
+  defp apply_preamble(tx, context, config, read_only?) do
+    pairs = read_only_pair(read_only?) ++ guc_pairs(context, config)
 
     selects =
       pairs
@@ -193,6 +198,9 @@ defmodule Bier.Auth do
 
     run!(tx, sql, params, cache_opts(config, sql))
   end
+
+  defp read_only_pair(true), do: [{"transaction_read_only", "on"}]
+  defp read_only_pair(false), do: []
 
   defp guc_pairs(context, config) do
     [

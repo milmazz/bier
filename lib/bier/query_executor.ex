@@ -87,12 +87,24 @@ defmodule Bier.QueryExecutor do
         # The count queries `resolve_count/8` may add run on `db` too — the
         # same transaction, hence the same role, GUCs and `db-pre-request` as
         # the read they count.
-        statement_in_context(conn, {sql, params}, auth, timezone, cache?, fn db, result ->
+        context = [timezone: timezone, statement_cache: cache?, tx: read_mode(auth)]
+
+        statement_in_context(conn, {sql, params}, auth, context, fn db, result ->
           read_result(db, result, relation, plan, relations, count_mode, opts)
         end)
       end)
     end
   end
+
+  # A read's transaction is read-only (`WrappedReadPlan … SQL.Read`, `Plan.hs`)
+  # wherever it has one. Under an auth context it always does, and the mode
+  # rides in the preamble at no cost. Without one, a read is a single
+  # autocommitted statement, and making it read-only would mean wrapping every
+  # read in BEGIN / SET TRANSACTION / COMMIT — three more round trips to
+  # protect an instance on which every request already runs as the connecting
+  # role. That is left as it is.
+  defp read_mode(nil), do: nil
+  defp read_mode(_auth), do: :read_only
 
   defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts),
     do: resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0)
@@ -117,65 +129,115 @@ defmodule Bier.QueryExecutor do
   connecting role it reads what the request's role may not, and under an
   unprivileged one it fails requests that role is entitled to (#108).
 
+  The statement is a READ: under an auth context its transaction is read-only.
+
   Options: `:timezone` (a `Prefer: timezone` value, applied
   transaction-locally) and `:statement_cache`.
   """
   @spec query_in_context(term(), String.t(), [term()], {map(), map()} | nil, keyword()) ::
           {:ok, Postgrex.Result.t()} | {:error, term()}
   def query_in_context(pool, sql, params, auth, opts \\ []) do
-    timezone = Keyword.get(opts, :timezone)
-    cache? = Keyword.get(opts, :statement_cache, false)
+    context = Keyword.put_new(opts, :tx, read_mode(auth))
 
-    statement_in_context(pool, {sql, params}, auth, timezone, cache?, fn _db, result ->
+    statement_in_context(pool, {sql, params}, auth, context, fn _db, result ->
       {:ok, result}
     end)
   end
 
   # Run one statement on a connection that carries the request's context, then
   # hand that same connection and the result to `then` — so whatever `then`
-  # runs next (a count query) is still inside the request's context.
-  defp statement_in_context(pool, {sql, params}, auth, timezone, cache?, then) do
-    in_request_context(pool, auth, timezone, fn db ->
-      with :ok <- set_local_timezone(db, timezone, cache?),
-           {:ok, result} <-
+  # runs next (a count query, a check that may still fail the request) is
+  # inside the same transaction.
+  defp statement_in_context(pool, {sql, params}, auth, context, then) do
+    cache? = Keyword.get(context, :statement_cache, false)
+
+    in_request_context(pool, auth, context, fn db ->
+      with {:ok, result} <-
              Postgrex.query(db, sql, params, Bier.StatementCache.opts(cache?, sql)) do
         then.(db, result)
       end
     end)
   end
 
-  # Call `fun` with a connection that carries the request's context, and return
-  # what it returns (`{:ok, value}` or `{:error, reason}`).
-  #
-  # With neither an auth context nor a `Prefer: timezone` there is nothing
-  # transaction-local to set, so `fun` gets the pool itself and each statement
-  # autocommits. Otherwise `fun` gets a transaction that has already applied the
-  # auth context; an `{:error, reason}` from it rolls the transaction back and
-  # is returned unchanged, except that a Postgres error under an auth context is
-  # mapped the way `Bier.Auth.map_error/2` maps it.
-  defp in_request_context(pool, nil, nil, fun), do: fun.(pool)
+  @doc """
+  Call `fun` with a connection that carries the request's context, and return
+  what it returns (`{:ok, value}` or `{:error, reason}`).
 
-  defp in_request_context(pool, auth, _timezone, fun) do
+  `context` says what the request needs of its transaction:
+
+    * `:timezone` — a `Prefer: timezone` value, set transaction-locally;
+    * `:tx` — `:read_only`, `:read_write`, or `nil` when the request has no
+      need of a transaction for its own sake;
+    * `:rollback` — `true` to end the transaction by rolling it back even
+      though `fun` succeeded (`db_tx_end: :rollback`): `fun`'s value is still
+      returned, and nothing it wrote persists;
+    * `:statement_cache` — whether the setup statements may be cached.
+
+  With no auth context and none of those, `fun` gets the pool itself and each
+  statement autocommits. Otherwise it gets a transaction that has already
+  applied the auth context and the mode. An `{:error, reason}` from `fun` rolls
+  the transaction back and is returned unchanged, except that a Postgres error
+  under an auth context is mapped the way `Bier.Auth.map_error/2` maps it. So
+  anything `fun` checks before returning — a row count against a cap, a result
+  that must be singular — still decides whether the request's writes stand.
+
+  Public for `Bier.Rpc`, whose calls need the same transaction.
+  """
+  @spec in_request_context(term(), {map(), map()} | nil, keyword(), (term() -> term())) ::
+          {:ok, term()} | {:error, term()}
+  def in_request_context(pool, auth, context, fun) do
+    if is_nil(auth) and no_transaction_needed?(context) do
+      fun.(pool)
+    else
+      transact(pool, auth, context, fun)
+    end
+  end
+
+  defp no_transaction_needed?(context) do
+    is_nil(context[:timezone]) and is_nil(context[:tx]) and context[:rollback] != true
+  end
+
+  defp transact(pool, auth, context, fun) do
+    cache? = Keyword.get(context, :statement_cache, false)
+
     result =
       Postgrex.transaction(pool, fn tx ->
-        apply_auth(tx, auth)
-
-        case fun.(tx) do
-          {:ok, value} -> value
+        with :ok <- begin_context(tx, auth, context[:tx]),
+             :ok <- set_local_timezone(tx, context[:timezone], cache?),
+             {:ok, value} <- fun.(tx) do
+          end_transaction(tx, value, context[:rollback] == true)
+        else
           {:error, reason} -> Postgrex.rollback(tx, reason)
         end
       end)
 
     case {result, auth} do
+      {{:error, {:bier_rollback_ok, value}}, _auth} -> {:ok, value}
       {{:error, %Postgrex.Error{} = err}, {context, _config}} -> Bier.Auth.map_error(context, err)
       {other, _auth} -> other
     end
   end
 
-  defp apply_auth(_tx, nil), do: :ok
+  # `db_tx_end: :rollback`: the response is already computed, so the
+  # transaction is aborted with it in hand (upstream's `optionalRollback`).
+  defp end_transaction(tx, value, true), do: Postgrex.rollback(tx, {:bier_rollback_ok, value})
+  defp end_transaction(_tx, value, false), do: value
 
-  defp apply_auth(tx, {context, config}),
-    do: Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end)
+  # The mode and the auth context, in that order: under a context the mode is
+  # part of its preamble statement; without one a read-only transaction says so
+  # in a statement of its own.
+  defp begin_context(tx, nil, :read_only) do
+    case Postgrex.query(tx, "SET TRANSACTION READ ONLY", []) do
+      {:ok, _result} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp begin_context(_tx, nil, _mode), do: :ok
+
+  defp begin_context(tx, {context, config}, mode) do
+    Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end, read_only: mode == :read_only)
+  end
 
   # `Prefer: timezone=<value>` shifts timestamptz rendering. PostgREST v16.0 no
   # longer screens the value against pg_timezone_names — PostgreSQL is the judge,
@@ -352,6 +414,13 @@ defmodule Bier.QueryExecutor do
   per-request auth transaction (`SET LOCAL ROLE`, `request.*` GUCs,
   `db-pre-request`) exactly like a relation read. Without it the statement would
   execute as the pool's connecting role — issue #108.
+
+  A call always runs in a transaction, described by `:tx` (`:read_only` or
+  `:read_write`), `:rollback` (`db_tx_end: :rollback`) and `:timezone`; see
+  `in_request_context/4`. `:check` is a function from the result body to `:ok`
+  or `{:error, reason}`, run before the transaction ends: an error rolls the
+  call back, which is how a result that is not singular, or affects more rows
+  than `max-affected` allows, leaves nothing written (#175).
   """
   @spec run_function(term(), map(), Relation.t(), [tuple()], map(), keyword()) ::
           {:ok, %{body: String.t(), count: non_neg_integer()}} | {:error, term()}
@@ -360,7 +429,12 @@ defmodule Bier.QueryExecutor do
     relations = Keyword.get(opts, :relations, %{})
     format = Keyword.get(opts, :format, :json)
     auth = Keyword.get(opts, :auth)
-    cache? = Keyword.get(opts, :statement_cache, false)
+    check = Keyword.get(opts, :check, fn _body -> :ok end)
+
+    context =
+      opts
+      |> Keyword.take([:statement_cache, :timezone, :rollback])
+      |> Keyword.put(:tx, Keyword.get(opts, :tx, :read_write))
 
     try do
       case Bier.ServerTiming.measure(:plan, fn ->
@@ -368,24 +442,15 @@ defmodule Bier.QueryExecutor do
            end) do
         {:ok, sql, params} ->
           Bier.ServerTiming.measure(:transaction, fn ->
-            # `Prefer: timezone` is not threaded on this path (the RPC read plan
-            # does not carry it today); the auth context is what
-            # `query_in_context/5` is here for.
             Bier.RequestLog.record(sql)
 
-            case query_in_context(conn, sql, params, auth, statement_cache: cache?) do
-              {:ok, %Postgrex.Result{rows: [[body, exact_count]]}} ->
-                # planned/estimated counts are not needed by the RPC pagination
-                # cases; exact reuses the window count, which (with a non-empty
-                # window) is the full count. Empty RPC windows are not exercised.
-                {:ok, %{body: body, count: count_for(count_mode, exact_count || 0)}}
-
-              {:ok, %Postgrex.Result{rows: []}} ->
-                {:ok, %{body: "[]", count: 0}}
-
-              {:error, _} = err ->
-                err
-            end
+            statement_in_context(conn, {sql, params}, auth, context, fn _db, result ->
+              # planned/estimated counts are not needed by the RPC pagination
+              # cases; exact reuses the window count, which (with a non-empty
+              # window) is the full count. Empty RPC windows are not exercised.
+              outcome = function_result(result, count_mode)
+              with :ok <- check.(outcome.body), do: {:ok, outcome}
+            end)
           end)
 
         {:error, _} = err ->
@@ -397,6 +462,11 @@ defmodule Bier.QueryExecutor do
       {:embed_error_raw, reason} -> {:error, reason}
     end
   end
+
+  defp function_result(%Postgrex.Result{rows: [[body, exact_count]]}, count_mode),
+    do: %{body: body, count: count_for(count_mode, exact_count || 0)}
+
+  defp function_result(%Postgrex.Result{rows: []}, _count_mode), do: %{body: "[]", count: 0}
 
   defp count_for(:none, _exact), do: 0
   defp count_for(_mode, exact), do: exact

@@ -64,12 +64,17 @@ defmodule Bier.Rpc do
       case resolve_overload(overloads, supplied) do
         {:ok, fn_def, args} ->
           with :ok <- check_max_affected(prefs, fn_def) do
+            cap = strict_max_affected(prefs)
+
             conn
-            |> Bier.Preferences.put_applied(prefs.applied)
-            # Stash the requested zone for `exec/4` to apply inside the call's
+            |> Bier.Preferences.put_applied(prefs.applied ++ max_affected_applied(cap))
+            # Stash the requested zone for `exec/6` to apply inside the call's
             # transaction. Echoing `timezone=` in Preference-Applied without
             # applying it would claim a preference we did not honor.
             |> Plug.Conn.assign(:bier_timezone, prefs.timezone)
+            # And the cap, for the same transaction to enforce once the call
+            # has run (`result_check/2`).
+            |> Plug.Conn.assign(:bier_max_affected, cap)
             |> run_resolved(config, fn_def, args)
           end
 
@@ -124,6 +129,17 @@ defmodule Bier.Rpc do
   defp check_max_affected(_prefs, _fn_def), do: :ok
 
   defp returns_set?(%{retset: retset}), do: retset == true
+
+  # The cap a call must honor: `max-affected` counts only under
+  # `handling=strict` (`failExceedsMaxAffectedPref`, `MainTx.hs`).
+  defp strict_max_affected(%{max_affected: cap, handling: :strict}) when is_integer(cap), do: cap
+  defp strict_max_affected(_prefs), do: nil
+
+  # A call keeps `max-affected` among its response preferences
+  # (`responsePreferences`, `Response.hs`: `CallReadPlan{} -> preferMaxAffected`)
+  # and `prefAppliedHeader` echoes it last, and only under `handling=strict`.
+  defp max_affected_applied(nil), do: []
+  defp max_affected_applied(cap), do: ["max-affected=#{cap}"]
 
   @doc """
   Resolve the routine an `OPTIONS /rpc/<fn>` request targets.
@@ -392,15 +408,17 @@ defmodule Bier.Rpc do
 
   # A custom media handler's statement is built around the call itself
   # (`to_sql` turns the call expression into the statement), so it runs the way
-  # every other call does — through `exec/4`: inside the request's auth context
-  # (role, `request.*` GUCs, `db-pre-request`), READ ONLY on GET/HEAD, under the
-  # client-disconnect watcher, and with the request's arguments bound. It used
-  # to be a bare query on the pool that called the routine with no arguments.
+  # every other call does — through `exec/6`: inside the request's auth context
+  # (role, `request.*` GUCs, `db-pre-request`), in the call's transaction mode,
+  # under the client-disconnect watcher, and with the request's arguments bound.
+  # It used to be a bare query on the pool that called the routine with no
+  # arguments.
   defp run_media_call(conn, config, fn_def, args, to_sql) do
     pool = Bier.Registry.via(config.name, Postgrex)
     {arg_sql, params} = build_call_args(args)
+    sql = to_sql.("#{qfn(fn_def)}(#{arg_sql})")
 
-    with {:ok, result, _guc} <- exec(pool, conn, to_sql.("#{qfn(fn_def)}(#{arg_sql})"), params) do
+    with {:ok, result, _guc} <- exec(pool, conn, fn_def, sql, params) do
       {:ok, result}
     end
   end
@@ -412,7 +430,7 @@ defmodule Bier.Rpc do
     {arg_sql, params} = build_call_args(args)
     sql = "SELECT #{qfn(fn_def)}(#{arg_sql})"
 
-    case exec(pool, conn, sql, params) do
+    case exec(pool, conn, fn_def, sql, params) do
       {:ok, _result, guc} ->
         conn
         |> delete_resp_header("content-type")
@@ -460,23 +478,49 @@ defmodule Bier.Rpc do
   end
 
   defp run_call(conn, pool, fn_def, from, params, %MediaType{symbol: :plan} = media) do
-    explain(conn, pool, media, fn ->
+    explain(conn, pool, fn_def, media, fn ->
       {:ok, result_sql(fn_def, from, MediaType.for_symbol(:json)), params}
     end)
   end
 
   defp run_call(conn, pool, fn_def, from, params, media) do
-    case exec(pool, conn, result_sql(fn_def, from, media), params) do
-      {:ok, %Postgrex.Result{rows: [[body]]}, guc} ->
-        render_result(conn, fn_def, body, media, guc)
+    sql = result_sql(fn_def, from, media)
+    check = result_check(conn, fn_def, media)
 
-      {:ok, %Postgrex.Result{rows: []}, guc} ->
-        render_result(conn, fn_def, empty_body(fn_def), media, guc)
-
-      {:error, _} = err ->
-        err
+    case exec(pool, conn, fn_def, sql, params, &check.(result_body(&1, fn_def))) do
+      {:ok, result, guc} -> render_result(conn, fn_def, result_body(result, fn_def), media, guc)
+      {:error, _} = err -> err
     end
   end
+
+  defp result_body(%Postgrex.Result{rows: [[body]]}, _fn_def), do: body
+  defp result_body(%Postgrex.Result{rows: []}, fn_def), do: empty_body(fn_def)
+
+  # The rules that can still fail a call AFTER it has run, as a function from
+  # the result body to `:ok` or the error. Upstream applies them inside the
+  # call's transaction and condemns it (`MainTx.hs`, `actionResult` for
+  # `CallReadPlan`: `failNotSingular`, then `failExceedsMaxAffectedPref`), so a
+  # call that is answered 406 or 400 leaves nothing written. They are judged on
+  # the row count, which only a set-returning routine has more than one of: a
+  # scalar or composite return is one row by construction, and `max-affected`
+  # on one was refused before the call (PGRST128).
+  defp result_check(conn, fn_def, media) do
+    cap = conn.assigns[:bier_max_affected]
+    singular? = match?(%MediaType{symbol: :singular}, media)
+
+    if returns_set?(fn_def) and (singular? or is_integer(cap)) do
+      fn body -> check_rows(Response.row_count(body), singular?, cap) end
+    else
+      fn _body -> :ok end
+    end
+  end
+
+  defp check_rows(rows, true, _cap) when rows != 1, do: {:error, {:not_singular, rows}}
+
+  defp check_rows(rows, _singular?, cap) when is_integer(cap) and rows > cap,
+    do: {:error, {:max_affected, rows}}
+
+  defp check_rows(_rows, _singular?, _cap), do: :ok
 
   # `application/vnd.pgrst.plan` over a call. Upstream has no RPC-specific plan
   # code: `mtSnippet` wraps the WHOLE statement — the routine invocation
@@ -490,9 +534,9 @@ defmodule Bier.Rpc do
   # itself never runs — which is also why this can share the ordinary `exec/4`
   # transaction (role switch, request GUCs, pre-request hook, cancellation)
   # without a VOLATILE routine tripping the GET path's read-only transaction.
-  defp explain(conn, pool, media, build) do
+  defp explain(conn, pool, fn_def, media, build) do
     with {:ok, sql, params} <- Bier.ServerTiming.measure(:plan, build) do
-      case exec(pool, conn, Bier.Plan.explain_sql(media, sql), params) do
+      case exec(pool, conn, fn_def, Bier.Plan.explain_sql(media, sql), params) do
         {:ok, %Postgrex.Result{rows: rows}, _guc} -> Bier.Plan.render(conn, media, rows)
         {:error, _} = err -> err
       end
@@ -518,7 +562,7 @@ defmodule Bier.Rpc do
     count_mode = Pagination.call_count_mode(conn)
     exec_args = Enum.map(args, fn {n, t, _v?, val} -> {n, t, value_for_named(val)} end)
 
-    explain(conn, pool, media, fn ->
+    explain(conn, pool, fn_def, media, fn ->
       QueryExecutor.build_function(
         fn_def,
         ret_rel,
@@ -547,7 +591,14 @@ defmodule Bier.Rpc do
           relations: relations,
           auth: ActionController.auth_setup(conn, config),
           format: MediaType.executor_format(media),
-          statement_cache: config.db_prepared_statements
+          statement_cache: config.db_prepared_statements,
+          # The same transaction every other call gets (`exec/6`): its mode,
+          # `Prefer: timezone`, `db_tx_end`, and the rules that can still fail
+          # the call once it has run.
+          tx: tx_mode(conn, fn_def),
+          timezone: conn.assigns[:bier_timezone],
+          rollback: config.db_tx_end == :rollback,
+          check: result_check(conn, fn_def, media)
         )
       end)
 
@@ -812,71 +863,61 @@ defmodule Bier.Rpc do
 
   # ---- helpers -------------------------------------------------------------
 
-  # Run the call inside a transaction and read the PostgREST response GUCs
+  # Run the call inside its transaction and read the PostgREST response GUCs
   # (response.headers / response.status) the function may have set, before the
-  # transaction ends. GET/HEAD run READ ONLY so a VOLATILE proc raises 25006
-  # (mapped to 405). Returns `{:ok, result, guc}` or `{:error, reason}` (the GUC
+  # transaction ends. Returns `{:ok, result, guc}` or `{:error, reason}` (the GUC
   # read may itself fail with PGRST111/PGRST112).
-  defp exec(pool, %Plug.Conn{method: m} = conn, sql, params) do
-    read_only? = m in ["GET", "HEAD"]
+  #
+  # The transaction is `QueryExecutor.in_request_context/4`'s: the request's
+  # auth context, the mode `tx_mode/2` picks, `Prefer: timezone`, and
+  # `db_tx_end`. `check` runs on the result before the transaction ends, and an
+  # error from it rolls the call back — see `result_check/3`.
+  defp exec(pool, conn, fn_def, sql, params, check \\ fn _result -> :ok end) do
     config = instance_config(conn)
     auth = ActionController.auth_setup(conn, config)
+    cache? = config.db_prepared_statements
 
-    timezone = conn.assigns[:bier_timezone]
+    context = [
+      tx: tx_mode(conn, fn_def),
+      timezone: conn.assigns[:bier_timezone],
+      rollback: config.db_tx_end == :rollback,
+      statement_cache: cache?
+    ]
 
-    Bier.Cancellation.run(conn, config, fn ->
-      exec_transaction(
-        pool,
-        read_only?,
-        auth,
-        sql,
-        params,
-        timezone,
-        config.db_prepared_statements
-      )
-    end)
-    |> case do
+    call = fn tx -> query_then_read_gucs(tx, sql, params, check, cache?) end
+
+    outcome =
+      Bier.Cancellation.run(conn, config, fn ->
+        Bier.ServerTiming.measure(:transaction, fn ->
+          QueryExecutor.in_request_context(pool, auth, context, call)
+        end)
+      end)
+
+    case outcome do
       {:ok, {result, guc}} -> {:ok, result, guc}
-      {:error, %Postgrex.Error{} = err} -> map_auth_error(auth, err)
-      {:error, other} -> {:error, other}
+      {:error, _reason} = error -> error
     end
   end
 
-  defp exec_transaction(pool, read_only?, auth, sql, params, timezone, cache?) do
-    Bier.ServerTiming.measure(:transaction, fn ->
-      Postgrex.transaction(pool, fn tx ->
-        if read_only?, do: Postgrex.query!(tx, "SET TRANSACTION READ ONLY", [])
-        apply_auth(tx, auth)
-
-        case Bier.QueryExecutor.set_local_timezone(tx, timezone, cache?) do
-          :ok -> query_then_read_gucs(tx, sql, params, cache?)
-          {:error, err} -> Postgrex.rollback(tx, err)
-        end
-      end)
-    end)
-  end
-
-  defp query_then_read_gucs(tx, sql, params, cache?) do
+  defp query_then_read_gucs(tx, sql, params, check, cache?) do
     Bier.RequestLog.record(sql)
 
     with {:ok, result} <- Postgrex.query(tx, sql, params, Bier.StatementCache.opts(cache?, sql)),
+         :ok <- check.(result),
          {:ok, guc} <- Bier.Guc.read(tx, cache?) do
-      {result, guc}
-    else
-      {:error, reason} -> Postgrex.rollback(tx, reason)
+      {:ok, {result, guc}}
     end
   end
 
-  # Apply the auth context (role + request GUCs + pre-request hook) on the
-  # transaction connection. No-op when the request schema does not require it.
-  defp apply_auth(_tx, nil), do: :ok
+  # `txMode` (`Plan.hs`, `callReadPlan`): a GET or HEAD invocation is read-only
+  # whatever the routine, so a VOLATILE one raises 25006 (mapped to 405); a
+  # POST is read-only for a STABLE or IMMUTABLE routine and read-write for a
+  # VOLATILE one.
+  defp tx_mode(%Plug.Conn{method: method}, _fn_def) when method in ["GET", "HEAD"],
+    do: :read_only
 
-  defp apply_auth(tx, {context, config}) do
-    Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end)
-  end
-
-  defp map_auth_error(nil, err), do: {:error, err}
-  defp map_auth_error({context, _config}, err), do: Bier.Auth.map_error(context, err)
+  defp tx_mode(_conn, %{volatility: :volatile}), do: :read_write
+  defp tx_mode(_conn, _fn_def), do: :read_only
 
   defp instance_config(conn) do
     Bier.Registry.config(conn.assigns.supervisor_name)
