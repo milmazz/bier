@@ -369,9 +369,26 @@ defmodule Bier.Rpc do
   # ---- running the resolved function ---------------------------------------
 
   defp run_resolved(conn, config, fn_def, args) do
-    case Bier.CustomMedia.maybe_rpc(conn, config, fn_def) do
+    run_call = &run_media_call(conn, config, fn_def, args, &1)
+
+    case Bier.CustomMedia.maybe_rpc(conn, config, fn_def, run_call) do
       :no_handler -> run(conn, config, fn_def, args)
       result -> result
+    end
+  end
+
+  # A custom media handler's statement is built around the call itself
+  # (`to_sql` turns the call expression into the statement), so it runs the way
+  # every other call does — through `exec/4`: inside the request's auth context
+  # (role, `request.*` GUCs, `db-pre-request`), READ ONLY on GET/HEAD, under the
+  # client-disconnect watcher, and with the request's arguments bound. It used
+  # to be a bare query on the pool that called the routine with no arguments.
+  defp run_media_call(conn, config, fn_def, args, to_sql) do
+    pool = Bier.Registry.via(config.name, Postgrex)
+    {arg_sql, params} = build_call_args(args)
+
+    with {:ok, result, _guc} <- exec(pool, conn, to_sql.("#{qfn(fn_def)}(#{arg_sql})"), params) do
+      {:ok, result}
     end
   end
 

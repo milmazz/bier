@@ -203,20 +203,31 @@ defmodule Bier.Plugs.ActionController do
 
   # db-root-spec: `GET /` invokes `<default-schema>.<root-spec>()` and returns its
   # JSON body instead of the generated document (PostgREST ApiRequest.hs:120-122).
-  defp root_spec_body(%{method: "HEAD"} = conn, _config), do: send_resp(conn, 200, "")
-
+  #
+  # It makes the root an ordinary routine call (a `ResourceRoutine` upstream), so
+  # it is authenticated and run like one: the request's JWT is verified, and the
+  # function executes inside the request's context — as the request's role,
+  # after `db-pre-request` — not as the pool's connecting role. HEAD runs it too
+  # and drops the body, so both methods are refused alike.
   defp root_spec_body(conn, config) do
     [schema | _] = config.db_schemas
 
     fun =
       "#{Bier.QueryExecutor.quote_ident(schema)}.#{Bier.QueryExecutor.quote_ident(config.db_root_spec)}"
 
-    Bier.ServerTiming.measure(:transaction, fn ->
-      Postgrex.query(Registry.via(config.name, Postgrex), "SELECT (#{fun}())::text", [])
-    end)
-    |> case do
-      {:ok, %Postgrex.Result{rows: [[body]]}} -> root_doc_body(conn, body)
-      {:error, _} = err -> err
+    with {:ok, conn} <- maybe_auth(conn, config, schema) do
+      Bier.ServerTiming.measure(:transaction, fn ->
+        Bier.QueryExecutor.query_in_context(
+          Registry.via(config.name, Postgrex),
+          "SELECT (#{fun}())::text",
+          [],
+          auth_setup(conn, config)
+        )
+      end)
+      |> case do
+        {:ok, %Postgrex.Result{rows: [[body]]}} -> root_doc_body(conn, body)
+        {:error, _} = err -> err
+      end
     end
   end
 
@@ -553,7 +564,7 @@ defmodule Bier.Plugs.ActionController do
     with {:ok, plan} <- parse(conn, config) do
       conn
       |> Warning.record(plan)
-      |> Plan.explain(pool, relation, plan, media)
+      |> Plan.explain(pool, relation, plan, media, auth_setup(conn, config))
     end
   end
 

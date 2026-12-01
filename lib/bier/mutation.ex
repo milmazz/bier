@@ -250,7 +250,7 @@ defmodule Bier.Mutation do
   # rows for Content-Range and the Location header, even for minimal responses.
   #
   # The per-request auth context (role switch + request GUCs + db-pre-request)
-  # is applied here exactly as it is for reads (`Bier.QueryExecutor.query_read/5`)
+  # is applied here exactly as it is for reads (`Bier.QueryExecutor.run/5`)
   # and RPC (`Bier.Rpc.exec/4`) — otherwise a write runs as the connecting role
   # with no `request.*` GUCs and no privilege check, a security gap (#73).
   defp run(conn, %Write{} = write, sql, params) do
