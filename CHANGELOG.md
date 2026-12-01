@@ -6,6 +6,123 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+The follow-ups of the review that preceded v0.4.0 (#175–#185): requests that
+were answered with the wrong rows, a bare 500 or the wrong status, none of
+them pinned by a conformance case. Each was reproduced by a failing test
+first and checked against PostgREST v16.6's source.
+
+**Upgrading from 0.4.** These can change what a working client or deployment
+sees:
+
+- **A value too long for a `varchar(n)` or `char(n)` column is now refused
+  with 400 `22001` on a write**, and a `numeric(p,s)` value is no longer
+  rounded to the column's scale before a filter compares it. Both used to be
+  cut to fit, silently.
+- **A CSV request body is read as RFC 4180.** Fields are no longer trimmed, so
+  `a, b` names a column called ` b`; a quoted field may hold commas and line
+  breaks.
+- **`db_max_rows` now bounds every embedded resource**, not only the top-level
+  rows.
+- **A filter on the name of an embedded resource is a null test only for
+  `is.null` / `not.is.null`.** Any other operator (`is.not_null` included) is
+  a filter on a column of that name, a 400 `42703` if there is none. Every
+  operator used to be read as `is.null`.
+- **A CORS preflight from an allowed origin is answered 200 by the CORS layer**,
+  whatever its path, with no `Allow` header.
+- **A routine's `response.headers` now replace the response's own headers of
+  the same name**, `Content-Type` included, and `response.status` is honored
+  on every kind of call.
+- Calls (`/rpc`): a `VOLATILE` function returning `SETOF <table>` is refused on
+  `GET` with 405, like any other volatile function; a call under
+  `db_tx_end: :rollback` is rolled back; a call that fails the singular check
+  or `max-affected` no longer commits first; overloads a request does not tell
+  apart are a 300 `PGRST203` instead of the first one found; a JSON array or
+  object argument reaches the parameter as an array or a composite.
+- `POST []` runs the insert, so the role needs `INSERT` on the table; an array
+  of `n` empty objects inserts `n` rows of defaults, not one.
+- `PUT /t?id=eq.` with a payload that carries no `id` is a 400 `PGRST115`.
+- `Location` and `Content-Location` are percent-encoded.
+- A repeated `select`, `columns`, `on_conflict`, `limit` or `offset` parameter
+  is no longer a 500: the first `select`/`columns`/`on_conflict` and the last
+  `limit`/`offset` win, as in PostgREST. Repeated filters on an embedded
+  resource are ANDed; only the last used to apply.
+- With `db_pre_request` set, `GET /` runs the hook before it answers.
+- `Accept-Profile: multi` or `headers` is a 406 `PGRST106` unless
+  `db_profile_default` is set.
+
+### Fixed
+
+- **Calls settle inside their transaction** (#175). The singular check
+  (`Accept: application/vnd.pgrst.object+json`) and `Prefer: max-affected` ran
+  after a call had committed, so a `.rpc().single()` request that matched two
+  rows wrote them and then answered 406. Both now fail the transaction.
+  `max-affected` is enforced on set-returning routines and echoed in
+  `Preference-Applied`, `db_tx_end: :rollback` applies to calls, and
+  `Prefer: timezone` to a call returning `SETOF <table>`.
+- **`GET`/`HEAD` are read-only on every call path, and a transaction's mode
+  follows the routine's volatility** (#183): `GET /rpc/<volatile function
+  returning SETOF table>` executed and committed; `POST` to a `STABLE` or
+  `IMMUTABLE` function ran read-write. With auth configured, relation reads
+  are read-only too.
+- **RPC arguments keep their JSON structure** (#176). A JSON array bound to an
+  array parameter was a 400, a string bound to a `jsonb` parameter was a 400
+  or arrived as a number, and a variadic parameter of a non-text type was a
+  bare 500. Arguments are now bound the way `json_to_record` binds them.
+  Overloads a request cannot tell apart answer 300 `PGRST203`; `text/plain`
+  and `text/xml` bodies bind to a single unnamed parameter of that type; a
+  routine's name is percent-decoded.
+- **Request values are cast to the column's type without its modifier**
+  (#177). `code=eq.abcdef` on a `varchar(3)` column matched the rows whose
+  code is `abc` — on `DELETE` and `PATCH` too, where it changed a row the
+  request did not name — and an insert stored `abc` with a 201.
+- **Requests that crashed the request process are answered with an error
+  envelope** (#178): a line break in a filter value
+  (`Content-Location`), header bytes that are not UTF-8, a path that is not
+  UTF-8, a repeated `select`/`limit`/`offset`/`columns`/`on_conflict`, an
+  unknown quantifier (`eq(foo)`), a filter on a non-text computed field, a
+  body of `[1, 2]`, a CSV or form value that is not UTF-8, a pool with no
+  connection to give (`PGRST001`, on every path now), a failed upsert probe, a
+  `db_root_spec` function returning NULL, and a role that does not exist. A
+  `response.headers` value that cannot go on the wire is refused before the
+  transaction commits, a second `Set-Cookie` included.
+- **Embedding** (#179). A foreign key to a table outside `db_schemas` was a 500
+  when embedded through; it is not a relationship (400 `PGRST200`). A foreign
+  key whose constraint is named like its table was ambiguous with itself. A
+  300 `PGRST201` names each candidate by its own table, so its hint can be
+  followed. `db_max_rows` bounds embedded resources. A filter on an embed's
+  name with any operator but `is.null` is a column filter — with the embed
+  named by its foreign key column, `client_id=eq.1` used to return the rows
+  with *no* client. A root relation named like its embed's alias (`items_1`
+  embedding `items`) joined the embed to itself. The exact count of an empty
+  page, and the planned count, ignored `!inner` and null tests on embeds.
+  `order=name` with `select=name:full_name` sorted by the alias.
+- **Writes return from the database only what the response needs** (#180). A
+  role with `INSERT` and no `SELECT` could not insert: every write ran
+  `RETURNING *` and rendered the rows, whatever `Prefer: return=` said.
+  `return=minimal` now returns nothing, `headers-only` the key, and a
+  representation of plain columns those columns. `DELETE` no longer builds a
+  JSON document of the rows it deleted in order to discard it.
+- **CSV** (#180). The request reader could not read back Bier's own output
+  (`1,"Smith, John"` was a 400). The response header lost the `*` columns when
+  another field stood beside them, printed empty cells for an aliased JSON
+  path or an aggregate, and left embedded resources out.
+- **Writes, the rest** (#180): `POST []` checked no privilege; `PUT` matched a
+  payload with no key; `Location` was not percent-encoded, and a key with a
+  line break was a 500 after the row was written; a column whose type name
+  needs quoting (`"my-status"`) could not be filtered on or written to;
+  `like(any)` kept the quotes of a quoted array element as text.
+- **CORS preflights** (#181). `OPTIONS /rpc/<fn>` for a function with a
+  required argument was a 404, which made the browser refuse the `POST` that
+  would have carried it; the same for a relation in another schema and for
+  `/events`.
+- **`db-pre-request` and the response GUCs** (#183). The generated OpenAPI
+  document did not run the hook. `response.headers` / `response.status` were
+  dropped by custom media handlers — a function returning the `*/*` domain was
+  always `application/octet-stream` — and never read for a call returning
+  `SETOF <table>`.
+
 ## v0.4.0 — 2026-11-30
 
 **A security release: upgrade from any earlier version.** A review of the
