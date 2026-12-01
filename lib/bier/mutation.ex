@@ -291,6 +291,7 @@ defmodule Bier.Mutation do
       end)
 
     case result do
+      {:ok, {:plan, rows}} -> Bier.Plan.render(conn, write.media, rows)
       {:ok, outcome} -> respond(conn, write, outcome)
       {:error, {:bier_rollback_ok, outcome}} -> respond(conn, write, outcome)
       {:error, :client_disconnected} = err -> err
@@ -329,6 +330,21 @@ defmodule Bier.Mutation do
     do: Bier.Auth.map_error(context, err)
 
   defp map_write_error(_context, reason), do: reason
+
+  # `application/vnd.pgrst.plan` asks for the write's plan INSTEAD of the write.
+  # The statement is wrapped in `EXPLAIN` exactly as a read's or a call's is
+  # (`Bier.Plan.explain_sql/2`; upstream's `mtSnippet` applies `explainF` to
+  # every main statement alike), and `EXPLAIN` without `ANALYZE` plans without
+  # executing, so nothing is written. It still runs inside the request's
+  # transaction, so it is planned — and refused — as the request's role.
+  # Nothing else of `execute/4` applies: there are no rows to cap or coerce,
+  # and no pre-existence to probe.
+  defp execute(tx, %Write{media: %MediaType{symbol: :plan} = media}, wrapped, wparams) do
+    case Postgrex.query(tx, Bier.Plan.explain_sql(media, wrapped), wparams) do
+      {:ok, %Postgrex.Result{rows: rows}} -> {:plan, rows}
+      {:error, _} = err -> Postgrex.rollback(tx, err)
+    end
+  end
 
   # Run the wrapped representation query inside the per-request transaction and
   # collect the response payload: body/count/meta from the CTE, the PUT/upsert
