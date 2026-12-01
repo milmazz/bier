@@ -35,7 +35,7 @@ defmodule Bier.CorsPreflightTest do
       )
 
     {:ok, pid} = Bier.start_link(opts)
-    on_exit(fn -> if Process.alive?(pid), do: Supervisor.stop(pid) end)
+    on_exit(fn -> if Process.alive?(pid), do: stop_instance(pid) end)
     TestPorts.wait_until_listening(port)
     %{base: "http://127.0.0.1:#{port}"}
   end
@@ -140,5 +140,14 @@ defmodule Bier.CorsPreflightTest do
     test "and still reports a target that does not exist", %{base: base} do
       assert options!(base, "/no_such_relation", []).status == 404
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

@@ -98,7 +98,7 @@ defmodule Bier.RequestErrorsTest do
     on_exit(fn ->
       for {_label, {pid, _base, _port}} <- instances,
           Process.alive?(pid),
-          do: Supervisor.stop(pid)
+          do: stop_instance(pid)
 
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
@@ -411,5 +411,14 @@ defmodule Bier.RequestErrorsTest do
 
       assert Task.await(holder, 30_000).status == 204
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

@@ -86,7 +86,7 @@ defmodule Bier.Adversary.MutationTest do
     {anon_pid, anon_url} = start_instance(base, db_anon_role: @role)
 
     on_exit(fn ->
-      for instance <- [pid, anon_pid], Process.alive?(instance), do: Supervisor.stop(instance)
+      for instance <- [pid, anon_pid], Process.alive?(instance), do: stop_instance(instance)
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
       Postgrex.query!(cleanup, "DROP ROLE IF EXISTS #{@role}", [])
@@ -904,5 +904,14 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) ==
                [%{"nums" => [1, 2, 3], "words" => ["a b", "c"], "p" => %{"x" => 1, "y" => "one"}}]
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

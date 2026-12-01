@@ -128,7 +128,7 @@ defmodule Bier.Adversary.EmbedTest do
     {capped_pid, capped_url} = start_instance(base, db_max_rows: 2)
 
     on_exit(fn ->
-      for instance <- [pid, capped_pid], Process.alive?(instance), do: Supervisor.stop(instance)
+      for instance <- [pid, capped_pid], Process.alive?(instance), do: stop_instance(instance)
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@private} CASCADE", [])
@@ -580,5 +580,14 @@ defmodule Bier.Adversary.EmbedTest do
         assert Enum.map(ok!(resp), & &1["meta"]) == ["Yan", "Zed", "Abe"], path
       end
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

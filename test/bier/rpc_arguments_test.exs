@@ -96,7 +96,7 @@ defmodule Bier.RpcArgumentsTest do
     TestPorts.wait_until_listening(port)
 
     on_exit(fn ->
-      if Process.alive?(pid), do: Supervisor.stop(pid)
+      if Process.alive?(pid), do: stop_instance(pid)
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
       GenServer.stop(cleanup)
@@ -245,5 +245,14 @@ defmodule Bier.RpcArgumentsTest do
 
   test "a parameter name with a double quote in it is quoted, not spliced", %{base: base} do
     assert ok!(call!(base, "quoted_arg", %{~s(we"ird) => 4})) == 5
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

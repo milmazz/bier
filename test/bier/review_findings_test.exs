@@ -64,7 +64,7 @@ defmodule Bier.ReviewFindingsTest do
 
     on_exit(fn ->
       for instance <- [pid, capped_pid, media_pid], Process.alive?(instance) do
-        Supervisor.stop(instance)
+        stop_instance(instance)
       end
 
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
@@ -295,5 +295,14 @@ defmodule Bier.ReviewFindingsTest do
 
       assert [%{"name" => "has orders"}] = json(status!(get!(base, path), 200))
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

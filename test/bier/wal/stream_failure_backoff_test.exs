@@ -75,7 +75,26 @@ defmodule Bier.Wal.StreamFailureBackoffTest do
     end
   end
 
+  # The server this run is against, asked once while the module compiles (as
+  # `Bier.Wal.AuthorizeLockFreeTest` does). The stream is killed here by
+  # dropping its publication, and from PostgreSQL 18 on a missing publication
+  # no longer ends the stream, so there is nothing to restart: the test must
+  # show as SKIPPED there, not pass having asserted nothing. The restart
+  # delay itself is covered on every version by `ConsumerStreamRetryTest`.
+  {:ok, probe} =
+    Postgrex.start_link(Keyword.put(Bier.ConformanceServer.base_opts(), :pool_size, 1))
+
+  %{rows: [[server_version_num]]} =
+    Postgrex.query!(probe, "SELECT current_setting('server_version_num')::int", [])
+
+  GenServer.stop(probe)
+
+  @kills_the_stream if server_version_num >= 180_000,
+                      do: "a dropped publication does not end the stream on PostgreSQL 18+",
+                      else: false
+
   @tag capture_log: true
+  @tag skip: @kills_the_stream
   test "a stream that every write kills is not restarted once per write", %{db: db, name: name} do
     table = {@schema, "orders"}
     :ok = Bier.Events.Registry.register_table(name, table, nil)

@@ -99,7 +99,7 @@ defmodule Bier.RpcTransactionTest do
       )
 
     on_exit(fn ->
-      for {pid, _base} <- [commit, rollback, auth], Process.alive?(pid), do: Supervisor.stop(pid)
+      for {pid, _base} <- [commit, rollback, auth], Process.alive?(pid), do: stop_instance(pid)
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
       GenServer.stop(cleanup)
@@ -302,5 +302,14 @@ defmodule Bier.RpcTransactionTest do
     test "VOLATILE runs read-write", %{commit: base} do
       assert call!(base, "read_only_volatile", %{}).body == ~s("off")
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

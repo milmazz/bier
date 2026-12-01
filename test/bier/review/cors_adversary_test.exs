@@ -52,7 +52,7 @@ defmodule Bier.Adversary.CorsTest do
     {empty_pid, empty, _port} = start_instance(base, server_cors_allowed_origins: "")
 
     on_exit(fn ->
-      for pid <- [listed_pid, open_pid, empty_pid], Process.alive?(pid), do: Supervisor.stop(pid)
+      for pid <- [listed_pid, open_pid, empty_pid], Process.alive?(pid), do: stop_instance(pid)
       {:ok, cleanup} = Postgrex.start_link(conn_opts)
       Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS #{@schema} CASCADE", [])
       GenServer.stop(cleanup)
@@ -335,5 +335,14 @@ defmodule Bier.Adversary.CorsTest do
       assert resp.status == 404
       assert resp.headers["access-control-allow-origin"] == [@origin]
     end
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end

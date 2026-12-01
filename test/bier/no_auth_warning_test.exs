@@ -30,7 +30,7 @@ defmodule Bier.NoAuthWarningTest do
     log =
       capture_log([level: :warning], fn ->
         {:ok, pid} = Bier.start_link(opts)
-        Supervisor.stop(pid)
+        stop_instance(pid)
       end)
 
     {name, log}
@@ -64,5 +64,14 @@ defmodule Bier.NoAuthWarningTest do
     {_name, log} = boot_log(db_anon_role: "postgrest_test_anonymous")
 
     refute log =~ "jwt_secret"
+  end
+
+  # The instance is linked to the process that started it, and that process is
+  # gone by the time `on_exit` runs: the instance may be alive when asked and
+  # already stopped when told to stop.
+  defp stop_instance(pid) do
+    Supervisor.stop(pid)
+  catch
+    :exit, _reason -> :ok
   end
 end
