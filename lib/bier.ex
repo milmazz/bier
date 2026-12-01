@@ -79,7 +79,23 @@ defmodule Bier do
             doc: """
             Either `:https` or `:http`. Defaults to `:http`, matching
             PostgREST, which does not terminate TLS itself either — the
-            expectation is a reverse proxy in front.
+            expectation is a reverse proxy in front. `:https` needs both
+            `keyfile` and `certfile`; the admin listener, when one is
+            configured, is then served over TLS with the same pair.
+            """
+          ],
+          keyfile: [
+            type: :string,
+            doc: """
+            Absolute path of the PEM file holding the private key served with
+            `scheme: :https`. Ignored for `:http`.
+            """
+          ],
+          certfile: [
+            type: :string,
+            doc: """
+            Absolute path of the PEM file holding the certificate (and any
+            chain) served with `scheme: :https`. Ignored for `:http`.
             """
           ]
         ]
@@ -757,12 +773,16 @@ defmodule Bier do
         {
           Bandit,
           # The admin listener is TCP-only (as in PostgREST) but honors the
-          # shared server-host bind address.
-          scheme: conf.router[:scheme],
-          plug: {Bier.Plugs.AdminRouter, name: name},
-          ip: Bier.Config.host_address(conf.server_host),
-          port: port,
-          http_options: [compress: false]
+          # shared server-host bind address. It shares the router's scheme
+          # too, so under `:https` it is served with the same key and
+          # certificate.
+          [
+            scheme: conf.router[:scheme],
+            plug: {Bier.Plugs.AdminRouter, name: name},
+            ip: Bier.Config.host_address(conf.server_host),
+            port: port,
+            http_options: [compress: false]
+          ] ++ Bier.Config.tls_opts(conf)
         },
         id: {name, :admin_server}
       )

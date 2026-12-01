@@ -35,7 +35,7 @@ defmodule Bier.HttpServerStarter do
           # (Bandit otherwise strips Content-Length and adds `Vary:
           # Accept-Encoding`, even when it does not actually compress).
           [scheme: conf.router[:scheme], plug: plug, http_options: [compress: false]] ++
-            listen_opts(conf)
+            Bier.Config.tls_opts(conf) ++ listen_opts(conf)
         }
       )
 

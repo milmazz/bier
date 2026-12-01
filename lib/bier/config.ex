@@ -21,7 +21,9 @@ defmodule Bier.Config do
   """
   @type router_opts :: [
           port: pos_integer(),
-          scheme: :http | :https
+          scheme: :http | :https,
+          keyfile: String.t(),
+          certfile: String.t()
         ]
 
   @type t :: %__MODULE__{
@@ -178,6 +180,7 @@ defmodule Bier.Config do
   @spec new(Keyword.t(), Keyword.t()) :: {:ok, t()} | {:error, String.t()}
   def new(opts, schema) do
     with {:ok, conf} <- validate_schema(opts, schema),
+         :ok <- validate_router_tls(conf[:router]),
          :ok <-
            validate_admin_server_port(conf[:admin_server_port], get_in(conf, [:router, :port])),
          :ok <- validate_db_schemas(Keyword.fetch!(conf, :db_schemas)),
@@ -525,6 +528,51 @@ defmodule Bier.Config do
     else
       :ok
     end
+  end
+
+  @doc """
+  `router: [scheme: :https]` can only be served with a private key and a
+  certificate, so both `keyfile` and `certfile` must be given, as absolute
+  paths (Bandit resolves a relative one against an `otp_app`, which Bier has no
+  option for). Without this check the instance booted and then crash-looped:
+  Bandit refuses to start a TLS listener it has no key for, and it is started
+  only after `Bier.start_link/1` has returned. Whether the files exist and hold
+  what they should is left to Bandit, which reads them when the listener
+  starts. Library-enforced; the standalone server always serves `:http`.
+  """
+  @spec validate_router_tls(router_opts() | nil) :: :ok | {:error, String.t()}
+  def validate_router_tls(router) do
+    if is_list(router) and router[:scheme] == :https do
+      validate_tls_files(router[:keyfile], router[:certfile])
+    else
+      :ok
+    end
+  end
+
+  defp validate_tls_files(keyfile, certfile) when is_nil(keyfile) or is_nil(certfile) do
+    {:error,
+     "router scheme :https needs both router[:keyfile] and router[:certfile] " <>
+       "(the PEM files holding the private key and the certificate)"}
+  end
+
+  defp validate_tls_files(keyfile, certfile) do
+    case Enum.find([keyfile: keyfile, certfile: certfile], fn {_key, path} ->
+           Path.type(path) != :absolute
+         end) do
+      nil -> :ok
+      {key, path} -> {:error, "router[:#{key}] must be an absolute path, got: #{inspect(path)}"}
+    end
+  end
+
+  @doc """
+  The Bandit options that carry the TLS key and certificate of a
+  `scheme: :https` router; empty for `:http`, whatever else was given. Shared
+  by the API listener and the admin listener, which is started with the same
+  scheme.
+  """
+  @spec tls_opts(t()) :: keyword()
+  def tls_opts(%__MODULE__{router: router}) do
+    if router[:scheme] == :https, do: Keyword.take(router, [:keyfile, :certfile]), else: []
   end
 
   @doc """
