@@ -235,6 +235,14 @@ The keyword form exists only for `Bier.start_link/1` and application env. The
 standalone server has just `sslmode` to go on, and maps it to the boolean —
 see [`PGRST_DB_URI`](#pgrst_db_uri) for what that leaves out.
 
+Every pool and `LISTEN` connection sends three session parameters in its
+startup packet, where they outrank a role's or a database's own defaults
+(`ALTER ROLE … SET`): `timezone` is `UTC`; `search_path` is the
+`db_extra_search_path` list (left out when that list is empty); and
+`standard_conforming_strings` is `on`, because the string literals Bier
+writes into SQL are only correct with it on. A connection pooler placed in
+front of PostgreSQL has to let those three through.
+
 `db_prepared_statements` caches the hot-path statements (the auth preamble,
 reads, mutations, RPC) as named prepared statements on each pool connection,
 skipping the parse step when a query shape repeats — the same behavior (and

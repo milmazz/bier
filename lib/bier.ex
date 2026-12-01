@@ -852,8 +852,22 @@ defmodule Bier do
   #     the connection default free of the exposed schemas leaves boot
   #     introspection — whose `format_type` output is search_path-sensitive —
   #     reading exactly as it did before.
+  #
+  # And one a request never changes:
+  #
+  #   * standard_conforming_strings — the values Bier writes into SQL as string
+  #     literals (`Bier.QueryExecutor.pg_literal/1`) are quoted by doubling
+  #     single quotes and nothing else, which is a correct literal only while
+  #     this is `on`: with it `off`, a backslash inside `'…'` starts an escape
+  #     sequence. `on` is PostgreSQL's default, but a role or a database can
+  #     carry another one (`ALTER ROLE … SET`), and a startup-packet value
+  #     outranks both.
   defp connection_parameters(%Bier.Config{} = conf) do
-    [timezone: "UTC", search_path: Bier.Config.search_path(conf.db_extra_search_path)]
+    [
+      timezone: "UTC",
+      search_path: Bier.Config.search_path(conf.db_extra_search_path),
+      standard_conforming_strings: "on"
+    ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end
 
