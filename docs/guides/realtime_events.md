@@ -550,6 +550,13 @@ rather than handed back to a pool as if it were reusable. A consumer
 restart does **not** end the stream: it arrives as a `bier:reset` on a
 connection that stays open.
 
+A `channel=`-only stream that the server ends (its token expired) leaves an
+HTTP/1.1 connection open and reusable, and a client — or a proxy pooling
+upstream connections — may send its next request on it. The subscription
+itself ends with the stream: it is removed from the instance's registry
+before the response completes, so whatever is requested next on that
+connection receives only what it subscribes to, once.
+
 When the server ends a stream deliberately, it says why first, with one
 terminal frame, then closes the connection:
 

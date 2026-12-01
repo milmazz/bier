@@ -491,11 +491,15 @@ defmodule Bier.Events do
   # `exp`, has no deadline — the same semantics the request path gives them.
   @token_skew_seconds 30
 
+  # Where the expiry timer's reference is kept, so `release/1` can cancel it.
+  @token_timer {__MODULE__, :token_timer}
+
   defp schedule_token_expiry(conn) do
     with %{claims_json: claims_json} <- conn.assigns[:bier_auth],
          {:ok, %{"exp" => exp}} when is_number(exp) <- decode_claims(claims_json) do
       deadline = trunc((exp + @token_skew_seconds) * 1000) - System.system_time(:millisecond)
-      Process.send_after(self(), :bier_token_expired, max(deadline, 0))
+      timer = Process.send_after(self(), :bier_token_expired, max(deadline, 0))
+      Process.put(@token_timer, timer)
     end
 
     :ok
@@ -510,8 +514,9 @@ defmodule Bier.Events do
     _error -> :error
   end
 
-  # Runs in the Bandit connection process. Registry entries die with it, so
-  # there is no explicit unsubscribe. A failed write (client gone) ends the
+  # Runs in the Bandit connection process, which can outlive the stream (see
+  # `release/1`, which every exit from this loop goes through by way of
+  # `finish/4`). A failed write (client gone) ends the
   # loop; detection of a silent disconnect is bounded by the heartbeat.
   # `sub` (`%{columns, tables, names, role}`) is the per-subscriber WAL
   # state: the column allowlist per table, the subscribed table keys, their
@@ -665,7 +670,49 @@ defmodule Bier.Events do
   end
 
   defp finish(conn, delivered, start, metadata) do
+    release(metadata)
     Bier.Telemetry.events_subscribe_stop(start, delivered, metadata)
     conn
+  end
+
+  # Take the subscription out of the process that carried it. "The process
+  # dies and its registry entries with it" is true of an HTTP/2 stream and of
+  # a connection that was closed, but not of an HTTP/1.1 connection whose
+  # stream ended cleanly: a `channel=`-only response sends no `Connection:
+  # close`, so after a `bier:closed` Bandit keeps the connection — this very
+  # process — for the next request. Left registered, it would go on receiving
+  # every event of the old subscription; the client that reopens on the same
+  # socket (as the guide tells it to after `token_expired`) would register a
+  # second time and get each NOTIFY twice, and behind a proxy's connection
+  # pool the next client on the socket would be sent channels it never asked
+  # for.
+  #
+  # So: unregister, cancel the expiry timer, and drop what is already in the
+  # mailbox for the subscription that just ended. A broadcast that looked the
+  # entries up a moment before they were removed can still land afterwards;
+  # between requests Bandit discards a message it does not know.
+  defp release(%{instance: name, channels: channels, tables: tables}) do
+    Enum.each(channels, &Bier.Events.Registry.unregister(name, &1))
+    Enum.each(tables, &Bier.Events.Registry.unregister_table(name, &1))
+
+    case Process.delete(@token_timer) do
+      nil -> :ok
+      timer -> Process.cancel_timer(timer)
+    end
+
+    drain()
+  end
+
+  defp drain do
+    receive do
+      {:bier_event, _channel, _payload} -> drain()
+      {:bier_wal_event, _table_key, _cursor, _event} -> drain()
+      {:bier_wal_reset, _reason} -> drain()
+      {:bier_wal_recheck, _verdict} -> drain()
+      :bier_token_expired -> drain()
+      :bier_wal_feed_stopped -> drain()
+    after
+      0 -> :ok
+    end
   end
 end

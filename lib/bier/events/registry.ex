@@ -5,8 +5,13 @@ defmodule Bier.Events.Registry do
   A duplicate-keys `Registry` (mirroring `Bier.Registry`'s role as shared
   infrastructure) whose entries are keyed `{instance_name, channel}`. SSE
   subscriber processes register themselves; `Bier.Events.Listener` broadcasts
-  each NOTIFY to the matching entries. Entries die with their process, so
-  there is no unsubscribe bookkeeping.
+  each NOTIFY to the matching entries.
+
+  Entries die with their process, but a subscriber must not count on that to
+  end its subscription: on HTTP/1.1 the subscribing process is the
+  *connection*, which outlives a stream that ended cleanly and goes on to
+  serve the next request. `Bier.Events` therefore unregisters explicitly
+  (`unregister/2`, `unregister_table/2`) when a stream ends.
   """
 
   @doc false
@@ -20,6 +25,15 @@ defmodule Bier.Events.Registry do
     {:ok, _owner} = Registry.register(__MODULE__, {instance, channel}, nil)
     :ok
   end
+
+  @doc "Remove every subscription of the calling process to `channel` on `instance`."
+  @spec unregister(term(), String.t()) :: :ok
+  def unregister(instance, channel), do: Registry.unregister(__MODULE__, {instance, channel})
+
+  @doc "Remove the calling process's subscription to a table's WAL change feed."
+  @spec unregister_table(term(), {String.t(), String.t()}) :: :ok
+  def unregister_table(instance, table_key),
+    do: Registry.unregister(__MODULE__, {instance, {:table, table_key}})
 
   @doc """
   Send `{:bier_event, channel, payload}` to every subscriber of
