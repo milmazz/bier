@@ -61,7 +61,8 @@ defmodule Bier.CustomMedia do
 
   `run_call` executes the handler's statement. It is given a function from the
   routine's call expression (`"schema"."fn"(<args>)`) to the statement to run,
-  and returns `{:ok, %Postgrex.Result{}, guc}` or `{:error, reason}`. `Bier.Rpc`
+  and a function from that statement's result to the number of rows the
+  routine returned (for `Prefer: max-affected`), and returns `{:ok, %Postgrex.Result{}, guc}` or `{:error, reason}`. `Bier.Rpc`
   supplies it, so the statement runs the way every other call does: inside the
   request's auth context, READ ONLY on GET/HEAD, with the request's arguments
   bound.
@@ -113,8 +114,8 @@ defmodule Bier.CustomMedia do
     if any_or_matches?(conn, fn_def.ret_type) do
       # The `*/*` domain is over bytea; selecting the value as bytea yields the
       # raw bytes (Postgrex returns them as a binary).
-      case run_call.(fn call -> "SELECT #{call}::bytea" end) do
-        {:ok, %Postgrex.Result{rows: [[value]]}, guc} ->
+      case run_call.(fn call -> "SELECT #{call}::bytea" end, & &1.num_rows) do
+        {:ok, %Postgrex.Result{rows: [[value] | _]}, guc} ->
           # When the handler does not set response headers, PostgREST defaults
           # the Content-Type to application/octet-stream.
           send_body(conn, "application/octet-stream", octet(value), guc)
@@ -146,7 +147,10 @@ defmodule Bier.CustomMedia do
         # The anyelement aggregate path prepends a 0x01 SOH control byte to the
         # serialized output, mirroring PostgREST's "-- TODO SOH" behavior
         # (CustomMediaSpec, case 1636).
-        run_call.(fn call -> aggregate_sql(handler, "#{call} __r") end)
+        run_call.(
+          fn call -> aggregate_sql(handler, "#{call} __r") end,
+          fn %Postgrex.Result{rows: [[_value, rows]]} -> rows end
+        )
         |> send_aggregate(conn, handler, &soh/1)
     end
   end
@@ -155,13 +159,18 @@ defmodule Bier.CustomMedia do
   # call, already aliased so its rows bind to `__r`.
   defp aggregate_sql(handler, from_sql) do
     agg = "#{QE.quote_ident(handler.agg_schema)}.#{QE.quote_ident(handler.agg_name)}"
-    "SELECT #{agg}(__r)::text FROM #{from_sql}"
+    "SELECT #{agg}(__r)::text, count(*) FROM #{from_sql}"
   end
 
   # Send the aggregate's serialized output, decorated by `transform`, as the
   # response body.
-  defp send_aggregate({:ok, %Postgrex.Result{rows: [[value]]}, guc}, conn, handler, transform),
-    do: send_body(conn, content_type(handler.media_type), transform.(value), guc)
+  defp send_aggregate(
+         {:ok, %Postgrex.Result{rows: [[value, _rows]]}, guc},
+         conn,
+         handler,
+         transform
+       ),
+       do: send_body(conn, content_type(handler.media_type), transform.(value), guc)
 
   defp send_aggregate({:ok, %Postgrex.Result{rows: []}, guc}, conn, handler, transform),
     do: send_body(conn, content_type(handler.media_type), transform.(""), guc)

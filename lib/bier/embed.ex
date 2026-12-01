@@ -981,9 +981,13 @@ defmodule Bier.Embed do
     {if(present?, do: "#{count_sql} > 0", else: "#{count_sql} = 0"), state}
   end
 
+  # An embed answers to its alias when it has one, and to its target only when
+  # it has none: `find (\\ReadPlan{relName, relAlias} -> fld == fromMaybe
+  # relName relAlias)` (`Plan.hs` L1035). Matching either let
+  # `select=a:orders(*),orders:posts(*)&orders=is.null` test the wrong embed.
   defp find_embed_node(select, name) do
     Enum.find(select, fn
-      %{kind: :embed} = e -> e.alias == name or e.target == name
+      %{kind: :embed} = e -> (e.alias || e.target) == name
       _ -> false
     end)
   end

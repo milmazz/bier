@@ -17,6 +17,8 @@ defmodule Bier.Guc do
 
   import Plug.Conn
 
+  alias Plug.Conn.Status
+
   @doc """
   Read the two response GUCs on transaction connection `tx`.
 
@@ -94,16 +96,26 @@ defmodule Bier.Guc do
   # matching PostgREST which emits two distinct Set-Cookie headers on the wire.
   # (Header values may not contain control chars, so values are never folded
   # with "\n".)
+  #
+  # Every header the routine set goes out, a name it set twice included: only
+  # the response's OWN header of that name is replaced (`addHeadersIfNotIncluded`,
+  # `Response.hs`). So the first of a name replaces, and the rest are appended.
   defp put_guc_headers(conn, headers) do
-    Enum.reduce(headers, conn, fn {name, value}, acc ->
-      lname = String.downcase(name)
+    {conn, _seen} =
+      Enum.reduce(headers, {conn, MapSet.new()}, fn {name, value}, {acc, seen} ->
+        lname = String.downcase(name)
 
-      if repeatable?(lname) and has_header?(acc, lname) do
-        %{acc | resp_headers: acc.resp_headers ++ [{lname, value}]}
-      else
-        put_resp_header(acc, lname, value)
-      end
-    end)
+        acc =
+          if MapSet.member?(seen, lname) or (repeatable?(lname) and has_header?(acc, lname)) do
+            %{acc | resp_headers: acc.resp_headers ++ [{lname, value}]}
+          else
+            put_resp_header(acc, lname, value)
+          end
+
+        {acc, MapSet.put(seen, lname)}
+      end)
+
+    conn
   end
 
   # Headers that legitimately repeat must not be comma-folded (Set-Cookie).
@@ -119,8 +131,22 @@ defmodule Bier.Guc do
 
   defp parse_status(raw) do
     case Integer.parse(raw) do
-      {code, ""} when code >= 100 and code <= 599 -> {:ok, code}
-      _ -> {:error, :bad_response_status_guc}
+      {code, ""} when code >= 100 and code <= 599 ->
+        if sendable_status?(code), do: {:ok, code}, else: {:error, :bad_response_status_guc}
+
+      _ ->
+        {:error, :bad_response_status_guc}
     end
+  end
+
+  # A status the server has no reason phrase for cannot be written: the
+  # response fails after the routine's transaction has committed, and the
+  # client gets a bare 500 for a write that happened. Judged here, the request
+  # fails before the commit (PGRST112). A host application makes a
+  # non-standard code sendable with `config :plug, :statuses`.
+  defp sendable_status?(code) do
+    is_binary(Status.reason_phrase(code))
+  rescue
+    ArgumentError -> false
   end
 end

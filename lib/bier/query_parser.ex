@@ -1,5 +1,5 @@
 # Generated from lib/bier/query_parser.ex.exs, do not edit.
-# Generated at 2026-12-01 00:58:16Z.
+# Generated at 2026-12-01 04:47:34Z.
 
 defmodule Bier.QueryParser do
   @moduledoc """
@@ -2147,9 +2147,19 @@ defmodule Bier.QueryParser do
   defp pg_order(nil), do: {:ok, []}
   defp pg_order(""), do: {:ok, []}
 
+  # A repeated `order=`: every occurrence is parsed (a malformed one is still
+  # the request's error) and the FIRST is the one applied. `addOrders` is
+  # `foldr addOrderToNode (Right rReq) qsOrder` and `addOrderToNode` replaces
+  # the node's order, so the leftmost parameter is applied last (`Plan.hs`).
+  # This took the last, which no conformance case decides either way (#178).
   defp pg_order(order) when is_list(order) do
-    # Duplicate `order=` params: PostgREST uses the last occurrence.
-    pg_order(List.last(order))
+    order
+    |> Enum.map(&pg_order/1)
+    |> Enum.find(&match?({:error, _}, &1))
+    |> case do
+      nil -> pg_order(List.first(order))
+      error -> error
+    end
   end
 
   defp pg_order(order) do

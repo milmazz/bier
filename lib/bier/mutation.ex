@@ -88,7 +88,7 @@ defmodule Bier.Mutation do
   defp insert(conn, config, relation, media) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(plan, rows, relation) do
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation) do
       pref = preferences(conn, relation, plan)
 
       # An empty payload (`[]`) is not special: the statement runs, inserts
@@ -115,7 +115,7 @@ defmodule Bier.Mutation do
   defp update(conn, config, relation, media) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(plan, rows, relation) do
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation) do
       pref = preferences(conn, relation, plan)
       row = single_row(rows)
 
@@ -158,7 +158,7 @@ defmodule Bier.Mutation do
     with {:ok, plan} <- ActionController.parse(conn, config),
          :ok <- validate_put(plan, relation),
          {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(plan, rows, relation),
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation),
          {:ok, row} <- put_row(plan, rows, relation) do
       pref = preferences(conn, relation, plan)
       pk = relation.primary_key
@@ -263,6 +263,13 @@ defmodule Bier.Mutation do
   #     that has a primary key: the key, for the `Location` header.
   #   * `:count` — everything else: how many rows were written, and no more.
   #
+  # That is what is READ BACK. What the statement returns is `returning_sql/1`:
+  # nothing for `return=minimal` and for no preference, and for the other two
+  # the columns `?select=` names plus the key — upstream's
+  # `inferColsEmbedNeeds readReq pkCols`, which it uses for `headers-only` as
+  # much as for a representation. So `?select=nope` under `headers-only` is
+  # the database's 42703 and writes nothing, as it is upstream.
+  #
   # PostgREST's `mutatePlan` returns nothing for `return=minimal` and for no
   # preference (`returnings = []`, rendered as `RETURNING 1` by `returningF`).
   # Bier used to run `RETURNING *` and render every row as JSON whatever was
@@ -276,13 +283,11 @@ defmodule Bier.Mutation do
 
   # The statement's RETURNING clause. Every reference is qualified with the
   # target, which is also what keeps an UPDATE's `pgrst_body` columns out of it.
-  defp returning_sql(%Write{returning: :count}), do: "RETURNING 1"
+  defp returning_sql(%Write{pref: %{return: return}}) when return in [:minimal, :none],
+    do: "RETURNING 1"
 
-  defp returning_sql(%Write{returning: :key, relation: relation}),
-    do: "RETURNING " <> qualified_columns(relation, relation.primary_key)
-
-  defp returning_sql(%Write{returning: :representation, relation: relation, plan: plan}) do
-    case representation_columns(plan, relation) do
+  defp returning_sql(%Write{relation: relation, plan: plan, pref: pref}) do
+    case representation_columns(plan, relation, pref.return) do
       :all -> "RETURNING #{qrel(relation)}.*"
       columns -> "RETURNING " <> qualified_columns(relation, columns)
     end
@@ -293,34 +298,47 @@ defmodule Bier.Mutation do
 
   # The columns a representation reads, when that can be told from the request
   # alone: a select list of plain columns (a JSON path or a cast is still its
-  # column), ordered by plain columns. Then the role needs SELECT on those and
-  # no others — upstream's `inferColsEmbedNeeds`, less the primary key it adds
-  # for a Location this response never carries.
+  # column), ordered by plain columns. Then the role needs SELECT on those, the
+  # key (upstream's `inferColsEmbedNeeds` adds it for the Location) and no
+  # others.
   #
   # Everything else returns the whole row, as before: `*`, a computed field (a
   # function of the row), an aggregate, and any embed — the columns an embed
   # joins on are known only once its relationship is resolved.
-  defp representation_columns(plan, relation) do
+  #
+  # A selected name that is no column and no computed field is kept as it is
+  # under `headers-only`: nothing reads the rows back there, so RETURNING is
+  # the only place the database can refuse it (42703), as upstream's does. A
+  # representation is read back, and its read reports the column itself.
+  defp representation_columns(plan, relation, return) do
     real = MapSet.new(relation.columns, & &1.name)
 
-    with {:ok, selected} <- plain_columns(plan.select, real, &selected_column/1),
-         {:ok, ordered} <- plain_columns(plan[:order] || [], real, &ordered_column/1),
-         [_ | _] = columns <- Enum.uniq(selected ++ ordered) do
+    selectable =
+      if return == :headers_only,
+        do: fn name -> is_binary(name) and name not in relation.computed_columns end,
+        else: &MapSet.member?(real, &1)
+
+    with {:ok, selected} <- plain_columns(plan.select, selectable, &selected_column/1),
+         {:ok, ordered} <- ordered_columns(plan, real, return),
+         [_ | _] = columns <- Enum.uniq(selected ++ ordered ++ relation.primary_key) do
       columns
     else
       _ -> :all
     end
   end
 
-  defp plain_columns(nodes, real, name) when is_list(nodes) do
-    columns = Enum.map(nodes, name)
+  # The order shapes a body; with none to shape, it names no column to return.
+  defp ordered_columns(_plan, _real, :headers_only), do: {:ok, []}
 
-    if Enum.all?(columns, &MapSet.member?(real, &1)),
-      do: {:ok, columns},
-      else: :error
+  defp ordered_columns(plan, real, _return),
+    do: plain_columns(plan[:order] || [], &MapSet.member?(real, &1), &ordered_column/1)
+
+  defp plain_columns(nodes, plain?, name) when is_list(nodes) do
+    columns = Enum.map(nodes, name)
+    if Enum.all?(columns, plain?), do: {:ok, columns}, else: :error
   end
 
-  defp plain_columns(_nodes, _real, _name), do: :error
+  defp plain_columns(_nodes, _plain?, _name), do: :error
 
   defp selected_column(%{kind: :field, column: column}), do: column
   defp selected_column(_node), do: nil
@@ -461,7 +479,7 @@ defmodule Bier.Mutation do
         count = count || 0
 
         with :ok <- enforce_max_affected(write.pref, count),
-             :ok <- enforce_singular(write.media, body, count),
+             :ok <- enforce_singular(write.media, count),
              # Read any response.headers / response.status GUC an INSTEAD OF
              # trigger set during the write, BEFORE the transaction ends
              # (the GUCs are transaction-local; a rollback would discard them).
@@ -597,23 +615,12 @@ defmodule Bier.Mutation do
     |> send_resp(204, "")
   end
 
-  # `failNotSingular` judges the rows the statement affected, whether or not
-  # they are returned: with no body to look at (`return=minimal`), the count is
-  # the same number.
-  defp enforce_singular(%MediaType{symbol: :singular}, nil, 1), do: :ok
-
-  defp enforce_singular(%MediaType{symbol: :singular}, nil, count),
+  # `failNotSingular` judges the rows the statement affected (`rsQueryTotal`),
+  # whether or not they are returned.
+  defp enforce_singular(%MediaType{symbol: :singular}, count) when count != 1,
     do: {:error, {:not_singular, count}}
 
-  defp enforce_singular(%MediaType{symbol: :singular}, body, _count) do
-    case Bier.json_library().decode(body) do
-      {:ok, [_one]} -> :ok
-      {:ok, list} when is_list(list) -> {:error, {:not_singular, length(list)}}
-      _ -> :ok
-    end
-  end
-
-  defp enforce_singular(_media, _body, _count), do: :ok
+  defp enforce_singular(_media, _count), do: :ok
 
   # ---- response shaping ----------------------------------------------------
 
@@ -903,6 +910,16 @@ defmodule Bier.Mutation do
     end
   end
 
+  # `?columns=` is read beside a JSON body only. A CSV or form body arrives
+  # already keyed, and its own keys are its columns (`getPayload`:
+  # `(Just ProcessedJSON{payKeys}, _) -> payKeys`); narrowing it by `?columns=`
+  # dropped the other fields of the body without a word.
+  defp body_columns(conn, plan) do
+    if content_type?(conn, "text/csv") or content_type?(conn, "application/x-www-form-urlencoded"),
+      do: Map.put(plan, :columns, nil),
+      else: plan
+  end
+
   defp content_type?(conn, mime) do
     case get_req_header(conn, "content-type") do
       [value | _] -> String.contains?(String.downcase(value), mime)
@@ -937,19 +954,31 @@ defmodule Bier.Mutation do
   # has no header to name its columns.
   defp parse_csv(raw) do
     case Bier.Csv.parse(raw) do
-      {:ok, [header | data]} -> csv_rows(header, data)
-      {:ok, []} -> {:error, :invalid_json}
-      {:error, :invalid_csv} = error -> error
+      # cassava's header is `… <* endOfLine`: a header and nothing after it,
+      # not even a line end, does not parse.
+      {:ok, [_header_only]} = parsed ->
+        if String.ends_with?(raw, ["\n", "\r"]),
+          do: csv_records(parsed),
+          else: {:error, :invalid_csv}
+
+      parsed ->
+        csv_records(parsed)
     end
   end
 
-  # Zip each data line against the header columns; every line must have exactly
-  # as many fields as the header (PGRST102 otherwise).
-  defp csv_rows(columns, lines) do
-    width = length(columns)
+  defp csv_records({:ok, [header | data]}), do: csv_rows(header, data)
+  defp csv_records({:ok, []}), do: {:error, :invalid_json}
+  defp csv_records({:error, :invalid_csv} = error), do: error
 
+  # Each record is zipped with the header (cassava's `toNamedRecord`: `V.zip
+  # hdr v`), so a record's extra fields are dropped and a short record simply
+  # lacks the trailing columns. What is refused is records that end up with
+  # DIFFERENT columns (`payloadAttributes`, the "same number of fields"
+  # PGRST102): rows that are all one field short are an insert of fewer
+  # columns, not an error.
+  defp csv_rows(columns, lines) do
     cond do
-      not Enum.all?(lines, &(length(&1) == width)) ->
+      lines |> Enum.map(&min(length(&1), length(columns))) |> Enum.uniq() |> length() > 1 ->
         {:error, :ragged_csv}
 
       # The rows are re-encoded as JSON for the statement, and JSON is UTF-8.
@@ -987,7 +1016,11 @@ defmodule Bier.Mutation do
         {:ok, [obj]}
 
       {:ok, list} when is_list(list) ->
-        if has_columns? or uniform_keys?(list) do
+        # `?columns=` lifts the "same keys" rule, not the "objects" one: an
+        # array of anything else is refused by `json_to_recordset` upstream
+        # whether or not the columns are named. `[5]` with `?columns=qty` wrote
+        # NULL.
+        if Enum.all?(list, &is_map/1) and (has_columns? or uniform_keys?(list)) do
           {:ok, list}
         else
           {:error, :non_uniform}
@@ -1259,9 +1292,12 @@ defmodule Bier.Mutation do
 
   # ---- helpers -------------------------------------------------------------
 
+  # `QueryExecutor.value_type/1`: a domain over a built-in type is written
+  # through its base type, so the assignment to the column is what enforces the
+  # domain's modifier and constraints.
   defp column_type(relation, col) do
     case Enum.find(relation.columns, &(&1.name == col)) do
-      %{type: type} -> type
+      %{} = column -> QueryExecutor.value_type(column)
       _ -> "text"
     end
   end

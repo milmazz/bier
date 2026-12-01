@@ -684,7 +684,14 @@ defmodule Bier.QueryExecutor do
         # whose read half is an ordinary ReadPlan rendered over `pgrst_source`,
         # and `readPlanToQuery` emits its ORDER BY there — so `?order=` shapes a
         # `return=representation` body exactly as it shapes a GET (case 1230).
-        repr_plan = %{plan | filters: []}
+        #
+        # And no range at all: `addRanges` leaves a mutation's read plan alone
+        # (`ActDb (ActRelationMut _ _) -> Right rReq`, `Plan.hs`), the embedded
+        # resources' ranges included, and `treeRestrictRange` skips it too. A
+        # write's `limit`, `offset` and `db-max-rows` cut the body to a part of
+        # the rows that were written.
+        repr_plan = %{plan | filters: [], limit: nil, offset: nil}
+        state = %{state | embed_limits: %{}, embed_offsets: %{}}
 
         result =
           if advanced_select?(plan.select, relation) or advanced_order?(plan, relation) do
@@ -1198,6 +1205,19 @@ defmodule Bier.QueryExecutor do
 
   def field_base_type(_rel, _col), do: nil
 
+  # A quantifier is read only after the operators that take one (`pOperation`,
+  # `QueryParams.hs`: `quantOperator` is eq, gte, gt, lte, lt, like, ilike,
+  # match, imatch). Anywhere else the `(` does not parse: `in(any).(1,2)`,
+  # `neq(any).{1}` and `is(all).null` are a 400 PGRST100 upstream. They were
+  # run with the quantifier dropped — `PATCH /t?id=in(any).(1,2)` wrote. The
+  # full-text operators take a language in the same place.
+  @quantified ~w(eq gt gte lt lte like ilike match imatch)
+  @with_language ~w(fts plfts phfts wfts)
+
+  defp operator_sql(op, _col, %{modifier: modifier}, _state)
+       when not is_nil(modifier) and op not in @quantified and op not in @with_language,
+       do: unknown_quantifier()
+
   # is.null / is.not_null / is.true / is.false / is.unknown
   defp operator_sql("is", col, f, state) do
     case String.downcase(f.value) do
@@ -1480,7 +1500,18 @@ defmodule Bier.QueryExecutor do
     case drop_modifiers(type, [], false) do
       "character" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "bpchar" <> rest
       "bit" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "varbit" <> rest
+      "interval " <> fields -> "interval" <> array_suffix(fields)
       bare -> bare
+    end
+  end
+
+  # `interval hour`, `interval day to second`: the fields restriction is a
+  # modifier written without parentheses, and a cast to it drops the rest of
+  # the value (`02:03:04` compared as `02:00:00`).
+  defp array_suffix(fields) do
+    case :binary.match(fields, "[") do
+      {at, _} -> binary_part(fields, at, byte_size(fields) - at)
+      :nomatch -> ""
     end
   end
 
@@ -1526,10 +1557,26 @@ defmodule Bier.QueryExecutor do
   # the request's string as.
   defp coltype(%{column: col}, %State{relation: rel}) do
     case Enum.find(rel.columns, &(&1.name == col)) do
-      %{type: type} -> type
+      %{} = column -> value_type(column)
       _ -> computed_type(rel, col)
     end
   end
+
+  @doc """
+  The type a request's value for `column` is cast to.
+
+  For a DOMAIN over a built-in type that is the base type, not the domain. An
+  explicit cast to a domain applies the modifier of its base type without a
+  word, exactly as a cast to `varchar(3)` does, so `code=eq.abcdef` on a
+  `varchar(3)` domain matched `abc` and an insert stored `abc`: #177 over
+  again, one level down. Cast to the bare base type, a value is compared as
+  sent, and on a write it reaches the column through an assignment to the
+  domain, which enforces the modifier and the domain's own constraints.
+  `base_type` is the column's own type for everything else.
+  """
+  @spec value_type(map()) :: String.t()
+  def value_type(%{base_type: base}) when is_binary(base), do: base
+  def value_type(%{type: type}), do: type
 
   defp computed_type(%Relation{computed_column_types: types}, col) when is_map(types),
     do: Map.get(types, col, :text)

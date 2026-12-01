@@ -557,7 +557,9 @@ table behind a contact form — can post to it. The same holds for `PATCH`,
 `PUT` and `DELETE`, apart from the columns their filters name.
 `Prefer: return=representation` returns the same status with the inserted
 row(s) as the body, and needs `SELECT` on what it returns: the columns
-`?select=` names when those are plain columns, every column otherwise:
+`?select=` names (and the key) when those are plain columns, every column
+otherwise. The body is every row that was written: `limit`, `offset` and
+`db_max_rows` do not apply to a write or to what it returns.
 
 ```bash
 curl -X POST "http://localhost:4040/check_ins" \
@@ -591,8 +593,9 @@ Location: /check_ins?id=eq.6
 ```
 
 The key's value is percent-encoded in that URL, so it can be followed
-whatever the key holds. `return=headers-only` reads back the primary key and
-nothing else.
+whatever the key holds. `return=headers-only` returns the columns `?select=`
+names and the key from the statement, like a representation, so with no
+`?select=` it needs `SELECT` on every column.
 
 `Prefer: missing=default` (with `?columns=`) fills a payload row's omitted
 column with its table DEFAULT instead of `NULL` — useful for bulk inserts

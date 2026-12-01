@@ -334,22 +334,13 @@ defmodule Bier.Rpc do
     extra_keys = MapSet.difference(MapSet.new(Map.keys(all_named)), all_params)
 
     body = supplied[:__body__]
+    no_extra_keys? = MapSet.size(extra_keys) == 0
 
     # `findProc` (`Plan.hs`): the overloads whose named parameters the request
     # satisfies come first; only when there is none does a single unnamed
     # parameter take the whole body. Either way, more than one candidate is not
     # a choice to make for the client — it is a 300 PGRST203.
     case Enum.filter(overloads, &named_match?(&1, named_keys, body)) do
-      [match] ->
-        # Leftover non-param keys are result filters only for a setof/table
-        # relation result; for scalar/composite returns an unknown param is an
-        # unresolvable signature (PGRST202), matching PostgREST.
-        if MapSet.size(extra_keys) == 0 or match.ret_kind == :setof_rel do
-          {:ok, match, bind_named_args(match, named)}
-        else
-          :error
-        end
-
       [] ->
         case Enum.filter(overloads, &takes_body?(&1, body)) do
           [fn_def] -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
@@ -357,10 +348,22 @@ defmodule Bier.Rpc do
           candidates -> {:ambiguous, candidates}
         end
 
+      # Leftover non-param keys are result filters only for a setof/table
+      # relation result; for scalar/composite returns an unknown param is an
+      # unresolvable signature (PGRST202), matching PostgREST — `matchesParams`
+      # compares the whole key set, so such a request matches NO overload. That
+      # is judged before the candidates are counted: two overloads that both
+      # lack the argument are a 404, not a choice between them.
       candidates ->
-        {:ambiguous, candidates}
+        candidates
+        |> Enum.filter(&(no_extra_keys? or &1.ret_kind == :setof_rel))
+        |> named_choice(named)
     end
   end
+
+  defp named_choice([match], named), do: {:ok, match, bind_named_args(match, named)}
+  defp named_choice([], _named), do: :error
+  defp named_choice(several, _named), do: {:ambiguous, several}
 
   # A single unnamed parameter takes the whole body only when its type is the
   # body's own (`hasSingleUnnamedParam`): JSON into `json`/`jsonb`, `text/plain`
@@ -460,7 +463,7 @@ defmodule Bier.Rpc do
   # ---- running the resolved function ---------------------------------------
 
   defp run_resolved(conn, config, fn_def, args) do
-    run_call = &run_media_call(conn, config, fn_def, args, &1)
+    run_call = &run_media_call(conn, config, fn_def, args, &1, &2)
 
     case Bier.CustomMedia.maybe_rpc(conn, config, fn_def, run_call) do
       :no_handler -> run(conn, config, fn_def, args)
@@ -475,12 +478,24 @@ defmodule Bier.Rpc do
   # under the client-disconnect watcher, and with the request's arguments bound.
   # It used to be a bare query on the pool that called the routine with no
   # arguments.
-  defp run_media_call(conn, config, fn_def, args, to_sql) do
+  #
+  # `rows` tells how many rows the routine returned from the handler's result,
+  # for the one rule that can still fail such a call: `Prefer: max-affected`,
+  # which upstream applies to every call whatever renders it
+  # (`failExceedsMaxAffectedPref`, `MainTx.hs`). It was echoed in
+  # `Preference-Applied` and not enforced here.
+  defp run_media_call(conn, config, fn_def, args, to_sql, rows) do
     pool = Bier.Registry.via(config.name, Postgrex)
     {arg_sql, params} = build_call_args(args)
     sql = to_sql.("#{qfn(fn_def)}(#{arg_sql})")
+    cap = conn.assigns[:bier_max_affected]
 
-    exec(pool, conn, fn_def, sql, params)
+    check =
+      if returns_set?(fn_def) and is_integer(cap),
+        do: fn result -> check_rows(rows.(result), false, cap) end,
+        else: fn _result -> :ok end
+
+    exec(pool, conn, fn_def, sql, params, check)
   end
 
   # void -> 204, no body, no Content-Type. response.headers / response.status
@@ -890,7 +905,7 @@ defmodule Bier.Rpc do
   defp call_arg({name, type, true = _variadic?, value}, {params, idx}) do
     {:list, list} = ensure_list(value)
 
-    {"VARIADIC " <> keyword_call(name, "($#{idx}::text[])::#{type}"),
+    {"VARIADIC " <> keyword_call(name, "($#{idx}::text[])::#{cast_type(type)}"),
      {[Enum.map(list, &text_param/1) | params], idx + 1}}
   end
 
@@ -903,14 +918,15 @@ defmodule Bier.Rpc do
 
     {keyword_call(
        name,
-       "(SELECT pgrst_v FROM json_to_record(($#{idx}::text)::json) AS _(pgrst_v #{type}))"
+       "(SELECT pgrst_v FROM json_to_record(($#{idx}::text)::json) " <>
+         "AS _(pgrst_v #{cast_type(type)}))"
      ), {[json | params], idx + 1}}
   end
 
   # Raw binary (octet-stream) bound through a real parameter and cast to the
   # arg type (e.g. bytea), preserving the exact bytes.
   defp call_arg({name, type, _variadic?, {:param, raw}}, {params, idx}) do
-    {keyword_call(name, "$#{idx}::#{type}"), {[raw | params], idx + 1}}
+    {keyword_call(name, "$#{idx}::#{cast_type(type)}"), {[raw | params], idx + 1}}
   end
 
   # Bind the scalar value as a text parameter and cast it to the arg type
@@ -921,9 +937,17 @@ defmodule Bier.Rpc do
   # calls that differ only in argument values, so the `db_prepared_statements`
   # cache is effective (mirrors `QueryExecutor.bind/3`).
   defp call_arg({name, type, _variadic?, value}, {params, idx}) do
-    {keyword_call(name, "($#{idx}::text)::#{type}"),
+    {keyword_call(name, "($#{idx}::text)::#{cast_type(type)}"),
      {[text_param(scalar_value(value)) | params], idx + 1}}
   end
+
+  # The type an argument is cast to. `format_type/2` names a `char(n)` or
+  # `bit(n)` parameter by its bare name, which as a cast target means a length
+  # of ONE: `by_country(code char(3))` was handed `U` for `USA`. Upstream maps
+  # both to their varying forms in `funcsSqlQuery` ("convert types that ignore
+  # the length and accept any value till maximum size"); `unmodified_type/1`
+  # is the same mapping the column casts already go through (#176, #177).
+  defp cast_type(type), do: QueryExecutor.unmodified_type(type)
 
   # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
   defp text_param(nil), do: nil

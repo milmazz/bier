@@ -220,11 +220,29 @@ defmodule Bier.MutationFollowupsTest do
       assert json(resp) == [%{"title" => "second"}]
     end
 
-    test "nor does headers-only, which needs the key alone", %{base: base} do
-      resp = status!(write!(:post, base, "/notes", %{title: "first"}, "return=headers-only"), 201)
+    test "nor does headers-only, which returns the selected columns and the key", %{base: base} do
+      # `inferColsEmbedNeeds readReq pkCols`, for headers-only as for a
+      # representation.
+      resp =
+        status!(
+          write!(:post, base, "/notes?select=title", %{title: "first"}, "return=headers-only"),
+          201
+        )
 
       assert resp.body == ""
       assert resp.headers["location"] == ["/notes?id=eq.1"]
+
+      # With no `?select=` that is every column, which this role may not read.
+      resp = write!(:post, base, "/notes", %{title: "second"}, "return=headers-only")
+      assert resp.status == 401, "got #{resp.status}: #{resp.body}"
+    end
+
+    test "headers-only still reads ?select=: a column that does not exist is refused",
+         %{base: base, db: db} do
+      resp = write!(:post, base, "/items?select=nope", %{id: 50}, "return=headers-only")
+
+      assert json(status!(resp, 400))["code"] == "42703"
+      assert count(db, "items") == 3
     end
 
     test "a representation of everything still needs everything", %{base: base} do
@@ -489,6 +507,35 @@ defmodule Bier.MutationFollowupsTest do
       assert count(db, "people", "id IN (10, 11, 12)") == 3
     end
 
+    test "zips each record with the header, as cassava does", %{base: base} do
+      # Extra fields are dropped; records that are all short lack the trailing
+      # columns, which is an insert of fewer columns.
+      resp =
+        post_csv!(
+          base,
+          "/people?select=id,name,note&order=id",
+          "id,name\n10,a,extra\n11,b,more,still\n"
+        )
+
+      assert json(status!(resp, 201)) == [
+               %{"id" => 10, "name" => "a", "note" => nil},
+               %{"id" => 11, "name" => "b", "note" => nil}
+             ]
+
+      resp = post_csv!(base, "/people?select=id,name,note&order=id", "id,name,note\n12,c\n13,d\n")
+
+      assert json(status!(resp, 201)) == [
+               %{"id" => 12, "name" => "c", "note" => nil},
+               %{"id" => 13, "name" => "d", "note" => nil}
+             ]
+    end
+
+    test "is not narrowed by ?columns=", %{base: base} do
+      resp = post_csv!(base, "/people?columns=id&select=id,name", "id,name\n10,a\n")
+
+      assert json(status!(resp, 201)) == [%{"id" => 10, "name" => "a"}]
+    end
+
     test "with a header and no rows inserts nothing", %{base: base, db: db} do
       resp = post_csv!(base, "/people", "id,name\n")
 
@@ -511,9 +558,12 @@ defmodule Bier.MutationFollowupsTest do
         assert json(resp)["code"] == "PGRST102"
       end
 
-      # too few fields, as before
-      resp = post_csv!(base, "/people", "id,name\n10")
+      # records that do not agree on their columns, as before
+      resp = post_csv!(base, "/people", "id,name\n10,a\n11")
       assert json(status!(resp, 400))["message"] == "All lines must have same number of fields"
+
+      # a header with no line end after it
+      assert json(status!(post_csv!(base, "/people", "id,name"), 400))["code"] == "PGRST102"
 
       assert count(db, "people") == 3
     end
