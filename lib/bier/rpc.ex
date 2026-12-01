@@ -945,8 +945,9 @@ defmodule Bier.Rpc do
   # `bit(n)` parameter by its bare name, which as a cast target means a length
   # of ONE: `by_country(code char(3))` was handed `U` for `USA`. Upstream maps
   # both to their varying forms in `funcsSqlQuery` ("convert types that ignore
-  # the length and accept any value till maximum size"); `unmodified_type/1`
-  # is the same mapping the column casts already go through (#176, #177).
+  # the length and accept any value till maximum size"). `unmodified_type/1`,
+  # which the column casts already go through, has the same effect by way of
+  # `varbit` and `bpchar` — the unbounded forms of the same types (#176, #177).
   defp cast_type(type), do: QueryExecutor.unmodified_type(type)
 
   # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).

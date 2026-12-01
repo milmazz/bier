@@ -191,8 +191,9 @@ sees:
 - **Writes return from the database only what the response needs** (#180). A
   role with `INSERT` and no `SELECT` could not insert: every write ran
   `RETURNING *` and rendered the rows, whatever `Prefer: return=` said.
-  `return=minimal` now returns nothing, `headers-only` the key, and a
-  representation of plain columns those columns. `DELETE` no longer builds a
+  `return=minimal` now returns nothing; `headers-only` and a
+  representation return the columns `?select=` names plus the key when those
+  are plain columns, and every column otherwise. `DELETE` no longer builds a
   JSON document of the rows it deleted in order to discard it.
 - **CSV** (#180). The request reader could not read back Bier's own output
   (`1,"Smith, John"` was a 400). The response header lost the `*` columns when

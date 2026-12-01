@@ -21,10 +21,12 @@ defmodule Bier.Mutation do
   fills the column DEFAULT for keys a row omits.
 
   The `Prefer: return=` token selects the response shape, and with it what the
-  statement asks the database to return (`returning/3`): the rows only for
-  `return=representation`, the key for the `Location` of a
-  `return=headers-only` insert, and otherwise nothing but a marker to count —
-  so a role that may write a table and not read it can still write it.
+  statement asks the database to return (`returning_sql/1`): nothing but a
+  marker to count for `return=minimal` and for no preference — so a role that
+  may write a table and not read it can still write it — and otherwise the
+  columns `?select=` names plus the key, or every column. What is then read
+  back from that is `returning/3`: the rows, the key for a `Location`, or
+  only the count.
   `Preference-Applied` echoes the honored tokens in PostgREST's canonical order.
   """
 
@@ -46,8 +48,8 @@ defmodule Bier.Mutation do
     #     `{:put, row, pk}` / `{:upsert, conflict_cols, rows}` used to decide
     #     200-vs-201 by pre-existence.
     #   * `ok_status` — the success status before GUC/pre-existence overrides.
-    #   * `returning` — what the statement returns: `:representation`, `:key`
-    #     or `:count` (`returning/3` below).
+    #   * `returning` — what is read back from the statement:
+    #     `:representation`, `:key` or `:count` (`returning/3` below).
     defstruct [:config, :relation, :plan, :media, :pref, :mutation, :ok_status, :returning]
   end
 

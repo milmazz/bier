@@ -303,7 +303,9 @@ defmodule Bier.Config do
   message.
 
   The test is on what leads the value (after any whitespace): every PEM block
-  opens with `-----BEGIN`, and no JWK does. Bier-only and boot-only — PostgREST
+  opens with `-----BEGIN`, and no JWK does. The same key without its armor —
+  the bare base64 of a DER public key or certificate — is refused too, and
+  the check runs again on the secret after `jwt-secret-is-base64` decoding. Bier-only and boot-only — PostgREST
   has no such check, so the CLI parse layer (`--dump-config`) does not run it,
   like the `db-schemas` emptiness rules.
   """

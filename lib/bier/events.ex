@@ -127,7 +127,7 @@ defmodule Bier.Events do
   #   * whatever the operator's `db-pre-request` hook enforces: a revoked
   #     token, an API key, a downgraded role.
   #
-  # It costs one round trip per subscription request on an instance with auth
+  # It costs one short transaction per subscription request on an instance with auth
   # configured. An instance with none (`Bier.Auth.applicable?/1`) has no
   # context to enter and pays nothing.
   defp enter_auth_context(conn, config) do
@@ -437,7 +437,7 @@ defmodule Bier.Events do
     end
   end
 
-  # The timeline the WAL feed is on, rendered into every `id:` this
+  # The epoch the WAL feed is on (cluster and timeline), rendered into every `id:` this
   # subscriber is sent (`Bier.Wal.Cursor`). `nil` — an `id:` without one —
   # for a subscription with no tables, and when the Buffer cannot say.
   defp wal_epoch(_name, []), do: nil
@@ -492,7 +492,7 @@ defmodule Bier.Events do
   # with a WAL supervisor that gave up) costs the client a `bier:reset`,
   # never a request that crashes after its 200 was sent.
   #
-  # The cursor's epoch goes with it: a cursor issued on another timeline is a
+  # The cursor's epoch goes with it: a cursor issued in another epoch is a
   # position in another history, whatever the position (`Bier.Wal.Buffer`).
   defp replay_from_buffer(name, tables, cursor, epoch) do
     Buffer.replay_after(name, tables, cursor, Buffer.generation(name), epoch)
@@ -630,8 +630,8 @@ defmodule Bier.Events do
   # and the loop keeps running: the client stays subscribed across the
   # consumer's reconnect.
   #
-  # A restarted stream may be a stream from another server (a failover), on
-  # another timeline. The consumer sends this message after the Buffer's new
+  # A restarted stream may be a stream from another server (a failover, a
+  # cutover), in another epoch. The consumer sends this message after the Buffer's new
   # generation, and before any event of it, so this is the moment to read the
   # epoch the following `id:`s are issued in.
   defp deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason) do

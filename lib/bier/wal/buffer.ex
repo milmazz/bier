@@ -31,10 +31,12 @@ defmodule Bier.Wal.Buffer do
   post-restart events only.
 
   The floor is a position, and positions only compare within one history. A
-  generation therefore also records the server **timeline** its stream is on
-  (`epoch` in `new_generation/2`, and in `Bier.Wal.Cursor`, which renders it
-  into every cursor): a cursor issued on another timeline resets whatever its
-  position, which is what catches a failover to a standby that was behind.
+  generation therefore also records the **epoch** its stream is on — the
+  cluster's system identifier and the server's timeline (`epoch` in
+  `new_generation/2`, and in `Bier.Wal.Cursor`, which renders it into every
+  cursor): a cursor issued in another epoch resets whatever its position,
+  which is what catches a failover to a standby that was behind, and a
+  cutover to a different cluster.
 
   A reset carries its **reason**, because it is the client's only signal for
   how to recover: `"stream_restarted"`
@@ -64,7 +66,7 @@ defmodule Bier.Wal.Buffer do
 
   @doc """
   Starts a new generation, discarding all history, and returns its number.
-  `epoch` is the timeline the stream that feeds it is on (see
+  `epoch` is the cluster and timeline the stream that feeds it is on (see
   `Bier.Wal.Cursor`), or `nil` when that is not known.
   """
   def new_generation(name, epoch \\ nil),
@@ -297,9 +299,9 @@ defmodule Bier.Wal.Buffer do
   # point-in-time restore, this generation's floor is lower than cursors
   # issued before it, and the same positions now name different changes: a
   # cursor from before would clear the floor and be served from the middle of
-  # the new history, with nothing said. The epoch — the server's timeline,
-  # which PostgreSQL increments on exactly those occasions — tells the two
-  # histories apart. A cursor that names none (issued up to v0.4.0), or a
+  # the new history, with nothing said. The epoch — the cluster's system
+  # identifier and the server's timeline, which PostgreSQL increments on
+  # exactly those occasions — tells the two histories apart. A cursor that names none (issued up to v0.4.0), or a
   # generation that does not know its own, cannot be judged this way and is
   # left to the floor, as before.
   defp other_epoch?(%{epoch: current}, epoch),

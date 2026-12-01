@@ -978,7 +978,8 @@ setting `Content-Type: text/html`, and is `application/octet-stream` when it
 sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token
-Expired"}` — or the response cannot be written. A `response.headers` value
+Expired"}` — or the request fails with a 500 `PGRST112` before its
+transaction commits. A `response.headers` value
 that is not a JSON array of single-key objects, or that holds a header name or
 value that cannot go on the wire (a space in a name, a line break in a value),
 is a 500 `PGRST111` raised before the request's transaction commits.

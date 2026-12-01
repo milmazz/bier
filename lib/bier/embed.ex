@@ -1251,10 +1251,15 @@ defmodule Bier.Embed do
   #
   # A foreign key whose target is not in the schema cache — it references a
   # table of a schema that is not exposed, `api.profiles.user_id ->
-  # auth.users` — is not a relationship at all: `findRel` looks relationships
-  # up under `(origin, schema)`, the schema being the FOREIGN table's
-  # (`Plan.hs` L733, `relsToMap`), so upstream answers PGRST200. It used to
-  # reach the SQL builder with no relation and crash there (#179).
+  # auth.users` — is not a relationship at all: upstream's `removeInternal`
+  # (`SchemaCache.hs`) drops every relationship whose foreign table is outside
+  # the exposed schemas, so `findRel` finds none and answers PGRST200. It used
+  # to reach the SQL builder with no relation and crash there (#179).
+  #
+  # Upstream is stricter still: `findRel` looks relationships up under
+  # `(origin, schema)` (`Plan.hs`), the schema being the FOREIGN table's, so a
+  # foreign key between two EXPOSED schemas is not embeddable there either.
+  # Here it is, as it always was.
   defp m2o_candidates(source, target_name, relations) do
     source.foreign_keys
     |> Enum.filter(&(m2o_target?(&1, source, target_name) and cached?(&1, relations)))

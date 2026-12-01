@@ -96,7 +96,7 @@ a role that does not exist, or one the connecting role was never granted, is
 refused here as it is on `GET /<relation>` — also for a `channel=`-only
 subscription, which is otherwise not role-gated — and whatever your
 `db_pre_request` hook raises (a revoked token, a missing API key) is the
-response. This costs one database round trip per subscription request. An
+response. This costs one short database transaction per subscription request. An
 instance with neither `jwt_secret` nor `db_anon_role` has no auth context:
 it skips all of this, and ignores a token entirely.
 

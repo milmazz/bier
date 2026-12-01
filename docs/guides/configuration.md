@@ -232,10 +232,13 @@ reconnect on their own, and `/ready` reports `503` in the meantime.
   system's trust store **and** checking its host name. That is libpq's
   `verify-full` against public CAs; a server whose certificate comes from a
   private CA, or is self-signed, is refused.
-* a keyword list: TLS with those Erlang `:ssl` client options, handed to
-  Postgrex as they are, on top of the same defaults (so verification stays on
-  unless the list turns it off). This is how to trust a private CA, or to
-  encrypt without verifying:
+* a keyword list: TLS with those Erlang `:ssl` client options, merged over
+  certificate verification and the host-name check — but **not** over the
+  operating system's trust store, which only `true` adds. So verification
+  stays on unless the list turns it off, and a list has to say what to verify
+  against: name a CA (`cacertfile:` / `cacerts:`) or set
+  `verify: :verify_none`. This is how to trust a private CA, or to encrypt
+  without verifying:
 
   ```elixir
   # verify against a private CA (the host name is still checked)
@@ -569,8 +572,10 @@ accepts both libpq forms PostgREST does:
 Whatever the value leaves out is filled the way libpq fills it, since that is
 what PostgREST connects through: first from the `PGHOST`, `PGPORT`,
 `PGDATABASE`, `PGUSER` and `PGPASSWORD` environment variables, then
-`localhost` and `5432` for the host and port, and the user name for a missing
-database name. The default, `postgresql://` (an empty URI), carries no fields,
+`localhost` and `5432` for the host and port (or the `:bier` application
+environment's `hostname` / `port`, when set), and the user name for a missing
+database name. One difference from libpq: a `PGHOST` that names a Unix-socket
+directory is ignored, since Bier has no option for one. The default, `postgresql://` (an empty URI), carries no fields,
 so with it the whole connection comes from those variables; only when no
 database name and no user name can be found does Bier's own `database`
 default (`bier`) apply. The same resolution is used for the connection that
@@ -729,7 +734,7 @@ range rule run only on the library boot path, so the CLI reports those at
 | Validator | Rule | Rejected with |
 | --- | --- | --- |
 | `jwt_secret` | A configured secret must be **≥ 32 bytes** (`byte_size/1` — octets, not characters) | `"The JWT secret must be at least 32 characters long."` |
-| `jwt_secret` | Must not be a PEM-encoded key (a value that begins, after any whitespace, with `-----BEGIN`) | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
+| `jwt_secret` | Must not be a PEM-encoded key: a value that begins, after any whitespace, with `-----BEGIN`, or the bare base64 of a DER public key or certificate. Checked again after `jwt_secret_is_base64` decoding | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
 | `jwt_aud` | Any string is accepted, unless it contains `:`, in which case it must parse as an absolute URI (a scheme is required; a host is not) | `"jwt-aud should be a string or a valid URI"` |
 | `jwt_secret_is_base64` | When `true`, `jwt_secret` must decode as base64 after URL-safe normalization (`-`→`+`, `_`→`/`, `.`→`=`, whitespace stripped) | `"the jwt-secret is not valid base64"` |
 | `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter — or, failing that, as the deprecated pre-v16 leading-dot syntax (accepted with a boot warning) | `"failed to parse role-claim-key value (<input>)"` |

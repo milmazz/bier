@@ -135,8 +135,10 @@ defmodule Bier do
         system's trust store and checks its host name. A keyword list is
         handed to Postgrex as its `:ssl` options — Erlang `:ssl` client
         options such as `cacertfile:` for a private CA, or
-        `verify: :verify_none` to encrypt without verifying — on top of the
-        same defaults. It applies to the pool, the LISTEN connections and the
+        `verify: :verify_none` to encrypt without verifying — merged over
+        certificate verification and the host-name check, but not over the
+        operating system's trust store, so a list must name a CA or turn
+        verification off. It applies to the pool, the LISTEN connections and the
         replication connection alike.
         """
       ],
