@@ -1246,6 +1246,9 @@ defmodule Bier.QueryExecutor do
      %{state | count: n, params: [to_param(value) | state.params]}}
   end
 
+  # `nil` is SQL NULL (a JSON `null` RPC argument), never the empty string
+  # `to_string/1` would make of it.
+  defp to_param(nil), do: nil
   defp to_param(value) when is_binary(value), do: value
   defp to_param(value), do: to_string(value)
 

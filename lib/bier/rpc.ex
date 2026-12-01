@@ -362,6 +362,9 @@ defmodule Bier.Rpc do
   defp coerce_value(_arg, {:json, v}) when is_binary(v), do: {:scalar, v}
   defp coerce_value(_arg, {:json, v}), do: {:scalar, to_text(v)}
 
+  # A JSON `null` stays `nil` and is bound as SQL NULL: encoding it would hand
+  # the function the four-character string `null`.
+  defp to_text(nil), do: nil
   defp to_text(v) when is_binary(v), do: v
   defp to_text(v) when is_number(v) or is_boolean(v), do: to_string(v)
   defp to_text(v), do: Bier.json_library().encode!(v)
@@ -773,8 +776,12 @@ defmodule Bier.Rpc do
   # cache is effective (mirrors `QueryExecutor.bind/3`).
   defp call_arg({name, type, _variadic?, value}, {params, idx}) do
     {keyword_call(name, "($#{idx}::text)::#{type}"),
-     {[to_string(scalar_value(value)) | params], idx + 1}}
+     {[text_param(scalar_value(value)) | params], idx + 1}}
   end
+
+  # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
+  defp text_param(nil), do: nil
+  defp text_param(value), do: to_string(value)
 
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;
   # named params use keyword-call syntax.
