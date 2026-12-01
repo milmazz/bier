@@ -665,9 +665,13 @@ defmodule Bier.Rpc do
       end)
 
     case result do
-      {:ok, %{body: body, count: count}} ->
+      {:ok, %{body: body, count: count} = read} ->
         columns = ActionController.csv_columns(plan, ret_rel)
-        Response.render(conn, body, count, plan, count_mode, media, columns: columns)
+
+        Response.render(conn, body, count, plan, count_mode, media,
+          columns: columns,
+          rows: read[:rows]
+        )
 
       other ->
         other

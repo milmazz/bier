@@ -141,6 +141,18 @@ defmodule Bier.Plugs.FallbackController do
     })
   end
 
+  # A CSV body whose quoting is not well-formed: a quote never closed, text
+  # after a closing quote, a quote inside a bare field. Upstream answers with
+  # cassava's own parse error as the message; the code and status are the same.
+  def call(conn, {:error, :invalid_csv}) do
+    error(conn, 400, %{
+      code: "PGRST102",
+      message: "The request body is not valid CSV",
+      details: nil,
+      hint: nil
+    })
+  end
+
   # ---- mutation body parse errors (400 PGRST102) --------------------------
   def call(conn, {:error, :invalid_json}) do
     error(conn, 400, %{

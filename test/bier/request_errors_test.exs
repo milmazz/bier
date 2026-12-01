@@ -130,7 +130,7 @@ defmodule Bier.RequestErrorsTest do
     {pid, "http://127.0.0.1:#{port}", port}
   end
 
-  defp request!(method, url, opts \\ []) do
+  defp request!(method, url, opts) do
     Req.request!([method: method, url: url, retry: false, decode_body: false] ++ opts)
   end
 

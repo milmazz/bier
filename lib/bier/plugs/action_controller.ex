@@ -597,7 +597,7 @@ defmodule Bier.Plugs.ActionController do
     with {:ok, prefs} <- Bier.Preferences.parse_read(conn),
          {:ok, plan} <- parse(conn, config),
          conn = Warning.record(conn, plan),
-         {:ok, %{body: body, count: count}} <-
+         {:ok, %{body: body, count: count} = read} <-
            Bier.Cancellation.run(conn, config, fn ->
              QueryExecutor.run(pool, relation, plan, relations,
                count_mode: count_mode,
@@ -611,7 +611,8 @@ defmodule Bier.Plugs.ActionController do
       conn
       |> Bier.Preferences.put_applied(prefs.applied)
       |> Response.render(body, count, plan, count_mode, media,
-        columns: csv_columns(plan, relation)
+        columns: csv_columns(plan, relation),
+        rows: read[:rows]
       )
     end
   end
@@ -632,7 +633,18 @@ defmodule Bier.Plugs.ActionController do
   # NOT themselves a selectable multi-schema; they alias the default profile
   # schema (`db_profile_default`). `headers`/`multi` carry the MultipleSchemaSpec
   # cases whose default schema is v1.
+  #
+  # They are the harness's vocabulary, so they mean something only where that
+  # routing is switched on — `db_profile_default`, a Bier-only option the
+  # conformance instance sets. Everywhere else `Accept-Profile: multi` is what
+  # it is upstream, a schema that is not exposed: 406 PGRST106, not a quiet
+  # read of the default schema (#180).
   @profile_aliases ~w(headers multi)
+
+  defp profile_alias?(profile, %{db_profile_default: default}) when is_binary(default),
+    do: profile in @profile_aliases
+
+  defp profile_alias?(_profile, _config), do: false
 
   # Resolve the target schema for relation/RPC lookup AND the schema name to echo
   # in `Content-Profile`. Returns `{:ok, schema, content_profile}` where
@@ -657,7 +669,7 @@ defmodule Bier.Plugs.ActionController do
       # Content-Profile names the logical default (e.g. `v1`). Without that
       # model, PostgREST's rule applies: the resolved schema is echoed whenever
       # more than one schema is exposed (live-verified against 14.12).
-      is_nil(profile) or profile in @profile_aliases ->
+      is_nil(profile) or profile_alias?(profile, config) ->
         schema = default_profile_schema(profile, config, default)
         {:ok, schema, config.db_profile_default || multi_schema_profile(schema, config)}
 
@@ -805,23 +817,42 @@ defmodule Bier.Plugs.ActionController do
       else: producers
   end
 
-  # CSV column order: explicit select fields, else the relation's columns.
+  # CSV column order: the names the select list gives its output, in order, or
+  # `nil` when they cannot be told from the request alone — then `Bier.Render`
+  # takes them from the rows themselves, in the order PostgreSQL gave them.
+  #
+  # Each node is named the way the query names it (`Bier.Embed.build_node/7`):
+  # `*` is the relation's columns wherever it stands, a field its alias or else
+  # its JSON path's last key, an aggregate its alias or else its function, an
+  # embed its alias or else the name it was asked by. Only a spread is unknown
+  # here: its columns are its target's.
+  #
+  # This used to keep plain fields alone, and to run an alias through the JSON
+  # path naming. A list that leaves out a column of the rows drops it from the
+  # CSV, and one that misnames a column prints it empty: `select=*,x` lost the
+  # `*` columns, `x:data->>k` and `amount.sum()` printed empty cells under the
+  # wrong header, and an embed beside a plain field was not there (#180).
   @doc false
   def csv_columns(plan, relation) do
-    case plan.select do
-      [:star] -> Enum.map(relation.columns, & &1.name)
-      fields -> select_field_names(fields)
-    end
-  end
-
-  defp select_field_names(fields) do
-    fields
-    |> Enum.flat_map(fn
-      %{kind: :star} -> []
-      %{alias: al, column: col, json_path: jp} -> [QueryExecutor.json_output_name(al || col, jp)]
-      _ -> []
+    Enum.reduce_while(plan.select, [], fn node, names ->
+      case output_names(node, relation) do
+        :unknown -> {:halt, nil}
+        more -> {:cont, names ++ more}
+      end
     end)
   end
+
+  defp output_names(:star, relation), do: Enum.map(relation.columns, & &1.name)
+  defp output_names(%{kind: :star}, relation), do: Enum.map(relation.columns, & &1.name)
+
+  defp output_names(%{kind: :field} = field, _relation),
+    do: [field.alias || QueryExecutor.json_output_name(field.column, field.json_path)]
+
+  defp output_names(%{kind: :agg} = agg, _relation), do: [agg.alias || agg.fun]
+  defp output_names(%{kind: :embed, spread: true}, _relation), do: :unknown
+  defp output_names(%{kind: :embed, empty: true}, _relation), do: []
+  defp output_names(%{kind: :embed} = embed, _relation), do: [embed.alias || embed.target]
+  defp output_names(_other, _relation), do: :unknown
 
   defp header(conn, name) do
     case get_req_header(conn, name) do

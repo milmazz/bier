@@ -74,11 +74,14 @@ defmodule Bier.QueryExecutor do
     * `:format` — `:json` (default) or `:geojson` (aggregate the rows into a
       GeoJSON FeatureCollection via `ST_AsGeoJSON`; requires postgis).
 
-  Returns `{:ok, %{body: json_string, count: non_neg_integer}}` or
-  `{:error, %Postgrex.Error{}}`.
+  Returns `{:ok, %{body: json_string, count: non_neg_integer, rows: n | nil}}`
+  or `{:error, %Postgrex.Error{}}`. `rows` is the number of rows in `body` when
+  the statement itself counted them, which it does unless the count window is
+  on (`count=exact|estimated`); `nil` leaves it to the caller to find out.
   """
   @spec run(conn :: term(), Relation.t(), map(), map(), keyword()) ::
-          {:ok, %{body: String.t(), count: non_neg_integer()}} | {:error, term()}
+          {:ok, %{body: String.t(), count: non_neg_integer(), rows: non_neg_integer() | nil}}
+          | {:error, term()}
   def run(conn, %Relation{} = relation, plan, relations \\ %{}, opts \\ []) do
     count_mode = Keyword.get(opts, :count_mode, :none)
     timezone = Keyword.get(opts, :timezone)
@@ -115,11 +118,21 @@ defmodule Bier.QueryExecutor do
   defp read_mode(nil), do: nil
   defp read_mode(_auth), do: :read_only
 
-  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts),
-    do: resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0)
+  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts) do
+    with {:ok, result} <- resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0) do
+      {:ok, Map.put(result, :rows, page_rows(mode in [:exact, :estimated], exact || 0))}
+    end
+  end
 
   defp read_result(_db, %Postgrex.Result{rows: []}, _relation, _plan, _rels, _mode, _opts),
-    do: {:ok, %{body: "[]", count: 0}}
+    do: {:ok, %{body: "[]", count: 0, rows: 0}}
+
+  # The statement's second column is `count(*)` over the page unless the count
+  # window replaced it with the total (`full_count_col/1`). Handing it on spares
+  # `Bier.Response` decoding the whole body just to count its rows (#180).
+  # The flag says whether that window is on.
+  defp page_rows(false, counted), do: counted
+  defp page_rows(true, _total), do: nil
 
   @doc """
   Run one statement inside the request's context and return its result.
@@ -500,10 +513,16 @@ defmodule Bier.QueryExecutor do
     end
   end
 
-  defp function_result(%Postgrex.Result{rows: [[body, exact_count]]}, count_mode),
-    do: %{body: body, count: count_for(count_mode, exact_count || 0)}
+  defp function_result(%Postgrex.Result{rows: [[body, exact_count]]}, count_mode) do
+    %{
+      body: body,
+      count: count_for(count_mode, exact_count || 0),
+      rows: page_rows(count_mode != :none, exact_count || 0)
+    }
+  end
 
-  defp function_result(%Postgrex.Result{rows: []}, _count_mode), do: %{body: "[]", count: 0}
+  defp function_result(%Postgrex.Result{rows: []}, _count_mode),
+    do: %{body: "[]", count: 0, rows: 0}
 
   defp count_for(:none, _exact), do: 0
   defp count_for(_mode, exact), do: exact
@@ -602,14 +621,27 @@ defmodule Bier.QueryExecutor do
 
   `opts` accepts `:format` — `:json` (default) or `:geojson` (aggregate the
   representation into a GeoJSON FeatureCollection via `ST_AsGeoJSON`), mirroring
-  `run/5`.
+  `run/5` — and `:returning`, which says what `source_sql` returns and so what
+  can be read back from it:
+
+    * `:representation` (default) — the rows: `body` is rendered, `meta` is not;
+    * `:key` — the primary key columns: `meta` is rendered, `body` is not;
+    * `:count` — `RETURNING 1`: neither is.
 
   The result is a single row `{body, count, meta}` where:
 
-    * `body`  — the JSON-array representation shaped by `plan.select`,
+    * `body`  — the JSON-array representation shaped by `plan.select`, or NULL,
     * `count` — the number of mutated rows,
-    * `meta`  — a JSON object `{"pk": <first row's PK cols>}` used to build the
-      `Location` header.
+    * `meta`  — a JSON object of the first row's primary key columns, each as
+      text, used to build the `Location` header; or NULL.
+
+  The representation is BUILT whatever is returned, and only then discarded:
+  PostgREST plans the read half of a mutation before it knows the preference,
+  so a `?select=` naming an embed that does not exist is refused even under
+  `return=minimal`. A column that does not exist is not — that would be the
+  database's error, and the read is never sent to it (`prepareWrite`:
+  "prevent using any of the column names in ?select= when no response is
+  returned from the CTE").
   """
   def build_representation(
         %Relation{} = relation,
@@ -653,15 +685,8 @@ defmodule Bier.QueryExecutor do
             build_simple(relation, repr_plan, state)
           end
 
-        {:ok, repr_sql, params} = result
-        meta = build_meta_select(relation)
-
-        sql =
-          "WITH #{cte} AS (#{source_sql}) " <>
-            "SELECT (SELECT body FROM (#{repr_sql}) _bier_repr) AS body, " <>
-            "(SELECT count(*) FROM #{cte}) AS count, " <>
-            "(#{meta}) AS meta"
-
+        returning = Keyword.get(opts, :returning, :representation)
+        {sql, params} = write_statement(returning, relation, {source_sql, source_params}, result)
         {:ok, sql, params}
       end
     catch
@@ -670,8 +695,41 @@ defmodule Bier.QueryExecutor do
     end
   end
 
+  # The whole statement of a write: its source as the `pgrst_source` CTE, and
+  # one row of `{body, count, meta}` read back from it. `read` is the built
+  # representation, `{:ok, sql, params}`; where nothing of it is returned it
+  # was only built to be validated, and its own binds go with it.
+  defp write_statement(:representation, _relation, {source_sql, _}, {:ok, read_sql, params}) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT (SELECT body FROM (#{read_sql}) _bier_repr) AS body, " <>
+        "(SELECT count(*) FROM pgrst_source) AS count, NULL::text AS meta"
+
+    {sql, params}
+  end
+
+  defp write_statement(:key, relation, {source_sql, source_params}, _read) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT NULL::text AS body, (SELECT count(*) FROM pgrst_source) AS count, " <>
+        "(#{build_meta_select(relation)}) AS meta"
+
+    {sql, source_params}
+  end
+
+  defp write_statement(:count, _relation, {source_sql, source_params}, _read) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT NULL::text AS body, (SELECT count(*) FROM pgrst_source) AS count, " <>
+        "NULL::text AS meta"
+
+    {sql, source_params}
+  end
+
   # A JSON object carrying the first mutated row's PK values, for the Location
-  # header. NULL when the relation has no primary key.
+  # header. NULL when the relation has no primary key. Each value is the
+  # column's TEXT, as `locationF`'s `json_each_text` gives it, so a key of any
+  # type lands in the URL the way PostgreSQL writes it.
   defp build_meta_select(%Relation{primary_key: pk}) do
     pk_obj =
       case pk do
@@ -680,7 +738,7 @@ defmodule Bier.QueryExecutor do
 
         cols ->
           pairs =
-            Enum.map_join(cols, ", ", fn c -> "#{pg_literal(c)}, _s.#{quote_ident(c)}" end)
+            Enum.map_join(cols, ", ", fn c -> "#{pg_literal(c)}, _s.#{quote_ident(c)}::text" end)
 
           "(SELECT jsonb_build_object(#{pairs}) FROM pgrst_source _s LIMIT 1)"
       end
@@ -1183,9 +1241,13 @@ defmodule Bier.QueryExecutor do
         {ph, state} = bind(like_value(f.value), :text, state)
         {"#{col} #{like_sql(op)} #{ph}", state}
 
+      # The value is PostgreSQL's own array literal, as it is for `eq(any)`:
+      # `pgFmtFilter` hands it over as it came, `*` mapped to `%` across the
+      # whole of it. Splitting it on commas and quoting each piece again, which
+      # this used to do, kept a quoted element's quotes as part of its text
+      # (`{"a,b*",c*}` looked for a name starting with a `"`) (#180).
       quant when quant in ["any", "all"] ->
-        vals = f.value |> parse_array_braces() |> Enum.map(&like_value/1)
-        {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
+        {ph, state} = bind(String.replace(f.value, "*", "%"), array_of(:text), state)
         {"#{col} #{like_sql(op)} #{String.upcase(quant)}(#{ph})", state}
 
       _other ->
@@ -1203,8 +1265,7 @@ defmodule Bier.QueryExecutor do
         {"#{col} #{sql_op} #{ph}", state}
 
       quant when quant in ["any", "all"] ->
-        vals = parse_array_braces(f.value)
-        {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
+        {ph, state} = bind(f.value, array_of(:text), state)
         {"#{col} #{sql_op} #{String.upcase(quant)}(#{ph})", state}
 
       _other ->
@@ -1587,25 +1648,6 @@ defmodule Bier.QueryExecutor do
 
   defp unquote_value(v), do: v
 
-  # `{1,2,4}` -> ["1","2","4"]
-  defp parse_array_braces(value) do
-    value
-    |> String.trim()
-    |> String.trim_leading("{")
-    |> String.trim_trailing("}")
-    |> case do
-      "" -> []
-      body -> body |> Bier.QueryParser.split_top_commas() |> Enum.map(&String.trim/1)
-    end
-  end
-
-  defp pg_text_array(values) do
-    inner =
-      Enum.map_join(values, ",", fn v -> "\"" <> String.replace(v, "\"", "\\\"") <> "\"" end)
-
-    "{" <> inner <> "}"
-  end
-
   def qrel(%Relation{schema: schema, name: name}) do
     "#{quote_ident(schema)}.#{quote_ident(name)}"
   end
@@ -1654,12 +1696,21 @@ defmodule Bier.QueryExecutor do
   # An INTROSPECTED type (`format_type/2` output reaching `bind/3`): array,
   # range, qualified and quoted forms, plus a type modifier (`numeric(4,2)`,
   # `character varying(255)`, `timestamp(3) without time zone`). It is trusted
-  # catalog output, validated to a conservative charset anyway. A `(...)` group
-  # is allowed only as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a
-  # request's cast through here: this charset admits `"`, and the result is
-  # rendered as an open `::<type>` suffix — see `apply_cast/2`.
+  # catalog output, validated for shape anyway. A `(...)` group is allowed only
+  # as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a request's cast
+  # through here: this admits a quoted name, and the result is rendered as an
+  # open `::<type>` suffix — see `apply_cast/2`.
+  #
+  # A quoted name is taken whole, whatever is between its quotes (`""` being a
+  # quote): `format_type` quotes every name that is not plain lower-case ASCII,
+  # so `"my-status"`, `"größe"` and `"with$dollar"` all arrive that way, and a
+  # quoted identifier cannot end before its closing quote. The check used to
+  # allow the quote character and then refuse what such names contain, which
+  # made every filter on a column of such a type a 400 (#180).
+  @introspected_type ~r/^(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+$/u
+
   def quote_type(type) do
-    if Regex.match?(~r/^(?:[A-Za-z0-9_ \[\]\".]|\(\d+(?:,\d+)*\))+$/, type) do
+    if Regex.match?(@introspected_type, type) do
       type
     else
       throw({:bad_request, :bad_cast})

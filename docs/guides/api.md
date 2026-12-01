@@ -533,7 +533,15 @@ see [Authentication](../tutorials/authentication.md).
 ### POST (insert)
 
 A single JSON object inserts one row; a JSON array inserts many. An empty
-object `{}` inserts a row using all column defaults.
+object `{}` inserts a row using all column defaults, and an array of them one
+such row each. An empty array `[]` inserts nothing — the statement still
+runs, so the role still needs `INSERT` on the table.
+
+A `Content-Type: text/csv` body is read as RFC 4180: the first record names
+the columns, a field may be wrapped in double quotes to hold a comma, a line
+break or a quote (written `""`), spaces around a field are part of it, blank
+lines are skipped, and the field `NULL` is a null. A CSV response of Bier's
+own can be posted back as it is.
 
 ```bash
 curl -i -X POST "http://localhost:4040/check_ins" \
@@ -543,8 +551,13 @@ curl -i -X POST "http://localhost:4040/check_ins" \
 ```
 
 With no `Prefer` header (or `Prefer: return=minimal`), a successful insert
-returns **201 Created** with an empty body. `Prefer: return=representation`
-returns the same status with the inserted row(s) as the body:
+returns **201 Created** with an empty body. Nothing is read back from the
+table for it, so a role that may `INSERT` and not `SELECT` — a write-only
+table behind a contact form — can post to it. The same holds for `PATCH`,
+`PUT` and `DELETE`, apart from the columns their filters name.
+`Prefer: return=representation` returns the same status with the inserted
+row(s) as the body, and needs `SELECT` on what it returns: the columns
+`?select=` names when those are plain columns, every column otherwise:
 
 ```bash
 curl -X POST "http://localhost:4040/check_ins" \
@@ -576,6 +589,10 @@ curl -i -X POST "http://localhost:4040/check_ins" \
 HTTP/1.1 201 Created
 Location: /check_ins?id=eq.6
 ```
+
+The key's value is percent-encoded in that URL, so it can be followed
+whatever the key holds. `return=headers-only` reads back the primary key and
+nothing else.
 
 `Prefer: missing=default` (with `?columns=`) fills a payload row's omitted
 column with its table DEFAULT instead of `NULL` — useful for bulk inserts
@@ -819,7 +836,7 @@ own preference). No acceptable type is a 406 with code `PGRST107`.
 | Media type | Behavior |
 |---|---|
 | `application/json` (default) | A JSON array of row objects (or a bare value for scalars). |
-| `text/csv` | A header row plus data rows, `Content-Type: text/csv; charset=utf-8`. |
+| `text/csv` | A header row plus data rows, `Content-Type: text/csv; charset=utf-8`. The header names every column of the result — an embedded resource is one column, holding its JSON. |
 | `application/geo+json` | Rows aggregated into a GeoJSON `FeatureCollection`. Offered only when the `postgis` extension is installed database-wide — `brewery.sql` never runs `CREATE EXTENSION postgis;`, so against the tutorial database as shipped, `Accept: application/geo+json` on any relation (including `breweries`) fails 406 with code `PGRST107` (no acceptable media type), the same as any other unsupported `Accept`. If `postgis` *is* installed, the type becomes available for every relation, but rendering still needs an actual `geometry`/`geography` column — `breweries`' plain `numeric` `latitude`/`longitude` columns don't qualify, so requesting it there would then fail 400 with SQLSTATE `22023` ("geometry column is missing"). |
 | `application/vnd.pgrst.object+json` | Coerces the result to a single JSON object instead of a one-element array. Fails 406 `PGRST116` ("Cannot coerce the result to a single JSON object") when the result is not exactly one row. The `+json` suffix is optional. |
 | `application/vnd.pgrst.object+json;nulls=stripped` | As above, with every null-valued key omitted from the object. |
@@ -913,7 +930,7 @@ status, `Content-Type` or `Proxy-Status`.
 |---|---|---|
 | `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter, or a `select` or logic tree nested deeper than 32 levels. |
 | `PGRST101` | 405 | Unsupported HTTP method on `/rpc/<fn>`. |
-| `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or ragged CSV. |
+| `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or a CSV body that is ragged or not well-formed. |
 | `PGRST103` | 416 | Requested range not satisfiable (negative `limit`, offside `Range`, out-of-bounds `offset`). |
 | `PGRST105` | 405 | `PUT` filter is not exactly the primary key columns with `eq`, or the table has no primary key. |
 | `PGRST106` | 406 | Invalid `Accept-Profile`/`Content-Profile` schema. |

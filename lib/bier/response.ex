@@ -16,10 +16,11 @@ defmodule Bier.Response do
   pagination (`Content-Range`, 200/206) and out-of-bounds offsets.
 
   Options: `:columns` (CSV column order), `:status` (override status for
-  mutations, e.g. 201).
+  mutations, e.g. 201), `:rows` (the number of rows in `body`, when the caller
+  already has it; otherwise the body is decoded to count them).
   """
   def render(conn, body, count, plan, count_mode, media, opts \\ []) do
-    rows = row_count(body)
+    rows = opts[:rows] || row_count(body)
     offset = plan_offset(plan)
     total = if count_mode == :none, do: nil, else: count
 

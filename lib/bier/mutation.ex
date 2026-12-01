@@ -20,8 +20,12 @@ defmodule Bier.Mutation do
   keys become target columns (others are ignored); `Prefer: missing=default`
   fills the column DEFAULT for keys a row omits.
 
-  The `Prefer: return=` token selects the response shape; `Preference-Applied`
-  echoes the honored tokens in PostgREST's canonical order.
+  The `Prefer: return=` token selects the response shape, and with it what the
+  statement asks the database to return (`returning/3`): the rows only for
+  `return=representation`, the key for the `Location` of a
+  `return=headers-only` insert, and otherwise nothing but a marker to count —
+  so a role that may write a table and not read it can still write it.
+  `Preference-Applied` echoes the honored tokens in PostgREST's canonical order.
   """
 
   import Plug.Conn
@@ -42,7 +46,9 @@ defmodule Bier.Mutation do
     #     `{:put, row, pk}` / `{:upsert, conflict_cols, rows}` used to decide
     #     200-vs-201 by pre-existence.
     #   * `ok_status` — the success status before GUC/pre-existence overrides.
-    defstruct [:config, :relation, :plan, :media, :pref, :mutation, :ok_status]
+    #   * `returning` — what the statement returns: `:representation`, `:key`
+    #     or `:count` (`returning/3` below).
+    defstruct [:config, :relation, :plan, :media, :pref, :mutation, :ok_status, :returning]
   end
 
   @doc "Handle a mutation request after media negotiation."
@@ -85,17 +91,13 @@ defmodule Bier.Mutation do
          {:ok, columns} <- resolve_columns(plan, rows, relation) do
       pref = preferences(conn, relation, plan)
 
-      if rows == [] do
-        # Empty payload: insert nothing. `isInsertIfGTZero` only degrades to 200
-        # for a merge-duplicates upsert (Response.hs#L104-L109); every other
-        # zero-row insert — plain or ignore-duplicates — stays 201.
-        respond_empty_set(conn, media, pref, insert_status(pref, true))
-      else
-        {sql, params} = insert_sql(relation, columns, rows, plan, pref)
-        mutation = insert_mutation(relation, plan, pref, rows)
-        write = write(config, relation, plan, media, pref, mutation, 201)
-        run(conn, write, sql, params)
-      end
+      # An empty payload (`[]`) is not special: the statement runs, inserts
+      # nothing, and the role still needs the privilege to insert. It used to
+      # be answered 201 without the database being asked (#180).
+      mutation = insert_mutation(relation, plan, pref, rows)
+      write = write(config, relation, plan, media, pref, mutation, 201)
+      {sql, params} = insert_sql(relation, columns, rows, plan, pref, returning_sql(write))
+      run(conn, write, sql, params)
     end
   end
 
@@ -124,15 +126,16 @@ defmodule Bier.Mutation do
       else
         {set_sql, body_sql, params} = set_clause(columns, row, relation, pref.missing)
         {where_sql, params} = where_clause(plan.filters, relation, params)
+        write = write(config, relation, plan, media, pref, :update, 200)
 
-        # `RETURNING` must name the target explicitly: with a FROM item in play a
-        # bare `*` would also project `pgrst_body`'s columns into the CTE the
-        # representation query reads.
+        # `RETURNING` names the target explicitly (`returning_sql/1`): with a
+        # FROM item in play a bare `*` would also project `pgrst_body`'s columns
+        # into the CTE the representation query reads.
         sql =
           "UPDATE #{qrel(relation)} SET #{set_sql}#{body_sql}#{where_sql} " <>
-            "RETURNING #{qrel(relation)}.*"
+            returning_sql(write)
 
-        run(conn, write(config, relation, plan, media, pref, :update, 200), sql, params)
+        run(conn, write, sql, params)
       end
     end
   end
@@ -143,8 +146,9 @@ defmodule Bier.Mutation do
     with {:ok, plan} <- ActionController.parse(conn, config) do
       pref = preferences(conn, relation, plan)
       {where_sql, params} = where_clause(plan.filters, relation, [])
-      sql = "DELETE FROM #{qrel(relation)}#{where_sql} RETURNING *"
-      run(conn, write(config, relation, plan, media, pref, :delete, 200), sql, params)
+      write = write(config, relation, plan, media, pref, :delete, 200)
+      sql = "DELETE FROM #{qrel(relation)}#{where_sql} " <> returning_sql(write)
+      run(conn, write, sql, params)
     end
   end
 
@@ -159,8 +163,8 @@ defmodule Bier.Mutation do
       pref = preferences(conn, relation, plan)
       pk = relation.primary_key
 
-      {sql, params} = upsert_sql(relation, columns, [row], pk, pref)
       write = write(config, relation, plan, media, pref, {:put, row, pk}, 200)
+      {sql, params} = upsert_sql(relation, columns, [row], pk, pref, returning_sql(write))
       run(conn, write, sql, params)
     end
   end
@@ -224,9 +228,14 @@ defmodule Bier.Mutation do
   # The URL filter value is always a string; the payload value is whatever JSON
   # carried, so compare on the rendered text (as the SQL comparison does after
   # the body column is coerced to the PK's type).
+  #
+  # A key the payload does not carry, or carries as null, matches nothing — in
+  # SQL it is `NULL = '<url value>'`. Rendering it as the empty string made it
+  # equal to `?id=eq.`, and the row was then written under a generated key for
+  # a URL that names a different one (#180).
+  defp same_value?(nil, _url), do: false
   defp same_value?(payload, url), do: text_value(payload) == text_value(url)
 
-  defp text_value(nil), do: ""
   defp text_value(value) when is_binary(value), do: value
   defp text_value(value) when is_number(value) or is_boolean(value), do: to_string(value)
   defp text_value(value), do: Bier.json_library().encode!(value)
@@ -241,13 +250,89 @@ defmodule Bier.Mutation do
       media: media,
       pref: pref,
       mutation: mutation,
-      ok_status: ok_status
+      ok_status: ok_status,
+      returning: returning(pref, mutation_kind(mutation), relation)
     }
   end
 
-  # Run the mutation. We always wrap the RETURNING in a representation query so
-  # we can (a) shape the body by &select / embedding and (b) count the mutated
-  # rows for Content-Range and the Location header, even for minimal responses.
+  # What a write has to get back from the database, by what its response is
+  # made of:
+  #
+  #   * `:representation` — `Prefer: return=representation`: the rows.
+  #   * `:key` — an insert under `Prefer: return=headers-only`, into a relation
+  #     that has a primary key: the key, for the `Location` header.
+  #   * `:count` — everything else: how many rows were written, and no more.
+  #
+  # PostgREST's `mutatePlan` returns nothing for `return=minimal` and for no
+  # preference (`returnings = []`, rendered as `RETURNING 1` by `returningF`).
+  # Bier used to run `RETURNING *` and render every row as JSON whatever was
+  # asked. That needs `SELECT` on every column, so a role with `INSERT` and
+  # nothing else — the write-only table behind a contact form — was refused
+  # with `42501`; and a `DELETE` of a large table built a JSON document of all
+  # of it to throw away (#180).
+  defp returning(%{return: :representation}, _kind, _relation), do: :representation
+  defp returning(%{return: :headers_only}, :insert, %{primary_key: [_ | _]}), do: :key
+  defp returning(_pref, _kind, _relation), do: :count
+
+  # The statement's RETURNING clause. Every reference is qualified with the
+  # target, which is also what keeps an UPDATE's `pgrst_body` columns out of it.
+  defp returning_sql(%Write{returning: :count}), do: "RETURNING 1"
+
+  defp returning_sql(%Write{returning: :key, relation: relation}),
+    do: "RETURNING " <> qualified_columns(relation, relation.primary_key)
+
+  defp returning_sql(%Write{returning: :representation, relation: relation, plan: plan}) do
+    case representation_columns(plan, relation) do
+      :all -> "RETURNING #{qrel(relation)}.*"
+      columns -> "RETURNING " <> qualified_columns(relation, columns)
+    end
+  end
+
+  defp qualified_columns(relation, columns),
+    do: Enum.map_join(columns, ", ", &"#{qrel(relation)}.#{q(&1)}")
+
+  # The columns a representation reads, when that can be told from the request
+  # alone: a select list of plain columns (a JSON path or a cast is still its
+  # column), ordered by plain columns. Then the role needs SELECT on those and
+  # no others — upstream's `inferColsEmbedNeeds`, less the primary key it adds
+  # for a Location this response never carries.
+  #
+  # Everything else returns the whole row, as before: `*`, a computed field (a
+  # function of the row), an aggregate, and any embed — the columns an embed
+  # joins on are known only once its relationship is resolved.
+  defp representation_columns(plan, relation) do
+    real = MapSet.new(relation.columns, & &1.name)
+
+    with {:ok, selected} <- plain_columns(plan.select, real, &selected_column/1),
+         {:ok, ordered} <- plain_columns(plan[:order] || [], real, &ordered_column/1),
+         [_ | _] = columns <- Enum.uniq(selected ++ ordered) do
+      columns
+    else
+      _ -> :all
+    end
+  end
+
+  defp plain_columns(nodes, real, name) when is_list(nodes) do
+    columns = Enum.map(nodes, name)
+
+    if Enum.all?(columns, &MapSet.member?(real, &1)),
+      do: {:ok, columns},
+      else: :error
+  end
+
+  defp plain_columns(_nodes, _real, _name), do: :error
+
+  defp selected_column(%{kind: :field, column: column}), do: column
+  defp selected_column(_node), do: nil
+
+  # A related order (`order=rel(col)`) carries `:relation`.
+  defp ordered_column(%{relation: _}), do: nil
+  defp ordered_column(%{column: column}), do: column
+  defp ordered_column(_term), do: nil
+
+  # Run the mutation. The statement is wrapped so that one round trip yields
+  # the body (shaped by &select / embedding, when one was asked for), the count
+  # of mutated rows for Content-Range, and the key for the Location header.
   #
   # The per-request auth context (role switch + request GUCs + db-pre-request)
   # is applied here exactly as it is for reads (`Bier.QueryExecutor.run/5`)
@@ -260,7 +345,8 @@ defmodule Bier.Mutation do
     representation =
       Bier.ServerTiming.measure(:plan, fn ->
         QueryExecutor.build_representation(write.relation, write.plan, relations, {sql, params},
-          format: MediaType.executor_format(write.media)
+          format: MediaType.executor_format(write.media),
+          returning: write.returning
         )
       end)
 
@@ -375,7 +461,7 @@ defmodule Bier.Mutation do
         count = count || 0
 
         with :ok <- enforce_max_affected(write.pref, count),
-             :ok <- enforce_singular(write.media, body),
+             :ok <- enforce_singular(write.media, body, count),
              # Read any response.headers / response.status GUC an INSTEAD OF
              # trigger set during the write, BEFORE the transaction ends
              # (the GUCs are transaction-local; a rollback would discard them).
@@ -462,10 +548,13 @@ defmodule Bier.Mutation do
         "_t.#{q(col)} = #{extract_expr(col, coltype, relation, "_p._e")}"
       end)
 
+    # Over no rows at all the answer is true: nothing is there to be inserted,
+    # which is what `isInsertIfGTZero` asks (an empty merge-duplicates upsert
+    # is a 200, case 1380).
     sql =
       "SELECT COALESCE(bool_and(EXISTS(" <>
         "SELECT 1 FROM #{qrel(relation)} AS _t WHERE #{predicate}" <>
-        ")), false) FROM jsonb_array_elements($1::text::jsonb) AS _p(_e)"
+        ")), true) FROM jsonb_array_elements($1::text::jsonb) AS _p(_e)"
 
     case Postgrex.query(
            tx,
@@ -500,25 +589,6 @@ defmodule Bier.Mutation do
 
   defp enforce_max_affected(_pref, _count), do: :ok
 
-  # Zero-row response without running SQL (empty payload). PostgREST still
-  # emits the insert-style Content-Range (`*/*`, or `*/0` under count=exact) on
-  # this short-circuit — live-verified against 14.12.
-  defp respond_empty_set(conn, media, pref, status) do
-    conn
-    |> put_pref_applied(pref)
-    |> put_resp_header("content-type", MediaType.content_type(media))
-    |> put_resp_header("content-range", "*/#{total_part(pref, 0)}")
-    |> send_resp(status, empty_set_body(media))
-  end
-
-  # PostgREST renders geo+json bodies in SQL via json_build_object, whose
-  # spaced output is part of the wire format; the empty-set short-circuit
-  # must emit the same bytes (verified against live PostgREST 14.12).
-  defp empty_set_body(%MediaType{symbol: :geojson}),
-    do: ~s({"type" : "FeatureCollection", "features" : []})
-
-  defp empty_set_body(_media), do: "[]"
-
   # Empty-object PATCH: no-op, 204, Content-Range */*, no body.
   defp respond_empty_update(conn, pref) do
     conn
@@ -527,7 +597,15 @@ defmodule Bier.Mutation do
     |> send_resp(204, "")
   end
 
-  defp enforce_singular(%MediaType{symbol: :singular}, body) do
+  # `failNotSingular` judges the rows the statement affected, whether or not
+  # they are returned: with no body to look at (`return=minimal`), the count is
+  # the same number.
+  defp enforce_singular(%MediaType{symbol: :singular}, nil, 1), do: :ok
+
+  defp enforce_singular(%MediaType{symbol: :singular}, nil, count),
+    do: {:error, {:not_singular, count}}
+
+  defp enforce_singular(%MediaType{symbol: :singular}, body, _count) do
     case Bier.json_library().decode(body) do
       {:ok, [_one]} -> :ok
       {:ok, list} when is_list(list) -> {:error, {:not_singular, length(list)}}
@@ -535,7 +613,7 @@ defmodule Bier.Mutation do
     end
   end
 
-  defp enforce_singular(_media, _body), do: :ok
+  defp enforce_singular(_media, _body, _count), do: :ok
 
   # ---- response shaping ----------------------------------------------------
 
@@ -663,16 +741,27 @@ defmodule Bier.Mutation do
          values when is_map(values) <- pk_values(meta) do
       query =
         Enum.map_join(relation.primary_key, "&", fn col ->
-          "#{col}=eq.#{Map.get(values, col)}"
+          url_encode(col) <> "=" <> location_filter(Map.get(values, col))
         end)
 
-      put_resp_header(conn, "location", "/#{relation.name}?#{query}")
+      put_resp_header(conn, "location", "/#{url_encode(relation.name)}?#{query}")
     else
       _ -> conn
     end
   end
 
   defp put_insert_location(conn, _relation, _pref, _count, _meta, _guc), do: conn
+
+  # `locationF` renders each key column as `eq.<value>`, or `is.null`, and
+  # `HTTP.renderSimpleQuery True` percent-encodes everything but letters,
+  # digits and `-_.~` (`Response.hs`). The key used to go out as it was: a
+  # space or an `&` in it made a URL that named another row or none, and a line
+  # break made a header Plug refuses, a 500 after the row was written (#180).
+  # The relation's name is encoded the same way, which upstream does not do.
+  defp location_filter(nil), do: "is.null"
+  defp location_filter(value), do: url_encode("eq.#{value}")
+
+  defp url_encode(text), do: URI.encode(text, &URI.char_unreserved?/1)
 
   # True when the response.headers GUC supplied a Location header.
   defp guc_location?(%{headers: headers}) when is_list(headers) do
@@ -840,16 +929,14 @@ defmodule Bier.Mutation do
 
   defp parse_csv(""), do: {:error, :invalid_json}
 
+  # `Bier.Csv` reads the body the way cassava reads it for PostgREST: quoted
+  # fields, nothing trimmed, blank lines skipped. A body of blank lines only
+  # has no header to name its columns.
   defp parse_csv(raw) do
-    lines =
-      raw
-      |> String.replace("\r\n", "\n")
-      |> String.trim_trailing("\n")
-      |> String.split("\n")
-
-    case lines do
-      [header | data] -> csv_rows(split_csv_line(header), Enum.map(data, &split_csv_line/1))
-      [] -> {:error, :ragged_csv}
+    case Bier.Csv.parse(raw) do
+      {:ok, [header | data]} -> csv_rows(header, data)
+      {:ok, []} -> {:error, :invalid_json}
+      {:error, :invalid_csv} = error -> error
     end
   end
 
@@ -878,10 +965,10 @@ defmodule Bier.Mutation do
     |> Map.new(fn {c, v} -> {c, csv_value(v)} end)
   end
 
+  # `csvToJson`: the field `NULL` is a null. It is compared after the field is
+  # read, so a quoted `"NULL"` is one too.
   defp csv_value("NULL"), do: nil
   defp csv_value(v), do: v
-
-  defp split_csv_line(line), do: line |> String.split(",") |> Enum.map(&String.trim/1)
 
   # An EMPTY body is not an empty object: `getPayload` runs the raw bytes through
   # `JSON.decode`, and `maybe (Left "Empty or invalid json") Right $ JSON.decode
@@ -969,11 +1056,23 @@ defmodule Bier.Mutation do
 
   # INSERT from a JSON payload. Values flow through one bound `jsonb` parameter
   # expanded per-row, so text like `"{1,2,3}"` coerces to typed columns.
-  defp insert_sql(relation, [], _rows, _plan, _pref) do
-    {"INSERT INTO #{qrel(relation)} DEFAULT VALUES RETURNING *", []}
+  #
+  # With no columns to extract there is no select list, and each element of the
+  # payload still becomes one row, of defaults — `fromJsonBodyF` reads them from
+  # `json_array_elements` for exactly this (`QueryBuilder.hs`). So `{}` is one
+  # row, `[{}, {}]` two and `[]` none, where `DEFAULT VALUES` was always one. A
+  # conflict can only be skipped, there being no column to update it with.
+  defp insert_sql(relation, [], rows, plan, pref, returning) do
+    conflict = on_conflict(relation, [], plan, if(pref.resolution, do: :ignore))
+
+    sql =
+      "INSERT INTO #{qrel(relation)} " <>
+        "SELECT FROM jsonb_array_elements($1::text::jsonb) AS _e#{conflict} " <> returning
+
+    {sql, [Bier.json_library().encode!(rows)]}
   end
 
-  defp insert_sql(relation, columns, rows, plan, pref) do
+  defp insert_sql(relation, columns, rows, plan, pref, returning) do
     cols = Enum.map_join(columns, ", ", &q/1)
     select_exprs = row_select_exprs(columns, relation, pref.missing)
 
@@ -984,13 +1083,13 @@ defmodule Bier.Mutation do
 
     sql =
       "INSERT INTO #{qrel(relation)} (#{cols}) " <>
-        "SELECT #{select_exprs} FROM #{source}#{conflict} RETURNING *"
+        "SELECT #{select_exprs} FROM #{source}#{conflict} " <> returning
 
     {sql, [payload]}
   end
 
   # PUT / multi-row keyed upsert from a JSON payload.
-  defp upsert_sql(relation, columns, rows, pk, pref) do
+  defp upsert_sql(relation, columns, rows, pk, pref, returning) do
     cols = Enum.map_join(columns, ", ", &q/1)
     select_exprs = row_select_exprs(columns, relation, pref.missing)
     payload = Bier.json_library().encode!(rows)
@@ -1001,7 +1100,7 @@ defmodule Bier.Mutation do
     sql =
       "INSERT INTO #{qrel(relation)} (#{cols}) " <>
         "SELECT #{select_exprs} FROM jsonb_array_elements($1::text::jsonb) AS _e " <>
-        "ON CONFLICT (#{target}) DO UPDATE SET #{updates} RETURNING *"
+        "ON CONFLICT (#{target}) DO UPDATE SET #{updates} " <> returning
 
     {sql, [payload]}
   end
@@ -1173,12 +1272,10 @@ defmodule Bier.Mutation do
 
   # A column type validated for use in a `::cast`. Types come from introspection
   # (`format_type(atttypid, atttypmod)`), so they are trusted (never
-  # user-supplied), but we still constrain the charset defensively. Unlike
-  # `QueryExecutor.apply_cast/2` — which guards the *user-controlled*
-  # `?select=col::type` cast (case 1805), so it admits no `"` and parentheses
-  # only as a digit list — introspected types legitimately carry quoted names,
-  # so those characters are allowed here. Never pass a request's text through
-  # this.
+  # user-supplied), and still checked for shape by `QueryExecutor.quote_type/1`
+  # — the same check a filter's cast goes through, so a type a column can be
+  # filtered on is one it can be written to. Never pass a request's text
+  # through this.
   #
   # The cast is to the type WITHOUT its modifier
   # (`QueryExecutor.unmodified_type/1`). `(_e ->> 'code')::character varying(3)`
@@ -1186,15 +1283,7 @@ defmodule Bier.Mutation do
   # `{"code": "abcdef"}` was stored as `abc` with a 201. Cast to the bare type,
   # the value reaches the column through an assignment, which enforces the
   # modifier and raises 22001 — as PostgREST's `json_to_recordset` does.
-  defp type_cast(type) do
-    bare = QueryExecutor.unmodified_type(type)
-
-    if Regex.match?(~r/^[A-Za-z0-9_ \[\]\".,()]+$/, bare) do
-      bare
-    else
-      throw({:bad_request, :bad_cast})
-    end
-  end
+  defp type_cast(type), do: type |> QueryExecutor.unmodified_type() |> QueryExecutor.quote_type()
 
   defp qrel(relation), do: QueryExecutor.qrel(relation)
   defp q(ident), do: QueryExecutor.quote_ident(ident)
