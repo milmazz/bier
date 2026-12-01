@@ -25,6 +25,7 @@ defmodule Bier.RouterBuilder do
         use Plug.Router
 
         alias Bier.Plugs.ActionController
+        alias Bier.Plugs.Cors
 
         plug(:match)
 
@@ -33,13 +34,19 @@ defmodule Bier.RouterBuilder do
         # instance config from the registry.
         plug(:assign_instance)
 
-        plug(Bier.Plugs.Cors)
+        plug(Cors)
 
         plug(Bier.Plugs.Vary)
 
         plug(Bier.Plugs.Warning)
 
         plug(Bier.Plugs.Observability)
+
+        # A CORS preflight the CORS plug accepted is answered by the server, not
+        # by whatever its path resolves to. Here rather than in that plug so the
+        # answer passes the observability middleware first: it is logged, and it
+        # carries the `Server` header, like any other response.
+        plug(:answer_preflight)
 
         plug(Bier.Plugs.ReadBody)
 
@@ -48,6 +55,8 @@ defmodule Bier.RouterBuilder do
         defp assign_instance(conn, _opts) do
           Plug.Conn.assign(conn, :supervisor_name, unquote(supervisor_name))
         end
+
+        defp answer_preflight(conn, _opts), do: Cors.answer_preflight(conn)
 
         match _ do
           ActionController.call(var!(conn), ActionController.init([]))
