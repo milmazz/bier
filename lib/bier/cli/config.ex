@@ -781,7 +781,7 @@ defmodule Bier.CLI.Config do
   def connection_opts(resolved, env) do
     from_env =
       [
-        hostname: env["PGHOST"],
+        hostname: tcp_host(env["PGHOST"]),
         port: env_int(env["PGPORT"]),
         database: env["PGDATABASE"],
         username: env["PGUSER"],
@@ -789,12 +789,22 @@ defmodule Bier.CLI.Config do
       ]
       |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
 
+    # The last resort is what an embedded instance would use: the application
+    # environment (`config :bier, hostname: …`), then `localhost`/`5432`.
+    # Writing the literals here made the standalone server ignore it.
     from_env
     |> Keyword.merge(db_uri_opts(resolved["db-uri"]))
-    |> Keyword.put_new(:hostname, "localhost")
-    |> Keyword.put_new(:port, 5432)
+    |> Keyword.put_new(:hostname, Application.get_env(:bier, :hostname, "localhost"))
+    |> Keyword.put_new(:port, Application.get_env(:bier, :port, 5432))
     |> put_default_database()
   end
+
+  # To libpq a `PGHOST` that starts with a slash is a Unix-socket directory,
+  # not a host. Bier has no option for one, and handing it on as `hostname:`
+  # would make it a TCP host name to resolve; it is left out, as it was before
+  # the pool read `PG*` at all.
+  defp tcp_host("/" <> _socket_dir), do: nil
+  defp tcp_host(host), do: host
 
   defp put_default_database(opts) do
     case {opts[:database], opts[:username]} do

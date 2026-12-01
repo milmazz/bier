@@ -456,7 +456,7 @@ a resume cursor; `data:` is one JSON object per row-level change:
 
 ```
 event: orders
-id: 0/1A2B3C40.2@1
+id: 0/1A2B3C40.2@7412345678901234567:1
 data: {"type":"UPDATE","schema":"api","table":"orders",
        "commit_at":"2026-08-24T03:11:30.972793Z",
        "row":{"id":3,"name":"grace","payload":{"answer":42},"tags":"{a,b}"},
@@ -536,23 +536,27 @@ table you also exclude from `UPDATE`/`DELETE` in the publication (e.g.
 ### Resume and reset
 
 Every frame's `id:` is a cursor — `<commit LSN>.<sequence within that
-transaction>@<timeline>`, for example `1A/2B3C40.2@1`. LSNs are global and
+transaction>@<cluster>:<timeline>`, for example
+`1A/2B3C40.2@7412345678901234567:1`. LSNs are global and
 monotonically increasing, so **one cursor covers every subscribed table on
 the connection**, exactly like SSE's own single `Last-Event-ID`. Treat it as
 opaque: store it and send it back, nothing else.
 
-The timeline is the PostgreSQL server's own (`IDENTIFY_SYSTEM`), which
-PostgreSQL increments whenever a standby is promoted or a point-in-time
-recovery ends. Those are the occasions on which a server issues, for
-different changes, LSNs that clients may already hold: a standby that was
-behind when it took over starts again from where *it* was. A position alone
-cannot tell the two histories apart; the timeline can, so a cursor from
-another timeline is answered with `bier:reset` (`stream_restarted`) whatever
-its position. Two things follow from the timeline being the server's and not
-Bier's: a cursor stays valid across Bier nodes attached to the same
-database, and a cursor without the suffix is still accepted — it is what
-releases up to v0.4.0 issued, and what this one issues if the server does
-not report a timeline. Such a cursor resumes by position alone, as it always
+The cluster and the timeline are the PostgreSQL server's own
+(`IDENTIFY_SYSTEM`). The timeline is what PostgreSQL increments whenever a
+standby is promoted or a point-in-time recovery ends. Those are the occasions
+on which a server issues, for different changes, LSNs that clients may
+already hold: a standby that was behind when it took over starts again from
+where *it* was. The cluster is its system identifier, fixed when the cluster
+is initialised: a different cluster — a blue/green cutover, a `pg_upgrade`, a
+restored dump — begins again at timeline 1, and its LSNs mean something else
+entirely. A position alone cannot tell such histories apart; the pair can, so
+a cursor from another cluster or timeline is answered with `bier:reset`
+(`stream_restarted`) whatever its position. Two things follow from both being
+the server's and not Bier's: a cursor stays valid across Bier nodes attached
+to the same database, and a cursor without the suffix is still accepted — it
+is what releases up to v0.4.0 issued, and what this one issues if the server
+does not report them. Such a cursor resumes by position alone, as it always
 did, without that check.
 
 Reconnecting with `Last-Event-ID` (which `EventSource` sends automatically
@@ -711,17 +715,14 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
   only ever receives `NOTIFY "Orders", '…'` or `pg_notify('Orders', '…')`.
 * **A multi-table subscription resets as a whole** when any one of its
   tables loses history (see [Resume and reset](#resume-and-reset) above).
-* **The timeline in a cursor tells two histories apart only where PostgreSQL
-  changes it** — on a promotion, and at the end of a point-in-time recovery.
-  A database rebuilt some other way that comes back on the same timeline
-  number (restored from a dump, upgraded with `pg_upgrade`, a copied data
-  directory started without recovery) is not told apart, and a cursor from
-  before it is then judged by its position alone. So is a cursor that
-  carries no timeline. And a node running v0.4.0 or earlier does not
-  recognize the `@<timeline>` suffix at all: it treats such a cursor like
-  any other it cannot parse and starts at the live head, with no reset, so
-  finish upgrading every node before clients that hold new cursors can
-  reach an old one.
+* **A cursor names the cluster and the timeline it was issued on, and
+  nothing finer.** A copied data directory started without recovery keeps
+  both, so a cursor from before the copy is judged by its position alone. So
+  is a cursor that carries no suffix. And a node running v0.4.0 or earlier
+  does not recognize the suffix at all: it treats such a cursor like any
+  other it cannot parse and starts at the live head, with no reset, so finish
+  upgrading every node before clients that hold new cursors can reach an old
+  one.
 * **Connections that stop reading are disconnected** once more than
   `events_max_tx_events` + 1,000 messages (11,000 at the defaults) back up
   in their mailbox — bounded memory by construction; reconnecting with the

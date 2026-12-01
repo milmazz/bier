@@ -99,8 +99,8 @@ defmodule Bier.Wal.Consumer do
        stream_started_at: nil,
        stream_backoff: nil,
        retry_timer: nil,
-       # The timeline of the server this connection reached, asked for on
-       # every connect — see `handle_connect/1`.
+       # The system identifier and timeline of the server this connection
+       # reached, asked for on every connect — see `handle_connect/1`.
        epoch: nil,
        confirmed: 0
      }}
@@ -131,7 +131,7 @@ defmodule Bier.Wal.Consumer do
     {:query, "IDENTIFY_SYSTEM", %{state | slot_backoff: nil, tx: nil, epoch: nil}}
   end
 
-  # With the timeline known (or not: see `timeline/1`), go on to the slot.
+  # With the epoch known (or not: see `epoch/1`), go on to the slot.
   #
   # A stream that just failed is not restarted at once (see
   # `handle_disconnect/1`): the slot is created when the delay is over.
@@ -154,14 +154,28 @@ defmodule Bier.Wal.Consumer do
   # server or proxy that answers differently — leaves the timeline unknown,
   # which costs the cursor its epoch and nothing more: resume then works as
   # it did before cursors carried one.
-  defp timeline(%Postgrex.Result{rows: [[_systemid, timeline | _rest]]}) do
-    case Integer.parse(to_string(timeline)) do
-      {timeline, ""} when timeline > 0 -> timeline
-      _other -> nil
+  #
+  # The epoch is the system identifier AND the timeline. The timeline alone
+  # tells a promoted standby from its old primary, but every cluster starts at
+  # timeline 1: after a cutover to another cluster (blue/green, `pg_upgrade`, a
+  # restored dump) a cursor from the old one would name the "same" timeline and
+  # be resumed from the middle of an unrelated history.
+  defp epoch(%Postgrex.Result{rows: [[system_id, timeline | _rest]]}) do
+    case {positive(system_id), positive(timeline)} do
+      {nil, timeline} -> timeline
+      {_system_id, nil} -> nil
+      {system_id, timeline} -> {system_id, timeline}
     end
   end
 
-  defp timeline(_result), do: nil
+  defp epoch(_result), do: nil
+
+  defp positive(text) do
+    case Integer.parse(to_string(text)) do
+      {number, ""} when number > 0 -> number
+      _other -> nil
+    end
+  end
 
   # The same discard, at the moment the connection is lost. `handle_connect/1`
   # only runs after a SUCCESSFUL reconnect: through a database outage
@@ -251,7 +265,7 @@ defmodule Bier.Wal.Consumer do
         [%Postgrex.Result{columns: ["systemid", "timeline" | _columns]} = result],
         state
       ),
-      do: identified(%{state | epoch: timeline(result)})
+      do: identified(%{state | epoch: epoch(result)})
 
   def handle_result(results, state) when is_list(results) do
     # The slot now exists, so this is a real restart rather than another

@@ -196,6 +196,9 @@ defmodule Bier.Config do
          :ok <- validate_events_path(Keyword.get(conf, :events_path, "events")),
          :ok <- validate_events_publication(conf[:events_publication]),
          {:ok, conf} <- decode_jwt_secret(conf),
+         # Again on the secret as it will be used: `jwt-secret-is-base64` over a
+         # PEM key is the same key.
+         :ok <- validate_jwt_secret_not_pem(conf[:jwt_secret]),
          {:ok, conf} <- parse_jwt_role_claim_key(conf) do
       {:ok, struct!(__MODULE__, build_jwt_keys(conf))}
     end
@@ -308,7 +311,8 @@ defmodule Bier.Config do
   def validate_jwt_secret_not_pem(nil), do: :ok
 
   def validate_jwt_secret_not_pem(secret) when is_binary(secret) do
-    if secret |> String.trim_leading() |> String.starts_with?("-----BEGIN") do
+    if secret |> String.trim_leading() |> String.starts_with?("-----BEGIN") or
+         der_public_key?(secret) do
       {:error,
        "The JWT secret is a PEM-encoded key, which is not supported: it would be used as a " <>
          "shared HMAC secret. Convert the key to a JWK (a JSON object with \"kty\") or a " <>
@@ -316,6 +320,29 @@ defmodule Bier.Config do
     else
       :ok
     end
+  end
+
+  # The same key without its PEM armor: the base64 of a DER public key or
+  # certificate, which is how some identity providers hand a realm's key out
+  # (`MIIBIjANBgkq…`). Text that base64-decodes to a well-formed
+  # SubjectPublicKeyInfo, RSAPublicKey or X.509 certificate is not a shared
+  # secret anyone chose.
+  defp der_public_key?(secret) do
+    case secret |> String.replace(~r/\s/, "") |> Base.decode64() do
+      {:ok, der} ->
+        Enum.any?([:SubjectPublicKeyInfo, :RSAPublicKey, :Certificate], &der?(&1, der))
+
+      :error ->
+        false
+    end
+  end
+
+  defp der?(type, der) do
+    is_tuple(:public_key.der_decode(type, der))
+  rescue
+    _error -> false
+  catch
+    _kind, _reason -> false
   end
 
   @doc """

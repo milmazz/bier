@@ -8,10 +8,17 @@ defmodule Bier.Wal.Cursor do
   A position alone does not say which history it belongs to. After a failover
   to a standby that was behind, or a point-in-time restore, the server issues
   the same LSNs again for different changes. So the rendered cursor also
-  names the **epoch** it was issued in — the server's timeline ID, which
-  PostgreSQL increments on exactly those occasions — as a suffix: `X/Y.N@T`.
-  The epoch is not part of `t()`: within one stream every cursor shares it,
-  and ordering is by position alone. `Bier.Wal.Buffer` compares it on resume.
+  names the **epoch** it was issued in, as a suffix: `X/Y.N@S:T`. `T` is the
+  server's timeline ID, which PostgreSQL increments on exactly those
+  occasions. `S` is the cluster's system identifier, fixed when the cluster is
+  initialised: a different cluster — a blue/green cutover, a `pg_upgrade`, a
+  restored dump — starts again at timeline 1, and without `S` its positions
+  would pass for the old cluster's. Both come from `IDENTIFY_SYSTEM`. The
+  epoch is not part of `t()`: within one stream every cursor shares it, and
+  ordering is by position alone. `Bier.Wal.Buffer` compares it on resume.
+
+  A server that reports no usable system identifier yields an epoch of the
+  timeline alone, rendered `X/Y.N@T`.
 
   A cursor without the suffix is still a cursor: it is what every release up
   to v0.4.0 issued, and what this one issues when the timeline is not known.
@@ -19,7 +26,7 @@ defmodule Bier.Wal.Cursor do
   """
 
   @type t :: {{non_neg_integer(), non_neg_integer()}, non_neg_integer()}
-  @type epoch :: pos_integer() | nil
+  @type epoch :: {system_id :: pos_integer(), timeline :: pos_integer()} | pos_integer() | nil
 
   @spec encode(t(), epoch()) :: String.t()
   def encode(cursor, epoch \\ nil)
@@ -32,6 +39,12 @@ defmodule Bier.Wal.Cursor do
   def encode(cursor, epoch) when is_integer(epoch) and epoch > 0,
     do: encode(cursor, nil) <> "@" <> Integer.to_string(epoch)
 
+  def encode(cursor, {system_id, timeline})
+      when is_integer(system_id) and system_id > 0 and is_integer(timeline) and timeline > 0,
+      do:
+        encode(cursor, nil) <>
+          "@" <> Integer.to_string(system_id) <> ":" <> Integer.to_string(timeline)
+
   # A real LSN is two 32-bit halves and a transaction cannot hold more
   # events than `events_max_tx_events`, so anything larger was never a
   # cursor this server issued. `Last-Event-ID` is attacker-controlled: cap
@@ -39,6 +52,7 @@ defmodule Bier.Wal.Cursor do
   # sight instead of being turned into a bignum first. A rejected cursor is
   # not an error to the client — the stream just starts at the live head.
   @max_lsn_half 0xFFFF_FFFF
+  @max_system_id 0xFFFF_FFFF_FFFF_FFFF
   @max_encoded_bytes 64
 
   @doc "The position of a rendered cursor, whether or not it names an epoch."
@@ -62,18 +76,36 @@ defmodule Bier.Wal.Cursor do
         with {:ok, cursor} <- parse_position(position), do: {:ok, cursor, nil}
 
       [position, epoch] ->
-        # A timeline ID is an unsigned 32-bit number, and never zero.
         with {:ok, cursor} <- parse_position(position),
-             {epoch, ""} when epoch > 0 and epoch <= @max_lsn_half <- safe_int(epoch) do
+             {:ok, epoch} <- parse_epoch(String.split(epoch, ":")) do
           {:ok, cursor, epoch}
-        else
-          _ -> :error
         end
 
       _ ->
         :error
     end
   end
+
+  # A timeline ID is an unsigned 32-bit number, and never zero; a system
+  # identifier an unsigned 64-bit one.
+  defp parse_epoch([timeline]) do
+    case safe_int(timeline) do
+      {timeline, ""} when timeline > 0 and timeline <= @max_lsn_half -> {:ok, timeline}
+      _ -> :error
+    end
+  end
+
+  defp parse_epoch([system_id, timeline]) do
+    with {system_id, ""} when system_id > 0 and system_id <= @max_system_id <-
+           safe_int(system_id),
+         {:ok, timeline} <- parse_epoch([timeline]) do
+      {:ok, {system_id, timeline}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_epoch(_parts), do: :error
 
   defp parse_position(string) do
     with [lsn, seq] <- String.split(string, "."),

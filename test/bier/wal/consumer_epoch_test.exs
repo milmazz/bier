@@ -39,7 +39,7 @@ defmodule Bier.Wal.ConsumerEpochTest do
 
     assert {:query, sql, identified} = Consumer.handle_result(identified("3"), connected)
     assert sql =~ "CREATE_REPLICATION_SLOT"
-    assert identified.epoch == 3
+    assert identified.epoch == {7_412_345_678_901_234_567, 3}
   end
 
   test "the new generation is started on that timeline", %{name: name, state: state} do
@@ -47,7 +47,7 @@ defmodule Bier.Wal.ConsumerEpochTest do
     {:query, _sql, identified} = Consumer.handle_result(identified("3"), connected)
 
     assert {:stream, _sql, [], _state} = Consumer.handle_result([%Postgrex.Result{}], identified)
-    assert Buffer.epoch(name) == 3
+    assert Buffer.epoch(name) == {7_412_345_678_901_234_567, 3}
   end
 
   test "a reconnect forgets the previous connection's timeline", %{state: state} do

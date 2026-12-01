@@ -303,7 +303,7 @@ defmodule Bier.Wal.EventsHttpTest do
     assert frame =~ "event: orders\n"
     # `<LSN>.<sequence>@<timeline>` — the timeline suffix is #185's cursor
     # epoch (`Bier.Wal.CursorEpochHttpTest`).
-    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0@\d+\n/
+    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0@\d+:\d+\n/
     data = decode_frame(frame)
     assert data["type"] == "INSERT"
     assert data["schema"] == @schema and data["table"] == "orders"

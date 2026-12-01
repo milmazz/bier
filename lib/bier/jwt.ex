@@ -219,10 +219,22 @@ defmodule Bier.JWT do
   # public JWK (algorithm confusion) finds no candidate at all. The token's
   # `alg` is also the whole allowlist handed to `:jose` for the attempt.
   defp verify_signature(token, alg, %Keys{} = keys) do
-    if keys |> Keys.for_alg(alg) |> Enum.any?(&verifies?(&1, alg, token)) do
+    if keys |> Keys.for_alg(alg, header_kid(token)) |> Enum.any?(&verifies?(&1, alg, token)) do
       :ok
     else
       {:error, :jwt_invalid}
+    end
+  end
+
+  # The `kid` the token's header names, if it names one. The header has already
+  # been parsed once on the way here; anything unexpected is simply no `kid`.
+  defp header_kid(token) do
+    with [header_b64 | _] <- String.split(token, ".", parts: 2),
+         {:ok, raw} <- Base.url_decode64(header_b64, padding: false),
+         {:ok, %{"kid" => kid}} when is_binary(kid) <- Bier.json_library().decode(raw) do
+      kid
+    else
+      _ -> nil
     end
   end
 

@@ -122,7 +122,7 @@ defmodule Bier.Wal.LargeTransactionTest do
 
       insert_in_one_transaction(ctx.db, 1..@rows)
 
-      [first_id | _] = sock |> SSETestClient.recv_until(~r/^id: \S+\.0@\d+$/m) |> ids()
+      [first_id | _] = sock |> SSETestClient.recv_until(~r/^id: \S+\.0@\d+:\d+$/m) |> ids()
       # The cursors below are written by hand as `<lsn>.<n>`, without the
       # timeline a real `id:` ends in: a cursor that names none resumes by
       # position alone (`Bier.Wal.CursorEpochHttpTest`).

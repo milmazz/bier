@@ -18,8 +18,9 @@ defmodule Bier.JWT.Keys do
     * anything else is the **text of an HMAC secret**.
 
   A JSON object carrying `keys` or `kty` is therefore never an HMAC secret,
-  whatever is wrong with it: such a document is usually public, and reading its
-  text as a shared secret would let anyone who has seen it mint tokens.
+  whatever is wrong with it — a `keys` that is not a list included: such a
+  document is usually public, and reading its text as a shared secret would
+  let anyone who has seen it mint tokens.
 
   ## Each key verifies only its own type's algorithms
 
@@ -30,6 +31,17 @@ defmodule Bier.JWT.Keys do
   what keeps a public key from ever being used as an HMAC key (algorithm
   confusion): a set holding both an RSA key and an `oct` key accepts HS256, but
   only against the `oct` key.
+
+  A JWK's own members narrow that further, as `canDecodeJws` has them do
+  (`jwkUse jwk /= Just Enc && keyIdCompatible … && algCompatible …`):
+
+    * a key marked `"use": "enc"` verifies nothing — it is an encryption key,
+      and whoever holds a shared one must not be able to mint tokens with it;
+    * a key that names an `"alg"` verifies that algorithm only;
+    * a key that names a `"kid"` is not tried for a token whose header names a
+      different one. (jose-jwt goes one step further and refuses a token with
+      a `kid` against a key with none. That would refuse every such token
+      under a plain-text secret, so a key without a `kid` is still tried.)
 
   Treat the struct as opaque. `inspect/1` prints none of it: an HMAC key *is*
   the secret.
@@ -47,8 +59,8 @@ defmodule Bier.JWT.Keys do
   @derive {Inspect, only: []}
   defstruct entries: []
 
-  @typedoc "A key and the `alg` values it may verify."
-  @type entry :: {JOSE.JWK.t(), [String.t()]}
+  @typedoc "A key, the `alg` values it may verify, and its `kid` if it names one."
+  @type entry :: {JOSE.JWK.t(), [String.t()], String.t() | nil}
 
   @type t :: %__MODULE__{entries: [entry()]}
 
@@ -62,28 +74,34 @@ defmodule Bier.JWT.Keys do
     entries =
       case Bier.json_library().decode(secret) do
         {:ok, %{"keys" => keys}} when is_list(keys) -> Enum.flat_map(keys, &jwk_entry/1)
+        {:ok, %{"keys" => _not_a_list}} -> []
         {:ok, %{"kty" => _kty} = jwk} -> jwk_entry(jwk)
-        _other -> [{JOSE.JWK.from_oct(secret), @hmac_algs}]
+        _other -> [{JOSE.JWK.from_oct(secret), @hmac_algs, nil}]
       end
 
     %__MODULE__{entries: entries}
   end
 
   @doc """
-  The keys that may verify a token whose header names `alg`, in the order the
-  secret listed them.
+  The keys that may verify a token whose header names `alg` and, when it names
+  one, `kid` — in the order the secret listed them.
   """
-  @spec for_alg(t(), String.t()) :: [JOSE.JWK.t()]
-  def for_alg(%__MODULE__{entries: entries}, alg) do
-    for {jwk, algs} <- entries, alg in algs, do: jwk
+  @spec for_alg(t(), String.t(), String.t() | nil) :: [JOSE.JWK.t()]
+  def for_alg(%__MODULE__{entries: entries}, alg, kid \\ nil) do
+    for {jwk, algs, key_id} <- entries,
+        alg in algs,
+        kid == nil or key_id == nil or kid == key_id,
+        do: jwk
   end
 
   # A key `:jose` cannot read (a missing member, an unknown curve) verifies
   # nothing, as it did when the secret was parsed on every request and the
   # failure surfaced as an unverifiable token.
+  defp jwk_entry(%{"use" => "enc"}), do: []
+
   defp jwk_entry(%{"kty" => kty} = jwk) do
     case @algs_by_kty do
-      %{^kty => algs} -> [{JOSE.JWK.from_map(jwk), algs}]
+      %{^kty => algs} -> [{JOSE.JWK.from_map(jwk), own_algs(jwk, algs), key_id(jwk)}]
       _unknown_kty -> []
     end
   rescue
@@ -91,4 +109,11 @@ defmodule Bier.JWT.Keys do
   end
 
   defp jwk_entry(_not_a_jwk), do: []
+
+  # A key pinned to an algorithm verifies that one, if its type can at all.
+  defp own_algs(%{"alg" => alg}, algs) when is_binary(alg), do: Enum.filter(algs, &(&1 == alg))
+  defp own_algs(_jwk, algs), do: algs
+
+  defp key_id(%{"kid" => kid}) when is_binary(kid), do: kid
+  defp key_id(_jwk), do: nil
 end

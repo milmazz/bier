@@ -577,12 +577,26 @@ defmodule Bier.Events do
   # exact same check).
   defp loop(conn, config, sub, delivered, start, metadata) do
     receive do
+      # Only what THIS subscription asked for is written. The connection process
+      # can serve one subscription after another (`release/1`), and a broadcast
+      # that was already on its way when the previous one unregistered may still
+      # be in the mailbox when the next one starts reading it: an event for a
+      # channel or table this subscriber never named is dropped, not delivered
+      # to whoever holds the socket now.
       {:bier_event, channel, payload} ->
-        deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload})
+        if channel in metadata.channels do
+          deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload})
+        else
+          loop(conn, config, sub, delivered, start, metadata)
+        end
 
       {:bier_wal_event, table_key, cursor, event} ->
-        wal_event = {table_key, cursor, event}
-        deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event)
+        if is_map_key(sub.columns, table_key) do
+          wal_event = {table_key, cursor, event}
+          deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event)
+        else
+          loop(conn, config, sub, delivered, start, metadata)
+        end
 
       {:bier_wal_reset, reset_reason} ->
         deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason)

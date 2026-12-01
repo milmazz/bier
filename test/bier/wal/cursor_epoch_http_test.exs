@@ -82,11 +82,17 @@ defmodule Bier.Wal.CursorEpochHttpTest do
     raw
   end
 
-  test "an event's id names the timeline the server is on", %{db: db, id: id} do
-    %{rows: [[timeline]]} =
-      Postgrex.query!(db, "SELECT timeline_id FROM pg_control_checkpoint()", [])
+  test "an event's id names the cluster and the timeline the server is on", %{db: db, id: id} do
+    %{rows: [[system_id, timeline]]} =
+      Postgrex.query!(
+        db,
+        "SELECT (SELECT system_identifier::text FROM pg_control_system()), " <>
+          "(SELECT timeline_id FROM pg_control_checkpoint())",
+        []
+      )
 
-    assert [_all, issued_on] = Regex.run(~r|^[0-9A-F]+/[0-9A-F]+\.0@(\d+)$|, id)
+    assert [_all, cluster, issued_on] = Regex.run(~r|^[0-9A-F]+/[0-9A-F]+\.0@(\d+):(\d+)$|, id)
+    assert cluster == system_id
     assert String.to_integer(issued_on) == timeline
   end
 
@@ -98,8 +104,23 @@ defmodule Bier.Wal.CursorEpochHttpTest do
   end
 
   test "a cursor from another timeline is answered with a reset", %{port: port, id: id} do
-    [position, timeline] = String.split(id, "@")
-    elsewhere = position <> "@" <> Integer.to_string(String.to_integer(timeline) + 1)
+    [position, epoch] = String.split(id, "@")
+    [cluster, timeline] = String.split(epoch, ":")
+    elsewhere = "#{position}@#{cluster}:#{String.to_integer(timeline) + 1}"
+
+    raw = resume(port, elsewhere, ~r/bier:reset\ndata: [^\n]+\n/)
+
+    assert raw =~ ~s(event: bier:reset\ndata: {"reason":"stream_restarted"})
+    refute raw =~ ~s("note":"second")
+  end
+
+  test "a cursor from another cluster on the same timeline is answered with a reset too",
+       %{port: port, id: id} do
+    # What a cutover to a different cluster looks like: every cluster starts
+    # at timeline 1, so only the system identifier tells them apart.
+    [position, epoch] = String.split(id, "@")
+    [cluster, timeline] = String.split(epoch, ":")
+    elsewhere = "#{position}@#{String.to_integer(cluster) + 1}:#{timeline}"
 
     raw = resume(port, elsewhere, ~r/bier:reset\ndata: [^\n]+\n/)
 

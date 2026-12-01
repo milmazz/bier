@@ -98,7 +98,9 @@ defmodule Bier.Auth do
   end
 
   defp decode(token, config) do
-    decode_fun = fn -> JWT.decode_and_verify(token, config.jwt_secret) end
+    # The keys parsed once at boot (`Bier.Config`); the secret's text only for a
+    # configuration built without them.
+    decode_fun = fn -> JWT.decode_and_verify(token, config.jwt_keys || config.jwt_secret) end
 
     if Bier.JwtCache.enabled?(config) do
       Bier.JwtCache.fetch(config.name, token, decode_fun)

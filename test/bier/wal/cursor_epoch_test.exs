@@ -28,6 +28,40 @@ defmodule Bier.Wal.CursorEpochTest do
     assert Cursor.encode(@cursor) == "1A/2B3C40.2"
   end
 
+  test "a cursor is rendered with the cluster and the timeline it was issued on" do
+    assert Cursor.encode(@cursor, {7_412_345_678_901_234_567, 3}) ==
+             "1A/2B3C40.2@7412345678901234567:3"
+  end
+
+  test "the cluster and the timeline are read back" do
+    assert Cursor.parse_with_epoch("1A/2B3C40.2@7412345678901234567:3") ==
+             {:ok, @cursor, {7_412_345_678_901_234_567, 3}}
+
+    assert Cursor.parse("1A/2B3C40.2@7412345678901234567:3") == {:ok, @cursor}
+
+    # The longest cursor there can be still fits.
+    longest = "FFFFFFFF/FFFFFFFF.4294967295@18446744073709551615:4294967295"
+
+    assert {:ok, _cursor, {18_446_744_073_709_551_615, 4_294_967_295}} =
+             Cursor.parse_with_epoch(longest)
+  end
+
+  test "a malformed cluster identifier is not a cursor" do
+    for bad <- [
+          "1A/2B3C40.2@:3",
+          "1A/2B3C40.2@7:",
+          "1A/2B3C40.2@0:3",
+          "1A/2B3C40.2@7:0",
+          "1A/2B3C40.2@-7:3",
+          "1A/2B3C40.2@7:3:1",
+          "1A/2B3C40.2@18446744073709551616:3",
+          "1A/2B3C40.2@7:4294967296",
+          "1A/2B3C40.2@7x:3"
+        ] do
+      assert Cursor.parse_with_epoch(bad) == :error, "expected #{inspect(bad)} to be rejected"
+    end
+  end
+
   test "the timeline is read back" do
     assert Cursor.parse_with_epoch("1A/2B3C40.2@3") == {:ok, @cursor, 3}
     assert Cursor.parse_with_epoch("1A/2B3C40.2@4294967295") == {:ok, @cursor, 0xFFFF_FFFF}
