@@ -702,6 +702,13 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
 * **Table names containing a literal `.` must be written schema-qualified**
   — the qualifier is split off at the first dot only, so the bare form is
   unaddressable.
+* **A channel or table whose name contains a comma cannot be requested** —
+  `channel=` and `table=` are comma-separated lists, and there is no way to
+  escape one.
+* **Channel names are case-sensitive, and listened to exactly as written in
+  `events_channels`.** PostgreSQL folds an unquoted name to lower case, so
+  `NOTIFY Orders, '…'` is delivered on `orders`: an entry spelled `"Orders"`
+  only ever receives `NOTIFY "Orders", '…'` or `pg_notify('Orders', '…')`.
 * **A multi-table subscription resets as a whole** when any one of its
   tables loses history (see [Resume and reset](#resume-and-reset) above).
 * **The timeline in a cursor tells two histories apart only where PostgreSQL
