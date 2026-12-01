@@ -81,6 +81,13 @@ defmodule Bier.Config do
           events_max_tx_events: pos_integer()
         }
 
+  # The struct is the supervisor's registered value, every child's start
+  # argument and several GenServers' state, so OTP inspects it into the log
+  # whenever one of them fails to start or crashes — a port already in use at
+  # boot is enough. Nothing that prints it may print the secrets.
+  # `app_settings` is on the list because `app.settings.*` is where an API's
+  # own secrets conventionally live.
+  @derive {Inspect, except: [:password, :jwt_secret, :app_settings]}
   defstruct [
     :router,
     :hostname,

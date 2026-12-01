@@ -268,4 +268,54 @@ defmodule Bier.ConfigTest do
       end
     end
   end
+
+  # The config is the supervisor's registered value, every child's start
+  # argument and several GenServers' state, so OTP prints it whenever one of
+  # them fails to start or crashes (a supervisor report's "Start Call:", a
+  # GenServer crash's "State:"). A port already in use at boot is enough.
+  describe "inspect/1 never prints the secrets" do
+    setup do
+      secret = String.duplicate("s3cr3t-jwt-", 4)
+
+      conf =
+        Bier.Config.new!(
+          [
+            password: "s3cr3t-db-password",
+            jwt_secret: secret,
+            app_settings: %{"external_api_secret" => "s3cr3t-app-setting"}
+          ],
+          Bier.schema()
+        )
+
+      %{conf: conf, secret: secret}
+    end
+
+    test "the database password, the JWT secret and app.settings.*", %{conf: conf, secret: secret} do
+      for printed <- [inspect(conf), inspect(%{conf: conf}), inspect({:via, Registry, {X, conf}})] do
+        refute printed =~ "s3cr3t-db-password"
+        refute printed =~ secret
+        refute printed =~ "s3cr3t-app-setting"
+      end
+    end
+
+    test "even with every inspect limit lifted", %{conf: conf, secret: secret} do
+      printed = inspect(conf, limit: :infinity, printable_limit: :infinity, structs: true)
+
+      refute printed =~ "s3cr3t-db-password"
+      refute printed =~ secret
+      refute printed =~ "s3cr3t-app-setting"
+    end
+
+    test "the rest of the struct is still printed, and the values are still there", %{
+      conf: conf,
+      secret: secret
+    } do
+      assert inspect(conf) =~ "Bier.Config"
+      assert inspect(conf) =~ "db_schemas"
+
+      assert conf.password == "s3cr3t-db-password"
+      assert conf.jwt_secret == secret
+      assert conf.app_settings == %{"external_api_secret" => "s3cr3t-app-setting"}
+    end
+  end
 end
