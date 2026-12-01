@@ -27,8 +27,8 @@ children = [
 | `events_path` | `"events"` | Reserved top-level path segment. Change it if you expose a relation named `events`. |
 | `events_heartbeat_interval` | `15_000` | ms of silence before a `: keepalive` comment is sent. |
 | `events_publication` | `nil` | Name of an operator-created `PUBLICATION` to stream as a WAL change feed. |
-| `events_buffer_size` | `1024` | Ring-buffer entries retained per table, for `Last-Event-ID` resume. |
-| `events_max_tx_events` | `10_000` | Per-transaction event cap before the transaction is dropped and a reset is announced. A fixed, non-configurable 64 MiB cap on a transaction's accumulated event payload applies alongside it (see [Limits](#limits)). |
+| `events_buffer_size` | `1024` | Ring-buffer entries retained per table, for `Last-Event-ID` resume. A resume cannot reach back across a transaction that put more events than this on one table (see [Limits](#limits)). |
+| `events_max_tx_events` | `10_000` | Per-transaction event cap before the transaction is dropped and a reset is announced. A fixed, non-configurable 64 MiB cap on a transaction's accumulated event payload applies alongside it. It also sets how far a subscriber may fall behind before it is disconnected: this many messages plus 1,000 (see [Limits](#limits)). |
 
 The endpoint is enabled as soon as *either* `events_channels` lists a
 channel or `events_publication` names a publication; with neither set the
@@ -149,15 +149,21 @@ pretend otherwise:
   rows, notify a key and fetch the row through the regular API
   (see the tutorial for the pattern).
 * **Ordering** follows Postgres's notification queue per connection.
-* **Slow clients buffer in their own mailbox.** Delivery to each subscriber
-  is a plain Erlang message send; if a client reads slower than events
-  arrive, the backlog piles up in that subscriber's Bandit connection
-  process mailbox, affecting only that one subscriber — the listener
-  process and every other subscriber are unaffected. For `channel=`
-  (NOTIFY) delivery this backlog is unbounded; a mailbox-size guard is
-  possible future hardening and is not currently implemented. `table=`
-  (WAL) delivery *is* guarded: a subscriber past ~1,000 queued frames is
-  disconnected and resumes by cursor — see [Limits](#limits).
+* **Slow clients are disconnected, not buffered without limit.** Delivery to
+  each subscriber is a plain Erlang message send; if a client reads slower
+  than events arrive, the backlog piles up in that subscriber's Bandit
+  connection process mailbox, affecting only that one subscriber — the
+  listener process and every other subscriber are unaffected. Once more than
+  `events_max_tx_events` + 1,000 messages (11,000 at the defaults) are
+  waiting there, the stream is ended (telemetry reason `:overloaded`). For
+  `channel=` (NOTIFY) delivery there is nothing to resume from: what was
+  queued is dropped, `EventSource` reconnects after its `retry:` delay, and
+  the subscription carries on from the live head — the same at-most-once
+  loss as any other disconnect. The mark bounds a burst as well as a slow
+  reader: that many notifications arriving faster than one connection can
+  write them (a transaction that notifies a channel tens of thousands of
+  times, say) can disconnect a client that was keeping up. `table=` (WAL)
+  delivery resumes by cursor — see [Limits](#limits).
 
 ## Telemetry
 
@@ -648,9 +654,28 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
   unaddressable.
 * **A multi-table subscription resets as a whole** when any one of its
   tables loses history (see [Resume and reset](#resume-and-reset) above).
-* **Connections that stop reading are disconnected** once ~1,000 frames
-  back up in their mailbox — bounded memory by construction; reconnecting
-  with the cursor resumes from the ring buffer.
+* **Connections that stop reading are disconnected** once more than
+  `events_max_tx_events` + 1,000 messages (11,000 at the defaults) back up
+  in their mailbox — bounded memory by construction; reconnecting with the
+  cursor resumes from the ring buffer. The mark follows
+  `events_max_tx_events` because a committed transaction is delivered in one
+  burst: a subscriber that is fully caught up holds the whole transaction
+  for a moment, so the mark has to clear the largest transaction the feed
+  delivers. Raising `events_max_tx_events` raises, with it, what one stalled
+  connection can hold.
+* **A resume cannot reach back across a transaction larger than
+  `events_buffer_size`.** Every event of a transaction carries the same
+  commit LSN, and the ring keeps the most recent `events_buffer_size` events
+  of each table. Once one transaction has put more than that many events on
+  a table, only its tail can be replayed: a client reconnecting with a
+  cursor from earlier in that transaction, or from before it, gets
+  `bier:reset` `history_evicted`. Live delivery is not affected — the whole
+  transaction reaches every connected subscriber. At the defaults (a ring
+  of 1,024 against a cap of 10,000) a transaction of 1,025 to 10,000 events
+  on one table is delivered in full and is resumable only from its last
+  1,024. Set `events_buffer_size` to at least `events_max_tx_events` if a
+  reconnect has to be able to resume across the largest transaction you
+  deliver, at the memory cost described below.
 * **`REPLICA IDENTITY` governs `old`** — see above.
 * **The ring buffer retains history for every published table**, subscribed
   or not, so its footprint is `published tables × events_buffer_size`

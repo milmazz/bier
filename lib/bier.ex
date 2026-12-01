@@ -593,7 +593,14 @@ defmodule Bier do
       events_buffer_size: [
         type: :pos_integer,
         default: env(:events_buffer_size, 1024),
-        doc: "Ring-buffer entries retained per table for `Last-Event-ID` resume."
+        doc: """
+        Ring-buffer entries retained per table for `Last-Event-ID` resume. A
+        resume cannot reach back across a transaction that put more events
+        than this on one table: only its last `events_buffer_size` events are
+        replayable, and an earlier cursor gets a `bier:reset`. Set it to at
+        least `events_max_tx_events` to resume across the largest transaction
+        the feed delivers.
+        """
       ],
       events_max_tx_events: [
         type: :pos_integer,
@@ -602,6 +609,9 @@ defmodule Bier do
         Per-transaction event cap: larger transactions are dropped from the feed
         and affected tables receive a `bier:reset` frame. A fixed, non-configurable
         64 MiB cap on a transaction's decoded column values applies alongside it.
+        A transaction is delivered to a subscriber in one burst, so this also
+        sets how many messages a subscriber may have waiting before it is
+        disconnected as too far behind: this many plus 1,000.
         """
       ]
     ]

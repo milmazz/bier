@@ -377,8 +377,11 @@ bounds the per-table `Last-Event-ID` resume window, and
 `events_max_tx_events` caps how many events a single transaction may
 contribute before it is dropped and an explicit reset is announced (a fixed,
 non-configurable 64 MiB cap on a transaction's decoded column values applies
-alongside it). See the
-[Realtime events guide](realtime_events.md#change-feed-wal).
+alongside it). The two interact: a resume cannot reach back across a
+transaction that put more than `events_buffer_size` events on one table, and
+a subscriber is disconnected as too far behind once more than
+`events_max_tx_events` + 1,000 messages are waiting for it. See the
+[Realtime events guide](realtime_events.md#limits).
 
 ### Schema-cache reload options
 

@@ -45,17 +45,29 @@ defmodule Bier.Events do
 
   # A subscriber that stops reading (a slow client, or a dead TCP peer the
   # OS hasn't noticed yet) lets WAL frames pile up in this process's own
-  # mailbox — unlike NOTIFY, which is fire-and-forget and never backs up.
-  # Past this mark the connection is closed instead of growing our heap
-  # unbounded; the client reconnects with `Last-Event-ID` and replays from
-  # `Bier.Wal.Buffer`'s ring instead.
-  @max_queue 1_000
+  # mailbox. Past a high-water mark the connection is closed instead of
+  # growing our heap unbounded; the client reconnects with `Last-Event-ID`
+  # and replays from `Bier.Wal.Buffer`'s ring instead.
+  #
+  # The mark cannot be a fixed number. `Bier.Wal.Consumer` delivers a
+  # committed transaction's events in one burst, so a subscriber that is
+  # perfectly caught up holds the whole transaction in its mailbox the moment
+  # it commits — up to `events_max_tx_events` messages, by the consumer's own
+  # cap. A mark below that cap (it used to be 1,000, against a default cap of
+  # 10,000) disconnects every subscriber of a table on any transaction
+  # between the two sizes, however fast they read. So the mark is the cap
+  # plus this much headroom for what arrives while the burst is drained.
+  @queue_slack 1_000
 
   @doc false
-  @spec queue_overloaded?() :: boolean()
-  def queue_overloaded? do
+  @spec high_water_mark(Bier.Config.t()) :: pos_integer()
+  def high_water_mark(%{events_max_tx_events: max_tx_events}), do: max_tx_events + @queue_slack
+
+  @doc false
+  @spec queue_overloaded?(non_neg_integer()) :: boolean()
+  def queue_overloaded?(mark) do
     {:message_queue_len, len} = Process.info(self(), :message_queue_len)
-    len > @max_queue
+    len > mark
   end
 
   @doc """
@@ -542,13 +554,7 @@ defmodule Bier.Events do
   defp loop(conn, config, sub, delivered, start, metadata) do
     receive do
       {:bier_event, channel, payload} ->
-        case chunk(conn, SSE.frame(channel, payload)) do
-          {:ok, conn} ->
-            loop(conn, config, sub, delivered + 1, start, metadata)
-
-          {:error, reason} ->
-            finish(conn, delivered, start, Map.put(metadata, :reason, reason))
-        end
+        deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload})
 
       {:bier_wal_event, table_key, cursor, event} ->
         wal_event = {table_key, cursor, event}
@@ -593,16 +599,36 @@ defmodule Bier.Events do
     end
   end
 
+  # A NOTIFY for a subscribed channel. The same mailbox guard as WAL delivery
+  # below: every message this process is sent counts toward one mailbox, and
+  # a `channel=` subscriber that reads slower than notifications arrive would
+  # otherwise queue them without limit. There is nothing to resume from — a
+  # notification is at-most-once by contract — so the client simply
+  # reconnects and carries on from the live head, as after any disconnect.
+  defp deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload}) do
+    if queue_overloaded?(high_water_mark(config)) do
+      finish(conn, delivered, start, Map.put(metadata, :reason, :overloaded))
+    else
+      case chunk(conn, SSE.frame(channel, payload)) do
+        {:ok, conn} ->
+          loop(conn, config, sub, delivered + 1, start, metadata)
+
+        {:error, reason} ->
+          finish(conn, delivered, start, Map.put(metadata, :reason, reason))
+      end
+    end
+  end
+
   # Split out of `loop/6`'s `{:bier_wal_event, ...}` clause to keep it
   # under credo's complexity threshold. A subscriber whose mailbox has
-  # backed up past `queue_overloaded?/0`'s high-water mark is cut loose
+  # backed up past the high-water mark (`high_water_mark/1`) is cut loose
   # here, before rendering or writing anything: the client reconnects and
   # resumes via `Last-Event-ID` instead of this process growing its heap
   # forever behind a slow (or dead) peer.
   defp deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event) do
     {table_key, cursor, event} = wal_event
 
-    if queue_overloaded?() do
+    if queue_overloaded?(high_water_mark(config)) do
       finish(conn, delivered, start, Map.put(metadata, :reason, :overloaded))
     else
       allowed = Map.fetch!(sub.columns, table_key)
