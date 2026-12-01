@@ -674,10 +674,8 @@ defmodule Bier do
         jwt_cache_children(conf) ++
         [
           # The DynamicSupervisor must start BEFORE HttpServerStarter: the latter's
-          # `handle_continue(:start_webserver, …)` starts Bandit *as a child of this
-          # DynamicSupervisor*, so it has to already be alive — otherwise that
-          # `start_child` call races the DynamicSupervisor's own startup and crashes
-          # (the supervisor then restarts HttpServerStarter, rebuilding the router).
+          # `init/1` starts Bandit *as a child of this DynamicSupervisor*, so it
+          # has to already be alive.
           {DynamicSupervisor,
            strategy: :one_for_one, name: Registry.via(conf.name, DynamicSupervisor)}
         ] ++
@@ -686,6 +684,13 @@ defmodule Bier do
         listener_children(conf) ++
         events_children(conf) ++ admin_children(conf)
 
+    # `:one_for_one` restarts the DynamicSupervisor and HttpServerStarter
+    # independently, although the listener the latter starts lives under the
+    # former. HttpServerStarter closes that gap itself rather than through a
+    # wider strategy here, which would also bounce the listener — and every
+    # open connection — whenever an unrelated child (the pool monitor, a
+    # cache) restarted: it monitors the DynamicSupervisor and re-starts the
+    # listener when that supervisor is replaced. See its moduledoc.
     Supervisor.init(children, strategy: :one_for_one)
   end
 
@@ -734,7 +739,7 @@ defmodule Bier do
   # two orderings:
   #
   # * It starts BEFORE HttpServerStarter, so the Buffer is registered before
-  #   Bandit serves: `HttpServerStarter`'s `handle_continue` starts Bandit,
+  #   Bandit serves: `HttpServerStarter`'s `init/1` starts Bandit,
   #   which can accept a `GET /events?table=…` carrying `Last-Event-ID`
   #   immediately — and that path calls `Bier.Wal.Buffer.generation/1`. A
   #   not-yet-registered Buffer would exit `:noproc`; the replay path now
