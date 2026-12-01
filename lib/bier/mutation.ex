@@ -1144,12 +1144,21 @@ defmodule Bier.Mutation do
   # user-supplied), but we still constrain the charset defensively. Unlike
   # `QueryExecutor.apply_cast/2` — which guards the *user-controlled*
   # `?select=col::type` cast (case 1805), so it admits no `"` and parentheses
-  # only as a digit list — introspected types legitimately carry quoted names
-  # and typmod syntax (`numeric(10,2)`, `geometry(Point,4326)`), so those
-  # characters are allowed here. Never pass a request's text through this.
+  # only as a digit list — introspected types legitimately carry quoted names,
+  # so those characters are allowed here. Never pass a request's text through
+  # this.
+  #
+  # The cast is to the type WITHOUT its modifier
+  # (`QueryExecutor.unmodified_type/1`). `(_e ->> 'code')::character varying(3)`
+  # is an explicit cast, which truncates an over-length value without a word:
+  # `{"code": "abcdef"}` was stored as `abc` with a 201. Cast to the bare type,
+  # the value reaches the column through an assignment, which enforces the
+  # modifier and raises 22001 — as PostgREST's `json_to_recordset` does.
   defp type_cast(type) do
-    if Regex.match?(~r/^[A-Za-z0-9_ \[\]\".,()]+$/, type) do
-      type
+    bare = QueryExecutor.unmodified_type(type)
+
+    if Regex.match?(~r/^[A-Za-z0-9_ \[\]\".,()]+$/, bare) do
+      bare
     else
       throw({:bad_request, :bad_cast})
     end

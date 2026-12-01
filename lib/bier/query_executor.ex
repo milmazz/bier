@@ -1309,12 +1309,60 @@ defmodule Bier.QueryExecutor do
     {"$#{n}", %{state | count: n, params: [to_param(value) | state.params]}}
   end
 
+  #
+  #     The type is cast WITHOUT its modifier (`unmodified_type/1`): the value
+  #     is to be compared as the client sent it, not as it would be stored.
   def bind(value, type, %State{} = state) do
     n = state.count + 1
 
-    {"($#{n}::text)::#{quote_type(type)}",
+    {"($#{n}::text)::#{quote_type(unmodified_type(type))}",
      %{state | count: n, params: [to_param(value) | state.params]}}
   end
+
+  @doc """
+  A catalog type (`format_type(atttypid, atttypmod)`) with its modifier removed:
+  `character varying(3)` → `character varying`, `numeric(10,2)[]` → `numeric[]`,
+  `timestamp(3) without time zone` → `timestamp without time zone`.
+
+  This is the type to cast a request's value to. An EXPLICIT cast to a type
+  with a modifier coerces the value to the modifier without complaint — it
+  truncates a string, rounds a number, drops bits — so casting to
+  `character varying(3)` would compare `abcdef` as `abc`, and store it as `abc`
+  too. Cast to the bare type, a value is compared as sent; and when it is
+  written, it reaches the column through an assignment, which enforces the
+  modifier and raises (`22001`, `22003`, `22026`) when the value does not fit —
+  what PostgREST's `json_to_recordset` does through the type's input function.
+
+  Two bare names do not mean "any length": `character` is `character(1)` and
+  `bit` is `bit(1)`. Those become `bpchar` and `varbit`, which compare with and
+  assign to their fixed-length forms as expected. A parenthesis inside a quoted
+  type name is part of the name, not a modifier.
+  """
+  @spec unmodified_type(String.t()) :: String.t()
+  def unmodified_type(type) when is_binary(type) do
+    case drop_modifiers(type, [], false) do
+      "character" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "bpchar" <> rest
+      "bit" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "varbit" <> rest
+      bare -> bare
+    end
+  end
+
+  # Copy `type`, skipping each `( … )` that is outside double quotes. A doubled
+  # quote inside a quoted name toggles twice, so it reads as still inside.
+  defp drop_modifiers(<<?", rest::binary>>, acc, quoted?),
+    do: drop_modifiers(rest, [?" | acc], not quoted?)
+
+  defp drop_modifiers(<<?(, rest::binary>>, acc, false) do
+    case :binary.split(rest, ")") do
+      [_modifier, after_modifier] -> drop_modifiers(after_modifier, acc, false)
+      [_unclosed] -> drop_modifiers(rest, [?( | acc], false)
+    end
+  end
+
+  defp drop_modifiers(<<char, rest::binary>>, acc, quoted?),
+    do: drop_modifiers(rest, [char | acc], quoted?)
+
+  defp drop_modifiers(<<>>, acc, _quoted?), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
 
   # `nil` is SQL NULL (a JSON `null` RPC argument), never the empty string
   # `to_string/1` would make of it.
