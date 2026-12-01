@@ -2,7 +2,8 @@
 
 ## Supported versions
 
-Only the latest `0.1.x` release receives security fixes.
+Only the latest release receives security fixes. Bier is pre-1.0 and has no
+maintained older lines: a fix ships in the next release.
 
 Bier is in its first, alpha stage. Expect bugs and possibly security flaws —
 it is **not** ready for production use.

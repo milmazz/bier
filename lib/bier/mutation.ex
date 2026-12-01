@@ -250,7 +250,7 @@ defmodule Bier.Mutation do
   # rows for Content-Range and the Location header, even for minimal responses.
   #
   # The per-request auth context (role switch + request GUCs + db-pre-request)
-  # is applied here exactly as it is for reads (`Bier.QueryExecutor.query_read/5`)
+  # is applied here exactly as it is for reads (`Bier.QueryExecutor.run/5`)
   # and RPC (`Bier.Rpc.exec/4`) — otherwise a write runs as the connecting role
   # with no `request.*` GUCs and no privilege check, a security gap (#73).
   defp run(conn, %Write{} = write, sql, params) do
@@ -291,6 +291,7 @@ defmodule Bier.Mutation do
       end)
 
     case result do
+      {:ok, {:plan, rows}} -> Bier.Plan.render(conn, write.media, rows)
       {:ok, outcome} -> respond(conn, write, outcome)
       {:error, {:bier_rollback_ok, outcome}} -> respond(conn, write, outcome)
       {:error, :client_disconnected} = err -> err
@@ -329,6 +330,21 @@ defmodule Bier.Mutation do
     do: Bier.Auth.map_error(context, err)
 
   defp map_write_error(_context, reason), do: reason
+
+  # `application/vnd.pgrst.plan` asks for the write's plan INSTEAD of the write.
+  # The statement is wrapped in `EXPLAIN` exactly as a read's or a call's is
+  # (`Bier.Plan.explain_sql/2`; upstream's `mtSnippet` applies `explainF` to
+  # every main statement alike), and `EXPLAIN` without `ANALYZE` plans without
+  # executing, so nothing is written. It still runs inside the request's
+  # transaction, so it is planned — and refused — as the request's role.
+  # Nothing else of `execute/4` applies: there are no rows to cap or coerce,
+  # and no pre-existence to probe.
+  defp execute(tx, %Write{media: %MediaType{symbol: :plan} = media}, wrapped, wparams) do
+    case Postgrex.query(tx, Bier.Plan.explain_sql(media, wrapped), wparams) do
+      {:ok, %Postgrex.Result{rows: rows}} -> {:plan, rows}
+      {:error, _} = err -> Postgrex.rollback(tx, err)
+    end
+  end
 
   # Run the wrapped representation query inside the per-request transaction and
   # collect the response payload: body/count/meta from the CTE, the PUT/upsert
@@ -883,21 +899,29 @@ defmodule Bier.Mutation do
   # columns are used (payload keys not listed are ignored); each must exist on
   # the relation or it is a PGRST204 error. Without it, the payload keys are the
   # columns (and each must exist).
-  defp resolve_columns(%{columns: cols}, _rows, relation) when is_list(cols) do
+  @doc false
+  def resolve_columns(%{columns: cols}, _rows, relation) when is_list(cols) do
     validate_columns(cols, relation)
   end
 
-  defp resolve_columns(_plan, [], _relation), do: {:ok, []}
+  def resolve_columns(_plan, [], _relation), do: {:ok, []}
 
-  defp resolve_columns(_plan, rows, relation) do
-    cols =
-      rows
-      |> Enum.reduce([], fn row, acc ->
+  # The rows' keys in first-seen order. Membership is a set lookup: testing each
+  # key against the list built so far, and appending to that list, made this
+  # rows × keys × keys — quadratic in the width of a payload the client chose.
+  def resolve_columns(_plan, rows, relation) do
+    {newest_first, _seen} =
+      Enum.reduce(rows, {[], MapSet.new()}, fn row, acc ->
         keys = if is_map(row), do: Map.keys(row), else: []
-        acc ++ Enum.reject(keys, &(&1 in acc))
+
+        Enum.reduce(keys, acc, fn key, {cols, seen} ->
+          if MapSet.member?(seen, key),
+            do: {cols, seen},
+            else: {[key | cols], MapSet.put(seen, key)}
+        end)
       end)
 
-    validate_columns(cols, relation)
+    validate_columns(Enum.reverse(newest_first), relation)
   end
 
   defp validate_columns(cols, relation) do
@@ -1118,11 +1142,11 @@ defmodule Bier.Mutation do
   # A column type validated for use in a `::cast`. Types come from introspection
   # (`format_type(atttypid, atttypmod)`), so they are trusted (never
   # user-supplied), but we still constrain the charset defensively. Unlike
-  # `QueryExecutor.quote_type/1` — which guards the *user-controlled*
-  # `?select=col::type` cast (case 1805) and must reject `(`/`)`/`,` to stay
-  # injection-safe — introspected types legitimately carry typmod syntax
-  # (`numeric(10,2)`, `geometry(Point,4326)`), so those characters are allowed
-  # here.
+  # `QueryExecutor.apply_cast/2` — which guards the *user-controlled*
+  # `?select=col::type` cast (case 1805), so it admits no `"` and parentheses
+  # only as a digit list — introspected types legitimately carry quoted names
+  # and typmod syntax (`numeric(10,2)`, `geometry(Point,4326)`), so those
+  # characters are allowed here. Never pass a request's text through this.
   defp type_cast(type) do
     if Regex.match?(~r/^[A-Za-z0-9_ \[\]\".,()]+$/, type) do
       type

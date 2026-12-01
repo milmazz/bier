@@ -1,5 +1,5 @@
 # Generated from lib/bier/query_parser.ex.exs, do not edit.
-# Generated at 2026-08-24 14:37:12Z.
+# Generated at 2026-12-01 00:16:33Z.
 
 defmodule Bier.QueryParser do
   @moduledoc """
@@ -1741,7 +1741,8 @@ defmodule Bier.QueryParser do
   def parse_request(query_string) when is_binary(query_string) do
     params = decode_query(query_string)
 
-    with {:ok, select} <- pg_select(params),
+    with :ok <- check_nesting(params),
+         {:ok, select} <- pg_select(params),
          {:ok, order} <- pg_order(params["order"]),
          {:ok, embed_orders} <- pg_embed_orders(params),
          {:ok, limit} <- pg_limit(params["limit"]),
@@ -1771,6 +1772,58 @@ defmodule Bier.QueryParser do
        }}
     end
   end
+
+  # ---- nesting limit -------------------------------------------------------
+
+  # `select` and logic trees are parsed by recursive descent, and every level
+  # re-scans what is left of the parameter (`split_top_commas/1`, the slices in
+  # `parse_embed_parts/1` and `strip_outer_parens/1`). The cost is therefore
+  # nesting depth × length, and both are the client's to choose: a 10 kB URL of
+  # `select=a(a(a(…` cost over a second of CPU, a 40 kB one (HTTP/2) eighteen.
+  # A level is one embedded relationship or one `and`/`or` group, so no real
+  # request comes near this, and with the depth bounded the cost is linear in
+  # the length again.
+  @max_nesting 32
+
+  @doc """
+  The deepest a `select` or a logic tree (`and`, `or`, `not.and`, `not.or`,
+  also under an embed) may nest. A parameter nested deeper is refused with
+  `{:error, {:nesting_too_deep, key}}` before any of it is parsed.
+  """
+  @spec max_nesting() :: pos_integer()
+  def max_nesting, do: @max_nesting
+
+  defp check_nesting(params) do
+    Enum.find_value(params, :ok, fn {key, value} ->
+      if nested_param?(key) and too_deep?(value), do: {:error, {:nesting_too_deep, key}}
+    end)
+  end
+
+  # `select`, and a logic tree under any of its keys: `and`, `or`, `not.and`,
+  # `<embed>.or`, `<embed>.not.and`, … A plain filter's value is never parsed
+  # recursively, so its parentheses are not nesting.
+  defp nested_param?("select"), do: true
+
+  defp nested_param?(key) do
+    String.ends_with?(key, ["and", "or"]) and
+      key |> String.split(".") |> List.last() |> Kernel.in(["and", "or"])
+  end
+
+  defp too_deep?(values) when is_list(values), do: Enum.any?(values, &too_deep?/1)
+  defp too_deep?(value) when is_binary(value), do: deeper_than_max?(value, 0)
+
+  # One linear pass. Every `(` counts, quoted or not: the clauses below do not
+  # all read quoting the same way (`split_top_commas/1` toggles on each `"`,
+  # `peel_quoted/1` honors backslash escapes), and a limit needs an upper bound
+  # on what any of them could take for nesting, not an exact parse.
+  defp deeper_than_max?(<<?(, _rest::binary>>, depth) when depth >= @max_nesting, do: true
+  defp deeper_than_max?(<<?(, rest::binary>>, depth), do: deeper_than_max?(rest, depth + 1)
+
+  defp deeper_than_max?(<<?), rest::binary>>, depth),
+    do: deeper_than_max?(rest, max(depth - 1, 0))
+
+  defp deeper_than_max?(<<_, rest::binary>>, depth), do: deeper_than_max?(rest, depth)
+  defp deeper_than_max?(<<>>, _depth), do: false
 
   # ---- columns / on_conflict (mutation write params) -----------------------
 
@@ -1830,14 +1883,22 @@ defmodule Bier.QueryParser do
     qs
     |> String.split("&")
     |> Enum.reduce(%{}, fn pair, acc ->
+      # A repeated key's values are collected newest-first and put back in
+      # request order once, below: appending each one to the list copied the
+      # whole list per repetition, which is quadratic in a key the client can
+      # repeat as often as the URL has room for.
       case String.split(pair, "=", parts: 2) do
-        [k, v] -> Map.update(acc, url_decode(k), [url_decode(v)], &(&1 ++ [url_decode(v)]))
-        [k] -> Map.put_new(acc, url_decode(k), [""])
+        [k, v] ->
+          value = url_decode(v)
+          Map.update(acc, url_decode(k), [value], &[value | &1])
+
+        [k] ->
+          Map.put_new(acc, url_decode(k), [""])
       end
     end)
     |> Map.new(fn
       {k, [single]} -> {k, single}
-      {k, list} -> {k, list}
+      {k, list} -> {k, Enum.reverse(list)}
     end)
   end
 
@@ -2637,19 +2698,20 @@ defmodule Bier.QueryParser do
         {nil, rest}
 
       matches ->
-        # Mirror the greedy `(.*\))::cast$`: try the rightmost `::` first.
-        matches
-        |> Enum.reverse()
-        |> Enum.find_value({nil, rest}, fn {pos, _len} ->
-          head = binary_part(rest, 0, pos)
-          cast = binary_part(rest, pos + 2, byte_size(rest) - pos - 2)
+        # Mirror the greedy `(.*\))::cast$`. Only the rightmost `::` can be the
+        # one: the cast runs to the end of the term and holds no `:`, and what
+        # follows any earlier `::` still holds one. Trying each `::` in turn
+        # re-read the rest of the term every time, which is quadratic in a
+        # term made of `::`.
+        {pos, _len} = List.last(matches)
+        head = binary_part(rest, 0, pos)
+        cast = binary_part(rest, pos + 2, byte_size(rest) - pos - 2)
 
-          if String.ends_with?(head, ")") and agg_cast_chars?(cast) do
-            {String.trim(cast), head}
-          else
-            nil
-          end
-        end)
+        if String.ends_with?(head, ")") and agg_cast_chars?(cast) do
+          {String.trim(cast), head}
+        else
+          {nil, rest}
+        end
     end
   end
 
@@ -2991,25 +3053,24 @@ defmodule Bier.QueryParser do
   # `tail` = `<inner>)<mods>` where `mods` is `(\.[a-z]+)*` and inner is greedy
   # `.+`. Reproduce the regex: find the LAST `)` such that everything after it is
   # `(\.[a-z]+)*`, take inner = before it (non-empty), mods = after it.
+  #
+  # Only the final `)` of the term can be that one: `mods` holds nothing but
+  # dots and lowercase letters, and what follows any earlier `)` still holds a
+  # `)`. So this looks at one position — it used to try every `)` in turn,
+  # slicing the whole term each time, which is quadratic in a term made of
+  # closing parentheses.
   defp rsplit_related(tail) do
-    indices =
-      tail
-      |> String.to_charlist()
-      |> Enum.with_index()
-      |> Enum.filter(fn {c, _i} -> c == ?) end)
-      |> Enum.map(fn {_c, i} -> i end)
-      |> Enum.reverse()
+    case :binary.matches(tail, ")") do
+      [] ->
+        :error
 
-    Enum.find_value(indices, :error, fn i ->
-      inner = String.slice(tail, 0, i)
-      mods = String.slice(tail, (i + 1)..-1//1) || ""
+      matches ->
+        {pos, 1} = List.last(matches)
+        inner = binary_part(tail, 0, pos)
+        mods = binary_part(tail, pos + 1, byte_size(tail) - pos - 1)
 
-      if inner != "" and valid_order_mods?(mods) do
-        {:ok, inner, mods}
-      else
-        nil
-      end
-    end)
+        if inner != "" and valid_order_mods?(mods), do: {:ok, inner, mods}, else: :error
+    end
   end
 
   # `mods` matches `(\.[a-z]+)*`.

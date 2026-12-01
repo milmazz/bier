@@ -64,6 +64,7 @@ defmodule Bier.Config do
           server_cors_allowed_origins: String.t() | nil,
           url_use_legacy_target_names: boolean(),
           cancel_on_disconnect: boolean(),
+          server_max_body_size: pos_integer() | nil,
           server_timing_enabled: boolean(),
           server_trace_header: String.t() | nil,
           log_level: :crit | :error | :warn | :info | :debug,
@@ -81,6 +82,13 @@ defmodule Bier.Config do
           events_max_tx_events: pos_integer()
         }
 
+  # The struct is the supervisor's registered value, every child's start
+  # argument and several GenServers' state, so OTP inspects it into the log
+  # whenever one of them fails to start or crashes — a port already in use at
+  # boot is enough. Nothing that prints it may print the secrets.
+  # `app_settings` is on the list because `app.settings.*` is where an API's
+  # own secrets conventionally live.
+  @derive {Inspect, except: [:password, :jwt_secret, :app_settings]}
   defstruct [
     :router,
     :hostname,
@@ -126,6 +134,7 @@ defmodule Bier.Config do
     db_channel_enabled: true,
     url_use_legacy_target_names: true,
     cancel_on_disconnect: true,
+    server_max_body_size: 8_000_000,
     server_timing_enabled: false,
     log_level: :error,
     log_query: false,

@@ -50,42 +50,70 @@ mirrors what PostgREST executes.
 
 Only the cast after the parameter is templated — see below.
 
-## What constrains the cast: `quote_type/1`
+## Request casts
 
-The `::type` suffix is not user text either. `QueryExecutor.quote_type/1`
-validates every cast against a conservative charset:
+`select=col::type` is the one place a request names a type, and the type is
+the one piece of a `select` that reaches the statement as text rather than as
+a quoted identifier or a bound parameter. `QueryExecutor.apply_cast/2` is the
+single funnel for it — a column's cast, an embedded column's, an aggregate's
+operand and an aggregate's result — and it does two things, each of which is
+needed:
+
+**It validates the type against a charset with no quote in it:**
+
+```elixir
+~r/\A[A-Za-z_](?:[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))*\z/
+```
+
+A type name that starts with a letter or underscore and continues with
+letters, digits, `_`, spaces, `.` (a schema-qualified type), `[`/`]` (an
+array) and digit-list modifiers. Anything else throws
+`{:bad_request, :bad_cast}` (HTTP 400). There is no `'`, `;`, `-` or `/`, so
+a cast cannot open a string, end the statement or start a comment — and there
+is no `"`. That one matters most: a single unbalanced double quote flips the
+quoting of everything after it in the statement, and the next quoted
+identifier is an alias, which a quoted field name lets a request fill with
+arbitrary text. That text would then sit *outside* quotes, as SQL. A type
+whose name needs quoting cannot be named in a request cast.
+
+Parentheses are admitted in exactly one shape: a **fully-formed digit list**,
+`\(\d+(?:,\d+)*\)`. That is PostgreSQL's own type-modifier syntax, and it is
+what lets `select=abv::numeric(4,2)` through (see the
+[API reference](guides/api.md#horizontal-filtering)). Because the group's
+contents are digits and commas, it cannot hold an expression —
+`int4(version())` fails the match — and a parenthesis can never be left
+unbalanced.
+
+**It renders the cast as `CAST(<expr> AS <type>)`, never as `<expr>::<type>`.**
+The charset alone is not enough: SQL keywords are letters and spaces, so
+`text from pg_roles union all select null` passes it. As a `::` suffix that
+text simply continues the statement. Inside `CAST( … AS … )` PostgreSQL's
+grammar accepts a type name and nothing else, and the closing parenthesis is
+Bier's — the request cannot supply one — so whatever follows the type name
+is a syntax error (`42601`, HTTP 400) instead of more SQL. This is upstream's
+`pgFmtApplyCast` shape.
+
+Until v0.4.0 the request cast went through `quote_type/1` below and was
+rendered as an open `::` suffix, which is the hole both rules close;
+`Bier.CastInjectionTest` holds the payloads.
+
+## Catalog types
+
+A cast whose type comes from the catalog rather than from the request is
+rendered as a `::type` suffix through `QueryExecutor.quote_type/1`:
 
 ```elixir
 ~r/^(?:[A-Za-z0-9_ \[\]\".]|\(\d+(?:,\d+)*\))+$/
 ```
 
-anything else throws `{:bad_request, :bad_cast}` (HTTP 400). The charset
-admits schema-qualified, quoted, spaced, and array type names
-(`"my schema".mytype[]`, `timestamp with time zone`) but excludes `'`, `;`
-and `-` — a cast can neither re-open a string, terminate the statement, nor
-start a comment.
-
-Parentheses are admitted in exactly one shape: a **fully-formed digit list**,
-`\(\d+(?:,\d+)*\)`. That is PostgreSQL's own type-modifier syntax, and it is
-what lets a parameterized type through — `numeric(4,2)`,
-`character varying(255)`, `timestamp(3) without time zone` — both from
-introspection and from an explicit `select=abv::numeric(4,2)` cast (see the
-[API reference](guides/api.md#horizontal-filtering)). Because the group's
-contents are constrained to digits and commas, it cannot smuggle a function
-call: `int4(version())` and `int4(1);drop` both fail the match, since the
-former's group holds non-digits and the latter has trailing text outside any
-group. A comma is reachable only *inside* such a group, never at top level.
-
-It guards both trusted and untrusted type sources:
-
-* the explicit `select=col::cast` from the query string (untrusted);
-* introspected column types reaching `bind/3` and `Mutation`'s `type_cast/1`
-  (trusted output of `format_type`, constrained anyway).
-
-The one cast site that bypasses `quote_type/1` is `Rpc`'s `call_arg/2`, whose
-types come verbatim from `pg_proc` introspection — never from the request.
-(The set-returning RPC path routes its arguments through
-`QueryExecutor.bind/3` and is therefore covered.)
+That is the introspected column type reaching `bind/3` (`format_type` output:
+`"my schema".mytype[]`, `timestamp(3) without time zone`), where a quoted
+name is legitimate and the text is PostgreSQL's own. `Mutation`'s
+`type_cast/1` does the same for a write's target columns, and `Rpc`'s
+`call_arg/2` interpolates argument types verbatim from `pg_proc`. None of the
+three ever sees a request's text — and none may: these charsets admit `"`,
+and the suffix is open-ended. (The set-returning RPC path routes its
+arguments through `QueryExecutor.bind/3`.)
 
 ## Site-by-site
 
@@ -108,7 +136,7 @@ encoded and bound as one `$1::text::jsonb` parameter, and each target column
 is extracted per row by `extract_expr/4` as `(_e ->> '<col>')::<type>`
 (`->` without a cast for `json`/`jsonb` columns; the write-representation
 cast function for domains). The extraction key goes through `pg_literal/1`
-and the cast through `quote_type/1`. `where_clause/3` reuses
+and the cast through `type_cast/1`. `where_clause/3` reuses
 `QueryExecutor.render_node/2`, so mutation filters follow the read-path rules
 above. The only verbatim interpolation is the column DEFAULT used by
 `missing=default` — taken from `pg_catalog`, not the request.

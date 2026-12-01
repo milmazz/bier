@@ -240,12 +240,22 @@ defmodule Bier.Rpc do
   # that repeats into a `{:list, …}` in occurrence order. `URI.query_decoder/1`
   # applies the same `+`-to-space and percent-decoding `parseSimpleQuery` does,
   # so a query string and a form body fold identically.
-  defp repeated_args(pairs) do
-    Enum.reduce(pairs, %{}, fn {k, v}, acc ->
+  #
+  # A repeated key's values are collected newest-first and reversed once at the
+  # end. Appending each one copied the whole list per repetition — quadratic in
+  # a key that a form body can repeat as often as the body has room for.
+  @doc false
+  def repeated_args(pairs) do
+    pairs
+    |> Enum.reduce(%{}, fn {k, v}, acc ->
       Map.update(acc, k, {:scalar, v}, fn
-        {:scalar, prev} -> {:list, [prev, v]}
-        {:list, list} -> {:list, list ++ [v]}
+        {:scalar, prev} -> {:list, [v, prev]}
+        {:list, newest_first} -> {:list, [v | newest_first]}
       end)
+    end)
+    |> Map.new(fn
+      {k, {:list, newest_first}} -> {k, {:list, Enum.reverse(newest_first)}}
+      scalar -> scalar
     end)
   end
 
@@ -362,6 +372,9 @@ defmodule Bier.Rpc do
   defp coerce_value(_arg, {:json, v}) when is_binary(v), do: {:scalar, v}
   defp coerce_value(_arg, {:json, v}), do: {:scalar, to_text(v)}
 
+  # A JSON `null` stays `nil` and is bound as SQL NULL: encoding it would hand
+  # the function the four-character string `null`.
+  defp to_text(nil), do: nil
   defp to_text(v) when is_binary(v), do: v
   defp to_text(v) when is_number(v) or is_boolean(v), do: to_string(v)
   defp to_text(v), do: Bier.json_library().encode!(v)
@@ -369,9 +382,26 @@ defmodule Bier.Rpc do
   # ---- running the resolved function ---------------------------------------
 
   defp run_resolved(conn, config, fn_def, args) do
-    case Bier.CustomMedia.maybe_rpc(conn, config, fn_def) do
+    run_call = &run_media_call(conn, config, fn_def, args, &1)
+
+    case Bier.CustomMedia.maybe_rpc(conn, config, fn_def, run_call) do
       :no_handler -> run(conn, config, fn_def, args)
       result -> result
+    end
+  end
+
+  # A custom media handler's statement is built around the call itself
+  # (`to_sql` turns the call expression into the statement), so it runs the way
+  # every other call does — through `exec/4`: inside the request's auth context
+  # (role, `request.*` GUCs, `db-pre-request`), READ ONLY on GET/HEAD, under the
+  # client-disconnect watcher, and with the request's arguments bound. It used
+  # to be a bare query on the pool that called the routine with no arguments.
+  defp run_media_call(conn, config, fn_def, args, to_sql) do
+    pool = Bier.Registry.via(config.name, Postgrex)
+    {arg_sql, params} = build_call_args(args)
+
+    with {:ok, result, _guc} <- exec(pool, conn, to_sql.("#{qfn(fn_def)}(#{arg_sql})"), params) do
+      {:ok, result}
     end
   end
 
@@ -756,8 +786,12 @@ defmodule Bier.Rpc do
   # cache is effective (mirrors `QueryExecutor.bind/3`).
   defp call_arg({name, type, _variadic?, value}, {params, idx}) do
     {keyword_call(name, "($#{idx}::text)::#{type}"),
-     {[to_string(scalar_value(value)) | params], idx + 1}}
+     {[text_param(scalar_value(value)) | params], idx + 1}}
   end
+
+  # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
+  defp text_param(nil), do: nil
+  defp text_param(value), do: to_string(value)
 
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;
   # named params use keyword-call syntax.

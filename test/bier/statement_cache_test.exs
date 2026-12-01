@@ -31,6 +31,98 @@ defmodule Bier.StatementCacheTest do
       assert Bier.StatementCache.opts(true, "SELECT 1") == [cache_statement: name]
       assert Bier.StatementCache.opts(true, "SELECT 2") != [cache_statement: name]
     end
+
+    # The SQL text carries whatever a request puts in it — an alias, a JSON
+    # path key, the arity of an `in` list, a literal LIMIT/OFFSET — so the
+    # number of distinct texts is the client's to choose. The NAMES must not
+    # be: every name is one more statement each connection holds for as long
+    # as it lives.
+    test "enabled: however many statements there are, the names stay within the slots" do
+      slots = Bier.StatementCache.slots()
+
+      names =
+        for i <- 1..(slots * 20), into: MapSet.new() do
+          [cache_statement: name] = Bier.StatementCache.opts(true, "SELECT #{i} AS a#{i}")
+          name
+        end
+
+      assert MapSet.size(names) <= slots
+      # ...and it is a spread, not one bucket.
+      assert MapSet.size(names) > div(slots, 2)
+    end
+  end
+
+  describe "the cache is bounded on a real connection" do
+    # Two statements that share a slot, found by search: the property under
+    # test is that sharing a name never runs the other statement.
+    defp colliding_statements do
+      slot = fn sql -> Bier.StatementCache.opts(true, sql)[:cache_statement] end
+      first = "SELECT 'first'::text AS v"
+
+      second =
+        Enum.find_value(1..1_000_000, fn i ->
+          sql = "SELECT 'second #{i}'::text AS v"
+          if slot.(sql) == slot.(first), do: sql
+        end)
+
+      {first, second}
+    end
+
+    setup do
+      opts =
+        Bier.ConformanceServer.base_opts()
+        |> Keyword.take([:hostname, :port, :database, :username, :password])
+        |> Keyword.put(:pool_size, 1)
+
+      %{conn: start_supervised!({Postgrex, opts})}
+    end
+
+    defp run!(conn, sql) do
+      Postgrex.query!(conn, sql, [], Bier.StatementCache.opts(true, sql))
+    end
+
+    defp prepared_count(conn) do
+      %{rows: [[count]]} =
+        Postgrex.query!(
+          conn,
+          "SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'bier_%'",
+          []
+        )
+
+      count
+    end
+
+    test "more distinct statements than slots leave at most `slots` prepared", %{conn: conn} do
+      slots = Bier.StatementCache.slots()
+
+      for i <- 1..(slots + 200) do
+        assert %{rows: [[^i]]} = run!(conn, "SELECT #{i}::int AS a#{i}")
+      end
+
+      assert prepared_count(conn) <= slots
+    end
+
+    test "statements sharing a slot each return their own result", %{conn: conn} do
+      {first, second} = colliding_statements()
+      assert second, "no colliding statement found"
+
+      # Interleaved, so each run finds the other's statement under its name.
+      for _ <- 1..3 do
+        assert %{rows: [["first"]]} = run!(conn, first)
+        assert %{rows: [["second" <> _]]} = run!(conn, second)
+      end
+
+      assert prepared_count(conn) == 1
+    end
+
+    test "a repeated statement is still served from the cache", %{conn: conn} do
+      sql = "SELECT 42::int AS answer"
+
+      assert %{rows: [[42]]} = run!(conn, sql)
+      assert prepared_count(conn) == 1
+      assert %{rows: [[42]]} = run!(conn, sql)
+      assert prepared_count(conn) == 1
+    end
   end
 
   describe "integration (booted instance)" do

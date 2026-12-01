@@ -63,9 +63,11 @@ defmodule Bier.Wal.AuthorizeTest do
       []
     )
 
-    # Granted too, so the ONLY gate that can refuse this role is
-    # assumability — see the role-assumability test below. Both grants die
-    # with the scratch schema.
+    # Granted too — the column and USAGE on the schema — so the ONLY gate that
+    # can refuse this role is assumability; see the role-assumability test
+    # below. The grants die with the scratch schema.
+    Postgrex.query!(db, "GRANT USAGE ON SCHEMA #{@schema} TO postgrest_test_author", [])
+
     Postgrex.query!(
       db,
       "GRANT SELECT (id) ON #{@schema}.orders TO postgrest_test_author",
@@ -144,6 +146,41 @@ defmodule Bier.Wal.AuthorizeTest do
     # role still gets its columns.
     assert {:ok, cols} = Authorize.check(db, "postgrest_test_author", @pub, [{@schema, "orders"}])
     assert cols[{@schema, "orders"}] == MapSet.new(["id"])
+  end
+
+  test "a role without USAGE on the table's schema is refused", %{db: db} do
+    # `has_column_privilege/4` given an OID reads the table's ACL and nothing
+    # else, so a role holding SELECT on the table — through PUBLIC, a shared
+    # group role, default privileges — but no USAGE on its schema passed,
+    # although the schema is exactly what walls it off: PostgreSQL refuses it
+    # the table by name, so `GET /orders` answers 42501.
+    role = "postgrest_test_default_role"
+    key = {@schema, "orders"}
+
+    Postgrex.query!(db, "GRANT SELECT ON #{@schema}.orders TO #{role}", [])
+
+    # What the REST path gets from PostgreSQL for this role, as ground truth.
+    assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+             Postgrex.transaction(db, fn tx ->
+               Postgrex.query!(tx, "SET LOCAL ROLE #{role}", [])
+
+               case Postgrex.query(tx, "SELECT id FROM #{@schema}.orders", []) do
+                 {:ok, result} -> result
+                 {:error, err} -> Postgrex.rollback(tx, err)
+               end
+             end)
+
+    assert {:error, {:events_unknown_table, "#{@schema}.orders"}} ==
+             Authorize.check(db, role, @pub, [key])
+
+    assert Authorize.columns(db, role, @pub, [key]) == %{}
+
+    # And the gate is the schema privilege, nothing else: with USAGE the same
+    # role and the same table grant are admitted.
+    Postgrex.query!(db, "GRANT USAGE ON SCHEMA #{@schema} TO #{role}", [])
+
+    assert {:ok, cols} = Authorize.check(db, role, @pub, [key])
+    assert cols[key] == MapSet.new(["id", "secret"])
   end
 
   test "columns/4 answers per table so one query can serve many subscribers", %{db: db} do

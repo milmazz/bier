@@ -82,83 +82,100 @@ defmodule Bier.QueryExecutor do
              build(relation, plan, relations, format, count_mode)
            end) do
       Bier.ServerTiming.measure(:transaction, fn ->
-        case query_read(conn, sql, params, timezone, auth, cache?) do
-          {:ok, %Postgrex.Result{rows: [[body, exact_count]]}} ->
-            resolve_count(
-              conn,
-              relation,
-              plan,
-              relations,
-              count_mode,
-              opts,
-              body,
-              exact_count || 0
-            )
+        Bier.RequestLog.record(sql)
 
-          {:ok, %Postgrex.Result{rows: []}} ->
-            {:ok, %{body: "[]", count: 0}}
-
-          {:error, _} = err ->
-            err
-        end
-      end)
-    end
-  end
-
-  # Run the read query, honoring the auth context (role switch + request GUCs +
-  # pre-request hook) when present. The auth-context query runs in a single
-  # transaction; a `42501` under the anon role is re-mapped to a 401 envelope.
-  # Note: subsequent count/timezone queries (`resolve_count`) reuse the pool as
-  # the connecting superuser. That is intentional — the auth cases that read GUCs
-  # use count=none, and the privilege-gated reads either succeed (granted) or
-  # raise here before any count query runs.
-  defp query_read(conn, sql, params, timezone, nil, cache?) do
-    Bier.RequestLog.record(sql)
-    query_with_timezone(conn, sql, params, timezone, cache?)
-  end
-
-  defp query_read(pool, sql, params, timezone, {context, config}, cache?) do
-    Bier.RequestLog.record(sql)
-
-    result =
-      Postgrex.transaction(pool, fn tx ->
-        Bier.Auth.with_context(tx, context, config, fn tx ->
-          run_with_timezone(tx, sql, params, timezone, cache?)
+        # The count queries `resolve_count/8` may add run on `db` too — the
+        # same transaction, hence the same role, GUCs and `db-pre-request` as
+        # the read they count.
+        statement_in_context(conn, {sql, params}, auth, timezone, cache?, fn db, result ->
+          read_result(db, result, relation, plan, relations, count_mode, opts)
         end)
       end)
-
-    case result do
-      {:ok, result} -> {:ok, result}
-      {:error, %Postgrex.Error{} = err} -> Bier.Auth.map_error(context, err)
-      {:error, other} -> {:error, other}
     end
   end
 
-  defp query_with_timezone(conn, sql, params, nil, cache?),
-    do: Postgrex.query(conn, sql, params, Bier.StatementCache.opts(cache?, sql))
+  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts),
+    do: resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0)
 
-  defp query_with_timezone(conn, sql, params, timezone, cache?) do
-    Postgrex.transaction(conn, fn tx ->
-      run_with_timezone(tx, sql, params, timezone, cache?)
+  defp read_result(_db, %Postgrex.Result{rows: []}, _relation, _plan, _rels, _mode, _opts),
+    do: {:ok, %{body: "[]", count: 0}}
+
+  @doc """
+  Run one statement inside the request's context and return its result.
+
+  `auth` is the `{context, config}` tuple the action controller threads into the
+  execution layer, or `nil` when the instance has no auth configured. With it,
+  the statement runs in a transaction that
+  first applies the role switch, the `request.*` GUCs and `db-pre-request`
+  (`Bier.Auth.with_context/4`), and a `42501` under the anon role is re-mapped
+  to the 401 envelope. Without it, the statement runs on the pool as the
+  connecting role, which is then the only role there is.
+
+  Every statement a request issues goes through this, `run/5`, `run_function/6`
+  or the transactions in `Bier.Rpc` and `Bier.Mutation`. A bare
+  `Postgrex.query/3` on the pool skips the role switch: under a privileged
+  connecting role it reads what the request's role may not, and under an
+  unprivileged one it fails requests that role is entitled to (#108).
+
+  Options: `:timezone` (a `Prefer: timezone` value, applied
+  transaction-locally) and `:statement_cache`.
+  """
+  @spec query_in_context(term(), String.t(), [term()], {map(), map()} | nil, keyword()) ::
+          {:ok, Postgrex.Result.t()} | {:error, term()}
+  def query_in_context(pool, sql, params, auth, opts \\ []) do
+    timezone = Keyword.get(opts, :timezone)
+    cache? = Keyword.get(opts, :statement_cache, false)
+
+    statement_in_context(pool, {sql, params}, auth, timezone, cache?, fn _db, result ->
+      {:ok, result}
     end)
-    |> case do
-      {:ok, result} -> {:ok, result}
-      {:error, other} -> {:error, other}
+  end
+
+  # Run one statement on a connection that carries the request's context, then
+  # hand that same connection and the result to `then` — so whatever `then`
+  # runs next (a count query) is still inside the request's context.
+  defp statement_in_context(pool, {sql, params}, auth, timezone, cache?, then) do
+    in_request_context(pool, auth, timezone, fn db ->
+      with :ok <- set_local_timezone(db, timezone, cache?),
+           {:ok, result} <-
+             Postgrex.query(db, sql, params, Bier.StatementCache.opts(cache?, sql)) do
+        then.(db, result)
+      end
+    end)
+  end
+
+  # Call `fun` with a connection that carries the request's context, and return
+  # what it returns (`{:ok, value}` or `{:error, reason}`).
+  #
+  # With neither an auth context nor a `Prefer: timezone` there is nothing
+  # transaction-local to set, so `fun` gets the pool itself and each statement
+  # autocommits. Otherwise `fun` gets a transaction that has already applied the
+  # auth context; an `{:error, reason}` from it rolls the transaction back and
+  # is returned unchanged, except that a Postgres error under an auth context is
+  # mapped the way `Bier.Auth.map_error/2` maps it.
+  defp in_request_context(pool, nil, nil, fun), do: fun.(pool)
+
+  defp in_request_context(pool, auth, _timezone, fun) do
+    result =
+      Postgrex.transaction(pool, fn tx ->
+        apply_auth(tx, auth)
+
+        case fun.(tx) do
+          {:ok, value} -> value
+          {:error, reason} -> Postgrex.rollback(tx, reason)
+        end
+      end)
+
+    case {result, auth} do
+      {{:error, %Postgrex.Error{} = err}, {context, _config}} -> Bier.Auth.map_error(context, err)
+      {other, _auth} -> other
     end
   end
 
-  # Apply the request's `Prefer: timezone` (if any) and run the read, inside the
-  # caller's transaction. Either statement failing rolls the transaction back
-  # with the Postgrex error so it reaches the error envelope unchanged.
-  defp run_with_timezone(tx, sql, params, timezone, cache?) do
-    with :ok <- set_local_timezone(tx, timezone, cache?),
-         {:ok, result} <-
-           Postgrex.query(tx, sql, params, Bier.StatementCache.opts(cache?, sql)) do
-      result
-    else
-      {:error, err} -> Postgrex.rollback(tx, err)
-    end
-  end
+  defp apply_auth(_tx, nil), do: :ok
+
+  defp apply_auth(tx, {context, config}),
+    do: Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end)
 
   # `Prefer: timezone=<value>` shifts timestamptz rendering. PostgREST v16.0 no
   # longer screens the value against pg_timezone_names — PostgreSQL is the judge,
@@ -352,8 +369,11 @@ defmodule Bier.QueryExecutor do
         {:ok, sql, params} ->
           Bier.ServerTiming.measure(:transaction, fn ->
             # `Prefer: timezone` is not threaded on this path (the RPC read plan
-            # does not carry it today); auth is what `query_read/5` is reused for.
-            case query_read(conn, sql, params, nil, auth, cache?) do
+            # does not carry it today); the auth context is what
+            # `query_in_context/5` is here for.
+            Bier.RequestLog.record(sql)
+
+            case query_in_context(conn, sql, params, auth, statement_cache: cache?) do
               {:ok, %Postgrex.Result{rows: [[body, exact_count]]}} ->
                 # planned/estimated counts are not needed by the RPC pagination
                 # cases; exact reuses the window count, which (with a non-empty
@@ -864,7 +884,7 @@ defmodule Bier.QueryExecutor do
     # The read representation is applied first; an explicit `::cast` (case 1805)
     # then operates on the already-formatted JSON value.
     expr = if path == [] and relation, do: apply_read_rep(expr, relation, col), else: expr
-    expr = if cast, do: "#{expr}::#{quote_type(cast)}", else: expr
+    expr = if cast, do: apply_cast(expr, cast), else: expr
     out_name = al || json_output_name(col, path)
     "#{expr} AS #{quote_ident(out_name)}"
   end
@@ -1226,6 +1246,9 @@ defmodule Bier.QueryExecutor do
      %{state | count: n, params: [to_param(value) | state.params]}}
   end
 
+  # `nil` is SQL NULL (a JSON `null` RPC argument), never the empty string
+  # `to_string/1` would make of it.
+  defp to_param(nil), do: nil
   defp to_param(value) when is_binary(value), do: value
   defp to_param(value), do: to_string(value)
 
@@ -1396,12 +1419,50 @@ defmodule Bier.QueryExecutor do
     "\"" <> String.replace(ident, "\"", "\"\"") <> "\""
   end
 
-  # Cast types may include array/range/qualified forms produced internally,
-  # plus a type modifier from introspection or a user cast (e.g. `numeric(4,2)`,
-  # `character varying(255)`, `timestamp(3) without time zone`); we validate to
-  # a conservative charset to avoid injection through the cast. A `(...)`
-  # group is allowed only as a fully-formed digit list — `(\d+(,\d+)*)` — so it
-  # cannot smuggle arbitrary SQL, matching PostgreSQL's own modifier syntax.
+  # A request's cast: a type name that starts with a letter or underscore and
+  # continues with letters, digits, `_`, spaces, `.` (a schema-qualified type),
+  # `[`/`]` (an array) and fully-formed digit-list modifiers (`(4,2)`). No `"`:
+  # a single unbalanced double quote would flip the quoting of everything after
+  # it in the statement, turning the next quoted identifier — an alias a
+  # request can fill with arbitrary text — into raw SQL.
+  @request_cast ~r/\A[A-Za-z_](?:[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))*\z/
+
+  @doc """
+  Apply a request's `select=<field>::<type>` cast to `expr`.
+
+  The cast is the one piece of a `select` that reaches the statement as text
+  rather than as a quoted identifier or a bound parameter, so two things have
+  to hold, and both do here:
+
+    * the type is validated against `@request_cast`, which admits no double
+      quote, no quote of any other kind, no comment and no statement
+      terminator, and parentheses only as a digit-list modifier;
+    * it is rendered as `CAST(<expr> AS <type>)` — upstream's
+      `pgFmtApplyCast` shape — never as an open-ended `<expr>::<type>` suffix.
+      Inside `CAST( … AS … )` PostgreSQL's grammar accepts a type name and
+      nothing else, and the closing parenthesis is ours, so whatever follows
+      the type name in the request (`text from pg_roles union all select …`
+      is all letters and spaces) is a syntax error instead of more SQL.
+
+  Throws `{:bad_request, :bad_cast}` (HTTP 400) for anything else. Types that
+  come from the catalog, not from a request, go through `quote_type/1`.
+  """
+  @spec apply_cast(String.t(), String.t()) :: String.t()
+  def apply_cast(expr, type) when is_binary(type) do
+    if Regex.match?(@request_cast, type) do
+      "CAST(#{expr} AS #{type})"
+    else
+      throw({:bad_request, :bad_cast})
+    end
+  end
+
+  # An INTROSPECTED type (`format_type/2` output reaching `bind/3`): array,
+  # range, qualified and quoted forms, plus a type modifier (`numeric(4,2)`,
+  # `character varying(255)`, `timestamp(3) without time zone`). It is trusted
+  # catalog output, validated to a conservative charset anyway. A `(...)` group
+  # is allowed only as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a
+  # request's cast through here: this charset admits `"`, and the result is
+  # rendered as an open `::<type>` suffix — see `apply_cast/2`.
   def quote_type(type) do
     if Regex.match?(~r/^(?:[A-Za-z0-9_ \[\]\".]|\(\d+(?:,\d+)*\))+$/, type) do
       type

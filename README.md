@@ -31,7 +31,7 @@ Add `bier` to your dependencies:
 ```elixir
 def deps do
   [
-    {:bier, "~> 0.3"}
+    {:bier, "~> 0.4"}
   ]
 end
 ```
@@ -118,7 +118,7 @@ equivalents):
 | `router` | `[port: 4040, scheme: :http]` | Bandit web-endpoint options. |
 | `hostname` / `port` / `database` / `username` / `password` | `localhost` / `5432` / `bier` / — / — | Postgres connection. |
 | `pool_size` | `10` | Per-instance Postgrex pool size. |
-| `db_prepared_statements` | `true` | Cache hot-path statements as prepared statements per connection; disable behind transaction-mode poolers. |
+| `db_prepared_statements` | `true` | Cache hot-path statements as prepared statements per connection (at most 512 each); disable behind transaction-mode poolers. |
 | `db_schemas` | `["public"]` | Ordered list of exposed schemas; the first is the default. Must be non-empty, with no blank entry. |
 | `db_anon_role` | `nil` | Role assumed for unauthenticated requests. |
 | `db_extra_search_path` | `["public"]` | Extra schemas appended to the search path. |
@@ -129,6 +129,7 @@ equivalents):
 | `jwt_role_claim_key` | `"$.role"` | RFC 9535 JSON Path to the role inside the JWT claims. |
 | `client_error_verbosity` | `"verbose"` | Error envelope shape; `"minimal"` drops `details`/`hint`. |
 | `url_use_legacy_target_names` | `true` | Allow filters/orders to address an aliased embed by its relation name (deprecated, warns). |
+| `server_max_body_size` | `8_000_000` | Largest request body, in bytes; a larger one is a 413. `nil` for no limit (a Bier extension). |
 | `server_cors_allowed_origins` | `nil` | Comma-separated CORS allow-list. |
 | `server_timing_enabled` | `false` | Emit a `Server-Timing` header. |
 | `server_trace_header` | `nil` | Request header (e.g. `X-Request-Id`) echoed on the response. |
@@ -242,7 +243,7 @@ Supported `PGRST_*` keys mirror the [Configuration](#configuration) table
 `PGRST_LOG_LEVEL`, …) plus their deprecated PostgREST aliases. A handful of
 PostgREST keys are accepted and echoed without having an effect, so an existing
 PostgREST config can be pointed at Bier unedited; anything outside that set is
-rejected. The [configuration guide](docs/guides/configuration.md) has the full
+ignored, as PostgREST ignores it. The [configuration guide](docs/guides/configuration.md) has the full
 list, along with the in-database (`ALTER ROLE … SET pgrst.*`) configuration
 source, which outranks both the environment and the config file.
 

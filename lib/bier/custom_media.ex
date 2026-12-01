@@ -58,12 +58,19 @@ defmodule Bier.CustomMedia do
   Try to satisfy an RPC via a custom handler: either the function itself returns
   a media-type domain (the "Any"/scalar handler), or an `anyelement` aggregate
   applies to the function's result. Returns a `Plug.Conn` or `:no_handler`.
+
+  `run_call` executes the handler's statement. It is given a function from the
+  routine's call expression (`"schema"."fn"(<args>)`) to the statement to run,
+  and returns `{:ok, %Postgrex.Result{}}` or `{:error, reason}`. `Bier.Rpc`
+  supplies it, so the statement runs the way every other call does: inside the
+  request's auth context, READ ONLY on GET/HEAD, with the request's arguments
+  bound.
   """
-  def maybe_rpc(conn, config, fn_def) do
+  def maybe_rpc(conn, config, fn_def, run_call) do
     if media_domain?(fn_def.ret_type) do
-      run_media_fn(conn, config, fn_def)
+      run_media_fn(conn, fn_def, run_call)
     else
-      run_rpc_aggregate(conn, config, fn_def)
+      run_rpc_aggregate(conn, config, run_call)
     end
   end
 
@@ -72,26 +79,31 @@ defmodule Bier.CustomMedia do
   # The handler replaces the read query's aggregate, not the read query itself:
   # the rows it folds are the request's filtered/ordered/paged rows, so
   # `/projects?id=in.(1,2)` hands the aggregate exactly those two rows
-  # (case 1644).
+  # (case 1644). It is still that request's read, so it runs inside the
+  # request's auth context: the aggregate sees the rows the request's role may
+  # see, and `db-pre-request` runs first.
   defp run_relation_aggregate(conn, config, relation, handler) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          {:ok, source, params} <- QE.build_media_source(relation, plan) do
-      run_aggregate(conn, config, handler, "(#{source}) __s(__r)", params, & &1)
+      QE.query_in_context(
+        Bier.Registry.via(config.name, Postgrex),
+        aggregate_sql(handler, "(#{source}) __s(__r)"),
+        params,
+        ActionController.auth_setup(conn, config)
+      )
+      |> send_aggregate(conn, handler, & &1)
     end
   end
 
   # ---- function returning a media-type domain (Any handler) ---------------
 
-  defp run_media_fn(conn, config, fn_def) do
+  defp run_media_fn(conn, fn_def, run_call) do
     # Negotiation: the `*/*` domain matches any Accept; a specific media domain
     # matches that Accept (or */*).
     if any_or_matches?(conn, fn_def.ret_type) do
-      pool = Bier.Registry.via(config.name, Postgrex)
       # The `*/*` domain is over bytea; selecting the value as bytea yields the
       # raw bytes (Postgrex returns them as a binary).
-      sql = "SELECT #{qfn_call(fn_def)}::bytea"
-
-      case Postgrex.query(pool, sql, []) do
+      case run_call.(fn call -> "SELECT #{call}::bytea" end) do
         {:ok, %Postgrex.Result{rows: [[value]]}} ->
           # When the handler does not set response headers, PostgREST defaults
           # the Content-Type to application/octet-stream.
@@ -107,7 +119,7 @@ defmodule Bier.CustomMedia do
 
   # ---- anyelement aggregate over an RPC result (e.g. geo2json) -------------
 
-  defp run_rpc_aggregate(conn, config, fn_def) do
+  defp run_rpc_aggregate(conn, config, run_call) do
     handlers = handlers(config.name)
     accepts = Negotiation.accept(conn) |> MediaType.parse_accept()
 
@@ -124,32 +136,27 @@ defmodule Bier.CustomMedia do
         # The anyelement aggregate path prepends a 0x01 SOH control byte to the
         # serialized output, mirroring PostgREST's "-- TODO SOH" behavior
         # (CustomMediaSpec, case 1636).
-        run_aggregate(conn, config, handler, "#{qfn_call(fn_def)} __r", [], &soh/1)
+        run_call.(fn call -> aggregate_sql(handler, "#{call} __r") end)
+        |> send_aggregate(conn, handler, &soh/1)
     end
   end
 
-  # Run the handler aggregate over `from_sql` (a relation source or a function
-  # call, already aliased so its rows bind to `__r`) and send its serialized
-  # output, decorated by `transform`, as the response body.
-  defp run_aggregate(conn, config, handler, from_sql, params, transform) do
-    pool = Bier.Registry.via(config.name, Postgrex)
+  # The handler aggregate over `from_sql` — a relation source or a function
+  # call, already aliased so its rows bind to `__r`.
+  defp aggregate_sql(handler, from_sql) do
     agg = "#{QE.quote_ident(handler.agg_schema)}.#{QE.quote_ident(handler.agg_name)}"
-    sql = "SELECT #{agg}(__r)::text FROM #{from_sql}"
-
-    case Postgrex.query(pool, sql, params) do
-      {:ok, %Postgrex.Result{rows: [[value]]}} ->
-        send_custom(conn, handler.media_type, transform.(value))
-
-      {:ok, %Postgrex.Result{rows: []}} ->
-        send_custom(conn, handler.media_type, transform.(""))
-
-      {:error, _} = err ->
-        err
-    end
+    "SELECT #{agg}(__r)::text FROM #{from_sql}"
   end
 
-  defp qfn_call(fn_def),
-    do: "#{QE.quote_ident(fn_def.schema)}.#{QE.quote_ident(fn_def.name)}()"
+  # Send the aggregate's serialized output, decorated by `transform`, as the
+  # response body.
+  defp send_aggregate({:ok, %Postgrex.Result{rows: [[value]]}}, conn, handler, transform),
+    do: send_custom(conn, handler.media_type, transform.(value))
+
+  defp send_aggregate({:ok, %Postgrex.Result{rows: []}}, conn, handler, transform),
+    do: send_custom(conn, handler.media_type, transform.(""))
+
+  defp send_aggregate({:error, _} = err, _conn, _handler, _transform), do: err
 
   defp soh(value) when is_binary(value), do: <<0x01>> <> value
   defp soh(nil), do: <<0x01>>

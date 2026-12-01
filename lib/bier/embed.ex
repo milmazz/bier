@@ -364,7 +364,7 @@ defmodule Bier.Embed do
   defp apply_agg(expr, agg), do: apply_agg_cast("#{agg.fun}(#{expr})", agg.cast)
 
   defp apply_agg_cast(expr, nil), do: expr
-  defp apply_agg_cast(expr, cast), do: "#{expr}::#{QE.quote_type(cast)}"
+  defp apply_agg_cast(expr, cast), do: QE.apply_cast(expr, cast)
 
   defp agg_operand(a, col),
     do: %{column: col, json_path: a.json_path, cast: a.input_cast}
@@ -394,7 +394,7 @@ defmodule Bier.Embed do
     # Apply the column's read representation before any explicit `::cast`,
     # unless a json path navigates into the value (then the base value is used).
     base = if f.json_path == [], do: QE.apply_read_rep(base, relation, col), else: base
-    if f.cast, do: "#{base}::#{QE.quote_type(f.cast)}", else: base
+    if f.cast, do: QE.apply_cast(base, f.cast), else: base
   end
 
   # Column value for a `*` expansion, applying the column's read representation.

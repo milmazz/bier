@@ -57,6 +57,13 @@ curl "http://localhost:4040/beers?select=beer:name,abv_text:abv::text&id=eq.1"
 [{"beer": "Trail Crest IPA", "abv_text": "6.80"}]
 ```
 
+The `<type>` is a type *name*: letters, digits, `_` and spaces, optionally
+schema-qualified (`public.my_domain`), with a digit-list modifier
+(`numeric(4,2)`, `character varying(20)`) or an array suffix (`text[]`).
+Anything else — and that includes a double-quoted type name — is a 400; a
+type whose name needs quoting cannot be named in a cast. The reason is in
+[Injection safety](../injection_safety.md#request-casts).
+
 ### JSON paths
 
 `->` navigates into a `json`/`jsonb` column and keeps the JSON type; `->>`
@@ -212,8 +219,9 @@ curl "http://localhost:4040/beers?name=ilike(any).{*ipa*,*stout*}"
 `and=(cond,cond,...)` / `or=(cond,cond,...)` combine conditions; each
 condition is a `field.op.value` filter or a nested `and(...)`/`or(...)`
 group. Groups may be negated with a `not.` prefix on the key or inside the
-group, and nest arbitrarily. A value containing `(`, `)`, or `,` must be
-double-quoted.
+group, and nest up to 32 levels deep; a tree nested deeper is a 400
+`PGRST100` (a Bier limit — see [Resource embedding](#resource-embedding)).
+A value containing `(`, `)`, or `,` must be double-quoted.
 
 ```bash
 curl "http://localhost:4040/beers?or=(ibu.gte.65,style_id.eq.2)"
@@ -385,6 +393,13 @@ curl "http://localhost:4040/breweries?select=name,beers(name,abv)"
 JSON array, e.g. `GET /<a>?select=*,<junction>(<b>(*))`. The brewery schema
 has no many-to-many relationship, so this pattern is illustrative only.
 
+Embeds nest — `breweries(beers(check_ins(*)))` — up to 32 levels deep. A
+`select` nested deeper, like an `and`/`or` logic tree nested deeper, is
+refused with a 400 `PGRST100` before it is parsed. PostgREST has no
+such limit; Bier sets one because the cost of parsing either grows with the
+nesting depth, and the depth is the client's to choose. Parentheses count
+wherever they appear in the parameter, quoted or not.
+
 ### Alias
 
 `<alias>:<relation>(...)` renames the embed's JSON key:
@@ -473,7 +488,9 @@ primary key, `DELETE` removes rows. All four accept `?select=` to shape a
 `return=representation` body, and (except `DELETE`) `?columns=` to restrict
 which JSON payload keys become target columns (others are ignored; an
 unknown listed column is 400 `PGRST204`; a blank `?columns=` is 400
-`PGRST100`).
+`PGRST100`). A request body larger than `server_max_body_size` — 8 MB by
+default — is refused with 413 `BIER005`; raise the option for larger bulk
+loads.
 
 Inserting into `check_ins` requires the `brewery_member` role — `web_anon`
 has no `INSERT` grant. The examples below assume an authenticated request;
@@ -853,7 +870,7 @@ status, `Content-Type` or `Proxy-Status`.
 
 | Code | HTTP | Meaning |
 |---|---|---|
-| `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter. |
+| `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter, or a `select` or logic tree nested deeper than 32 levels. |
 | `PGRST101` | 405 | Unsupported HTTP method on `/rpc/<fn>`. |
 | `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or ragged CSV. |
 | `PGRST103` | 416 | Requested range not satisfiable (negative `limit`, offside `Range`, out-of-bounds `offset`). |
@@ -876,6 +893,8 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST205` | 404 | Unknown table/view. |
 | `PGRST300` | 500 | No `jwt_secret` is configured but a JWT was presented — a server misconfiguration, not a bad token. |
 | `PGRST301`–`PGRST303` | 401 | JWT verification failures (missing/malformed/expired token, audience mismatch) — see [Authentication](../tutorials/authentication.md). Note: the no-`jwt_secret`-configured case is also reported as `PGRST301` on some code paths, and like `PGRST300` above, as a **500** rather than 401 (`Bier.Plugs.FallbackController`). |
+| `BIER005` | 413 | The request body is larger than `server_max_body_size` (8 MB by default; see the [configuration guide](configuration.md)). A Bier code: PostgREST sets no limit. A body far over the limit (more than twice it, or chunked) is not read to its end, and the connection is closed with the response. |
+| `PGRSTX00` | 500 | The query string is not valid UTF-8 once percent-decoded (`?name=eq.%E9`). PostgREST reports it as an internal error rather than a 400, and Bier matches it: the message names the offending byte, and the response carries none of the CORS or trace headers. Applies to relation requests, `/rpc/<fn>` and the root; the events endpoint is unaffected. |
 
 Postgres errors raised from within a query or function pass through with
 their raw 5-character `SQLSTATE` as `code`. A few notable mappings: unique

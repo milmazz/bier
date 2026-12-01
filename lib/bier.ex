@@ -40,7 +40,7 @@ defmodule Bier do
   # The PostgREST release this build is wire-conformant with (see
   # `postgrest_version/0`); `spec/` is pinned to the same release. This is the
   # *dialect* version, not Bier's own — see `version/0`.
-  @postgrest_version "16.0"
+  @postgrest_version "16.6"
 
   # The option schema is built at runtime so that DB defaults are sourced from
   # application env. This matters because `Bier.ConformanceServer` starts an
@@ -400,6 +400,19 @@ defmodule Bier do
         response is sent (see `Bier.Cancellation`). Set to false to let such
         queries run to completion instead, e.g. when statement-level side
         effects must not be interrupted.
+        """
+      ],
+      server_max_body_size: [
+        type: {:or, [:pos_integer, nil]},
+        default: env(:server_max_body_size, 8_000_000),
+        doc: """
+        The largest request body, in bytes, the instance will read; a larger
+        one is refused with `413 BIER005`. Defaults to 8 MB, the limit
+        `Plug.Parsers` gives every other Plug application. `nil` lifts the
+        limit, which is PostgREST's behavior — only do that behind a proxy
+        that enforces one of its own, because the body is read before the
+        request is authenticated. A Bier extension; on the standalone server
+        it is set with `BIER_SERVER_MAX_BODY_SIZE` (`0` for no limit).
         """
       ],
       server_timing_enabled: [

@@ -427,6 +427,35 @@ defmodule Bier.Plugs.FallbackController do
     })
   end
 
+  # ---- select / logic tree nested too deep (PGRST100) ----------------------
+  # Refused by `Bier.QueryParser` before the parameter is parsed: its parse cost
+  # grows with the nesting depth, which is the client's to choose. Bier-only —
+  # PostgREST sets no such limit — but it is a query-parameter parse failure
+  # like its neighbors, so it carries their code.
+  def call(conn, {:error, {:nesting_too_deep, param}}) do
+    error(conn, 400, %{
+      code: "PGRST100",
+      message: "\"failed to parse #{param} parameter\"",
+      details:
+        "Nesting deeper than #{Bier.QueryParser.max_nesting()} levels of parentheses " <>
+          "is not supported",
+      hint: nil
+    })
+  end
+
+  # ---- request body over server_max_body_size (413 BIER005) ----------------
+  # Raised by `Bier.Plugs.ReadBody`, which never holds more than the limit and
+  # decides what becomes of the rest of the body (and so whether the response
+  # carries `Connection: close`) before it gets here.
+  def call(conn, {:error, {:payload_too_large, limit}}) do
+    error(conn, 413, %{
+      code: "BIER005",
+      message: "Payload Too Large",
+      details: "The request body exceeds the limit of #{limit} bytes",
+      hint: "Send a smaller body, or have the operator raise server_max_body_size"
+    })
+  end
+
   # ---- order parse error (PGRST100) ---------------------------------------
   def call(conn, {:error, {:order_parse, term, detail, column}}) do
     error(conn, 400, %{

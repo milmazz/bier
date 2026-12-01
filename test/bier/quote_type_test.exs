@@ -2,8 +2,9 @@ defmodule Bier.QuoteTypeTest do
   # Regression test for #71: `quote_type/1` must accept PostgreSQL types that
   # carry a type modifier (numeric(p,s), varchar(n), etc — what
   # `format_type/2` returns for such columns) while still rejecting anything
-  # outside a conservative charset, since it is also the injection guard for
-  # untrusted user casts (`?select=col::<cast>`).
+  # outside a conservative charset. It guards CATALOG types only; a request's
+  # own cast (`?select=col::<cast>`) goes through `apply_cast/2`, which is
+  # stricter and renders a closed `CAST(… AS …)` — see `Bier.CastInjectionTest`.
   use ExUnit.Case, async: true
 
   alias Bier.QueryExecutor

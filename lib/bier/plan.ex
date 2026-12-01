@@ -14,8 +14,12 @@ defmodule Bier.Plan do
 
   @doc """
   Run the EXPLAIN for a relation read query and render the plan response.
+
+  `auth` is the request's `{context, config}` tuple (or `nil` without auth):
+  the `EXPLAIN` runs inside the request's context like the read it explains, so
+  it is planned — and refused — as the request's role, after `db-pre-request`.
   """
-  def explain(conn, pool, relation, plan, %MediaType{symbol: :plan} = media) do
+  def explain(conn, pool, relation, plan, %MediaType{symbol: :plan} = media, auth) do
     with {:ok, sql, params} <-
            Bier.ServerTiming.measure(:plan, fn ->
              QueryExecutor.build(
@@ -27,7 +31,7 @@ defmodule Bier.Plan do
              )
            end) do
       Bier.ServerTiming.measure(:transaction, fn ->
-        Postgrex.query(pool, explain_sql(media, sql), params)
+        QueryExecutor.query_in_context(pool, explain_sql(media, sql), params, auth)
       end)
       |> case do
         {:ok, %Postgrex.Result{rows: rows}} -> render(conn, media, rows)

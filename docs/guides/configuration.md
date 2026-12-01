@@ -137,10 +137,29 @@ set from the standalone/CLI surface at all).
 | `server_host` | `string` | `"!4"` | `PGRST_SERVER_HOST` |
 | `server_unix_socket` | `string \| nil` | `nil` | `PGRST_SERVER_UNIX_SOCKET` |
 | `server_unix_socket_mode` | `string` | `"660"` | `PGRST_SERVER_UNIX_SOCKET_MODE` |
+| `server_max_body_size` | `pos_integer \| nil` | `8_000_000` | — (Bier-only; the standalone server reads `BIER_SERVER_MAX_BODY_SIZE`) |
 
 `admin_server_port`, when set, starts a second Bandit listener serving `/live`,
 `/ready` and `/ready/wal` (see the [Observability guide](observability.md)); it must
 differ from `router[:port]` (see [Validators](#validators)).
+
+`server_max_body_size` is the largest request body, in bytes, Bier will read.
+A larger one is refused with `413 BIER005`, and nothing beyond the limit is
+ever held in memory. A body whose `Content-Length` is at most twice the limit
+is read and discarded before the answer is sent, so a client that is still
+uploading reliably receives it and the connection stays usable; one declared
+larger than that, or a chunked body that runs past the limit, is not read any
+further and (on HTTP/1.1) the connection is closed with the response, which a
+client still sending may see as a reset. The body is read
+before the request is authenticated and before its target is resolved, for
+every method, so this is the bound on what any client can make the server
+hold in memory per request. The default is the 8 MB `Plug.Parsers` gives
+every Plug application. `nil` lifts the limit, which is how PostgREST behaves;
+do that only behind a proxy that enforces a limit of its own. It is not a
+PostgREST key, so it has no `PGRST_*` variable, no config-file or in-database
+spelling and no line in `--dump-config`: the standalone server takes it from
+`BIER_SERVER_MAX_BODY_SIZE` (a number of bytes, `0` for no limit; anything
+else is a boot error).
 
 ### Postgres connection & pool
 
@@ -174,6 +193,18 @@ skipping the parse step when a query shape repeats — the same behavior (and
 default) as PostgREST's `db-prepared-statements`. Set it to `false` when
 connecting through a transaction-mode pooler such as PgBouncer, which cannot
 track session-scoped prepared statements.
+
+The cache is bounded: each connection holds at most 512 prepared statements,
+however many distinct statements it is asked to run. A statement's name is one
+of 512 slots, chosen by a hash of its SQL, and two statements that land in the
+same slot replace each other — which costs a re-parse, never a wrong result.
+That matters because much of a statement's text comes from the request (an
+alias, the size of an `in` list, a literal `limit` or `offset`), so without a
+bound a client could make every connection, and its PostgreSQL backend,
+accumulate statements for as long as the connection lived. The cost of the
+bound is that a workload with far more than a few hundred statement shapes in
+constant use — or one that pages deep with ever-changing `offset` values —
+re-parses more often than it would with an unbounded cache.
 
 ### Schema & relation exposure
 
@@ -396,19 +427,19 @@ Two more `PGRST_*` keys exist on the standalone surface without a
 
 ### Accepted but inert
 
-Four PostgREST keys are parsed, type-checked and echoed by `--dump-config`,
+Three PostgREST keys are parsed, type-checked and echoed by `--dump-config`,
 but have **no effect** on the running server, because the behavior behind them
 is not implemented:
 
-* `db-prepared-statements` — Bier always uses prepared statements (Postgrex's
-  default); there is nothing to turn off.
 * `server-reuseport` — Bier does not set `SO_REUSEPORT` on the listener.
 * `admin-server-unix-socket`, `admin-server-unix-socket-mode` — the admin
   listener is TCP-only (`admin-server-port`).
 
-They are accepted rather than rejected so that a PostgREST config file or
-environment can be pointed at Bier unedited. Any key *not* in this page's
-tables is rejected outright.
+They are accepted so that a PostgREST config file or environment can be
+pointed at Bier unedited. A key that is *not* in this page's tables is
+ignored, as it is by PostgREST: it neither fails the boot nor appears in
+`--dump-config`, so a misspelled key is silently without effect — check the
+dump when a setting does not seem to apply.
 
 ## `PGRST_DB_URI`
 
@@ -544,8 +575,8 @@ app.settings.anthem = "Rocky Top"
 ```
 
 Supported `PGRST_*` keys mirror the [Option reference](#option-reference)
-tables above (plus their deprecated aliases and the four
-[accepted-but-inert](#accepted-but-inert) keys); anything else is rejected.
+tables above (plus their deprecated aliases and the three
+[accepted-but-inert](#accepted-but-inert) keys); anything else is ignored.
 
 ## Validators
 

@@ -91,8 +91,8 @@ numbered fixture chain (`spec/fixtures/01_roles.sql` through
 
 ## The golden rule: `test/**` and `spec/**` are frozen
 
-The conformance suite (832 cases in `spec/`, executed by
-`test/conformance/conformance_test.exs`) encodes real PostgREST v16.4
+The conformance suite (860 cases in `spec/`, executed by
+`test/conformance/conformance_test.exs`) encodes real PostgREST v16.6
 behavior, with each case citing its upstream source. It is **ground truth**:
 
 * Fix `lib/` to match the cases — never edit `test/**` or `spec/**`.
