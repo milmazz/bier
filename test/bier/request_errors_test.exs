@@ -56,6 +56,20 @@ defmodule Bier.RequestErrorsTest do
           $$ SELECT pg_sleep(seconds) $$
           """,
           """
+          CREATE FUNCTION #{@schema}.raise_pt(code text) RETURNS int LANGUAGE plpgsql AS $$
+          BEGIN
+            RAISE EXCEPTION 'custom status' USING ERRCODE = 'PT' || code, DETAIL = 'd', HINT = 'h';
+          END $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.raise_pgrst(status int) RETURNS int LANGUAGE plpgsql AS $$
+          BEGIN
+            RAISE sqlstate 'PGRST' USING
+              message = '{"code":"X1","message":"custom status","details":"d","hint":"h"}',
+              detail = format('{"status":%s,"headers":{}}', status);
+          END $$
+          """,
+          """
           CREATE FUNCTION #{@schema}.bad_header() RETURNS int LANGUAGE plpgsql AS $$
           BEGIN
             PERFORM set_config('response.headers', '[{"X-Note": "a' || chr(13) || chr(10) || 'b"}]', true);
@@ -374,6 +388,36 @@ defmodule Bier.RequestErrorsTest do
     end
   end
 
+  # A status with no reason phrase registered cannot be written: the server
+  # asks `Plug.Conn.Status` for one and that raises. A raise naming such a
+  # status used to end in a bare 500, its message, details and hint lost. It
+  # keeps its envelope and is answered as a 500; a host application makes the
+  # status sendable with `config :plug, :statuses`.
+  describe "a raise naming a status the server cannot send" do
+    test "as PT<nnn> keeps its envelope", %{plain: %{base: base}} do
+      resp = request!(:post, base <> "/rpc/raise_pt", json: %{code: "420"})
+
+      assert resp.status == 500, "got #{resp.status}: #{inspect(resp.body)}"
+
+      assert %{"code" => "PT420", "message" => "custom status", "details" => "d", "hint" => "h"} =
+               decode!(resp.body)
+    end
+
+    test "in a PGRST raise's status keeps its envelope", %{plain: %{base: base}} do
+      resp = request!(:post, base <> "/rpc/raise_pgrst", json: %{status: 420})
+
+      assert resp.status == 500, "got #{resp.status}: #{inspect(resp.body)}"
+
+      assert %{"code" => "X1", "message" => "custom status", "details" => "d", "hint" => "h"} =
+               decode!(resp.body)
+    end
+
+    test "a status the server can send is sent", %{plain: %{base: base}} do
+      assert request!(:post, base <> "/rpc/raise_pt", json: %{code: "402"}).status == 402
+      assert request!(:post, base <> "/rpc/raise_pgrst", json: %{status: 402}).status == 402
+    end
+  end
+
   describe "the root document" do
     test "for a role that does not exist is an error envelope", %{auth: %{base: base}} do
       {_meta, token} =
@@ -401,7 +445,9 @@ defmodule Bier.RequestErrorsTest do
       waiting = [
         Task.async(fn -> get!(base, "/items") end),
         Task.async(fn -> request!(:post, base <> "/rpc/list_items", json: %{}) end),
-        Task.async(fn -> request!(:post, base <> "/items", json: %{id: 77, name: "x"}) end)
+        Task.async(fn -> request!(:post, base <> "/items", json: %{id: 77, name: "x"}) end),
+        # The root document asks the catalog what the role may see.
+        Task.async(fn -> get!(base, "/") end)
       ]
 
       for resp <- Task.await_many(waiting, 30_000) do

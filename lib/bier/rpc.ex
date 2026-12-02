@@ -73,7 +73,7 @@ defmodule Bier.Rpc do
             # applying it would claim a preference we did not honor.
             |> Plug.Conn.assign(:bier_timezone, prefs.timezone)
             # And the cap, for the same transaction to enforce once the call
-            # has run (`result_check/2`).
+            # has run (`result_check/3`).
             |> Plug.Conn.assign(:bier_max_affected, cap)
             |> run_resolved(config, fn_def, args)
           end
@@ -606,7 +606,7 @@ defmodule Bier.Rpc do
   # target says.
   #
   # `EXPLAIN` without `ANALYZE` plans but does not execute, so the routine
-  # itself never runs — which is also why this can share the ordinary `exec/4`
+  # itself never runs — which is also why this can share the ordinary `exec/6`
   # transaction (role switch, request GUCs, pre-request hook, cancellation)
   # without a VOLATILE routine tripping the GET path's read-only transaction.
   defp explain(conn, pool, fn_def, media, build) do

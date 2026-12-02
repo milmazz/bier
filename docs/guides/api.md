@@ -541,7 +541,9 @@ A `Content-Type: text/csv` body is read as RFC 4180: the first record names
 the columns, a field may be wrapped in double quotes to hold a comma, a line
 break or a quote (written `""`), spaces around a field are part of it, blank
 lines are skipped, and the field `NULL` is a null. A CSV response of Bier's
-own can be posted back as it is.
+own can be posted back as it is, with one exception: a response writes a
+null as an empty cell, which is read back as an empty string (a 400 for a
+column that is not text), as in PostgREST.
 
 ```bash
 curl -i -X POST "http://localhost:4040/check_ins" \
@@ -978,8 +980,10 @@ setting `Content-Type: text/html`, and is `application/octet-stream` when it
 sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token
-Expired"}` — or the request fails with a 500 `PGRST112` before its
-transaction commits. A `response.headers` value
+Expired"}`. Otherwise a `response.status` naming it fails the request with a
+500 `PGRST112` before its transaction commits, and a raise naming it is
+answered as a 500 that keeps the raise's own code, message, details and
+hint. A `response.headers` value
 that is not a JSON array of single-key objects, or that holds a header name or
 value that cannot go on the wire (a space in a name, a line break in a value),
 is a 500 `PGRST111` raised before the request's transaction commits.

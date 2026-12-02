@@ -72,14 +72,41 @@ defmodule Bier.JWT.Keys do
   @spec build(binary()) :: t()
   def build(secret) when is_binary(secret) do
     entries =
-      case Bier.json_library().decode(secret) do
-        {:ok, %{"keys" => keys}} when is_list(keys) -> Enum.flat_map(keys, &jwk_entry/1)
-        {:ok, %{"keys" => _not_a_list}} -> []
-        {:ok, %{"kty" => _kty} = jwk} -> jwk_entry(jwk)
-        _other -> [{JOSE.JWK.from_oct(secret), @hmac_algs, nil}]
+      case jwks(secret) do
+        nil -> [{JOSE.JWK.from_oct(secret), @hmac_algs, nil}]
+        jwks -> Enum.flat_map(jwks, &jwk_entry/1)
       end
 
     %__MODULE__{entries: entries}
+  end
+
+  @doc """
+  The size in bytes of every HMAC key the secret holds as a `"kty": "oct"` JWK
+  — on its own or in a JWK Set — counting only those `build/1` makes a key of.
+  Empty for a secret that is plain text: its length is judged as text.
+
+  `Bier.Config` holds these to the minimum it holds a text secret to. The
+  secret's own length says nothing about them, since the JSON around a key is
+  always longer than the minimum.
+  """
+  @spec oct_jwk_sizes(binary()) :: [non_neg_integer()]
+  def oct_jwk_sizes(secret) when is_binary(secret) do
+    for %{"kty" => "oct"} = jwk <- jwks(secret) || [],
+        {key, _algs, _kid} <- jwk_entry(jwk) do
+      {_kty, material} = JOSE.JWK.to_oct(key)
+      byte_size(material)
+    end
+  end
+
+  # The JWKs a secret's document lists, or `nil` for a secret that is the text
+  # of an HMAC key.
+  defp jwks(secret) do
+    case Bier.json_library().decode(secret) do
+      {:ok, %{"keys" => keys}} when is_list(keys) -> keys
+      {:ok, %{"keys" => _not_a_list}} -> []
+      {:ok, %{"kty" => _kty} = jwk} -> [jwk]
+      _other -> nil
+    end
   end
 
   @doc """

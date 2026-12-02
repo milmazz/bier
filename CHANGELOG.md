@@ -23,9 +23,10 @@ sees:
   over such a type, and for a `char(n)` or `bit(n)` RPC parameter, which was
   cut to one character.
 - **A PEM-encoded key in `jwt_secret` is a boot error**, with or without its
-  armor (the bare base64 of a DER public key or certificate included), and
-  under `jwt_secret_is_base64` too. It was accepted and used as an HMAC
-  secret, text and all. Convert the key to a JWK.
+  armor (a DER public key or certificate as base64 in either alphabet
+  included), behind a byte-order mark or a text preamble, and under
+  `jwt_secret_is_base64` too. It was accepted and used as an HMAC secret, text
+  and all. Convert the key to a JWK.
 - **`router: [scheme: :https]` needs `keyfile` and `certfile`.** It could not
   start at all before; without them it is now a boot error.
 - **`Bier.start_link/1` returns once the API port accepts connections, and
@@ -43,7 +44,10 @@ sees:
   configured.** A token naming a role the connecting role cannot assume is a
   403 `42501`, one naming a role that does not exist a 401 `22023` (it was a
   400 `42704` on `table=`); a channel-only subscription used to get a stream.
-  It costs one short transaction per subscription request.
+  A `table=` subscription is authorized as the role `db_pre_request` leaves
+  when the hook switches roles, not as the token's: a request the hook
+  downgrades no longer gets a stream of a table it cannot read. It costs one
+  short transaction per subscription request.
 - **A CSV request body is read as RFC 4180.** Fields are no longer trimmed, so
   `a, b` names a column called ` b`; a quoted field may hold commas and line
   breaks. Each record is zipped with the header, as in PostgREST: extra fields
@@ -72,6 +76,17 @@ sees:
   or `max-affected` no longer commits first; overloads a request does not tell
   apart are a 300 `PGRST203` instead of the first one found; a JSON array or
   object argument reaches the parameter as an array or a composite.
+- **A call's body is read by its `Content-Type`, as in PostgREST.** JSON sent
+  as `text/plain` (a way to avoid a CORS preflight) is no longer parsed as
+  JSON: the body is the value of a single unnamed `text` parameter, and a 404
+  `PGRST202` for a function without one. A JSON body is taken whole only by a
+  single unnamed `json`/`jsonb` parameter; a function whose one unnamed
+  parameter is of another type took it before, and is now a 404 `PGRST202`.
+- **With auth configured, a `GET`/`HEAD` runs in a read-only transaction, the
+  `db_pre_request` hook included** — a relation read, a call, and `GET /`. A
+  hook that writes (an audit row, a rate-limit counter) now fails every read
+  with 405 `25006`; have it write only when
+  `current_setting('transaction_read_only') = 'off'`.
 - `POST []` runs the insert, so the role needs `INSERT` on the table; an array
   of `n` empty objects inserts `n` rows of defaults, not one.
 - `PUT /t?id=eq.` with a payload that carries no `id` is a 400 `PGRST115`.
@@ -85,8 +100,10 @@ sees:
   `is(all)`) is a 400 `PGRST100`; it was dropped and the filter run.
 - A `response.status` the server has no reason phrase for is a 500 `PGRST112`
   raised before the transaction commits. It used to commit and then fail to
-  write the response. Register non-standard codes with
-  `config :plug, :statuses`.
+  write the response. A raise naming such a status (`PT<nnn>`, or the
+  `status` of a `PGRST` raise) is answered as a 500 that keeps the raise's
+  code, message, details and hint; it was a bare 500. Register non-standard
+  codes with `config :plug, :statuses`.
 - In a JWK Set, a key marked `"use": "enc"` verifies nothing, a key naming an
   `"alg"` verifies that algorithm only, and a key naming a `"kid"` is not
   tried for a token naming another.
@@ -112,7 +129,8 @@ sees:
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an
-  HMAC key for HS256/384/512; such a secret verified nothing before. Each key
+  HMAC key for HS256/384/512; such a secret verified nothing before. Its key
+  (`k`) must be at least 32 bytes, like a text secret, or boot fails. Each key
   verifies only the algorithms of its own type, and honors its own `use`,
   `alg` and `kid`. The secret is parsed once at boot rather than on every
   token that misses the cache.
@@ -121,8 +139,8 @@ sees:
   unresolvable `server_host`, unusable unix socket path) fails
   `Bier.start_link/1` instead of looping behind an `{:ok, pid}`, and the
   listener comes back after its supervisor restarts. A host-defined
-  `<name>.Router` is refused rather than replaced. Every session sets
-  `standard_conforming_strings = on` (#180). The standalone server resolves
+  `<name>.Router` is refused rather than replaced. Every pool and `LISTEN`
+  session sets `standard_conforming_strings = on` (#180). The standalone server resolves
   `db-uri` for its pool the way it already did for the in-database
   configuration read (`PG*` variables, the user name as the database), and
   its child spec no longer carries the database password and JWT secret in
@@ -154,8 +172,9 @@ sees:
 - **`GET`/`HEAD` are read-only on every call path, and a transaction's mode
   follows the routine's volatility** (#183): `GET /rpc/<volatile function
   returning SETOF table>` executed and committed; `POST` to a `STABLE` or
-  `IMMUTABLE` function ran read-write. With auth configured, relation reads
-  are read-only too.
+  `IMMUTABLE` function ran read-write. A `db_root_spec` function is called
+  read-only on `GET /`. With auth configured, relation reads are read-only
+  too.
 - **RPC arguments keep their JSON structure** (#176). A JSON array bound to an
   array parameter was a 400, a string bound to a `jsonb` parameter was a 400
   or arrived as a number, and a variadic parameter of a non-text type was a

@@ -199,6 +199,7 @@ defmodule Bier.Config do
          # Again on the secret as it will be used: `jwt-secret-is-base64` over a
          # PEM key is the same key.
          :ok <- validate_jwt_secret_not_pem(conf[:jwt_secret]),
+         :ok <- validate_jwt_secret_oct_keys(conf[:jwt_secret]),
          {:ok, conf} <- parse_jwt_role_claim_key(conf) do
       {:ok, struct!(__MODULE__, build_jwt_keys(conf))}
     end
@@ -295,6 +296,30 @@ defmodule Bier.Config do
   end
 
   @doc """
+  An HMAC key given as a `"kty": "oct"` JWK — on its own or in a JWK Set — must
+  be at least 32 bytes long, like a text secret. `validate_jwt_secret/1` cannot
+  see it: that measures the secret's text, and the JSON around a key is always
+  longer than 32 bytes, so `{"kty":"oct","k":""}` passed and anyone could sign a
+  token with the empty key.
+
+  Takes the secret as it will be used, after any `jwt-secret-is-base64`
+  decoding. A text secret is not judged here. Bier-only and boot-only, like
+  `validate_jwt_secret_not_pem/1`.
+  """
+  @spec validate_jwt_secret_oct_keys(String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_jwt_secret_oct_keys(nil), do: :ok
+
+  def validate_jwt_secret_oct_keys(secret) when is_binary(secret) do
+    if Enum.all?(Keys.oct_jwk_sizes(secret), &(&1 >= 32)) do
+      :ok
+    else
+      {:error,
+       ~s|The JWT secret holds an "oct" JWK whose key ("k") is shorter than 32 bytes. | <>
+         "An HMAC key must be at least 32 bytes long."}
+    end
+  end
+
+  @doc """
   A PEM-encoded key is not a form `jwt-secret` takes. Nothing would reject it
   on its own: a text that is neither a JWK nor a JWK Set is an HMAC secret, so
   a PEM public key would boot cleanly and Bier would then accept HS256 tokens
@@ -302,19 +327,20 @@ defmodule Bier.Config do
   with a pointer at the JWK form, turns that silent misconfiguration into a
   message.
 
-  The test is on what leads the value (after any whitespace): every PEM block
-  opens with `-----BEGIN`, and no JWK does. The same key without its armor —
-  the bare base64 of a DER public key or certificate — is refused too, and
-  the check runs again on the secret after `jwt-secret-is-base64` decoding. Bier-only and boot-only — PostgREST
-  has no such check, so the CLI parse layer (`--dump-config`) does not run it,
-  like the `db-schemas` emptiness rules.
+  The test is for a line that opens a PEM block (`-----BEGIN <LABEL>-----`),
+  which no JWK has; a byte-order mark or a text preamble before the first
+  block does not hide it. The same key without its armor — a DER public key or
+  certificate, as bytes or as base64 in either alphabet — is refused too, and
+  the check runs again on the secret after `jwt-secret-is-base64` decoding.
+  Bier-only and boot-only — PostgREST has no such check, so the CLI parse
+  layer (`--dump-config`) does not run it, like the `db-schemas` emptiness
+  rules.
   """
   @spec validate_jwt_secret_not_pem(String.t() | nil) :: :ok | {:error, String.t()}
   def validate_jwt_secret_not_pem(nil), do: :ok
 
   def validate_jwt_secret_not_pem(secret) when is_binary(secret) do
-    if secret |> String.trim_leading() |> String.starts_with?("-----BEGIN") or
-         der_public_key?(secret) do
+    if pem_armor?(secret) or der_public_key?(secret) do
       {:error,
        "The JWT secret is a PEM-encoded key, which is not supported: it would be used as a " <>
          "shared HMAC secret. Convert the key to a JWK (a JSON object with \"kty\") or a " <>
@@ -329,15 +355,30 @@ defmodule Bier.Config do
   # (`MIIBIjANBgkq…`). Text that base64-decodes to a well-formed
   # SubjectPublicKeyInfo, RSAPublicKey or X.509 certificate is not a shared
   # secret anyone chose.
+  #
+  # The secret is tried as it stands too: `jwt-secret-is-base64` over such a
+  # value leaves the DER bytes themselves. And in both base64 alphabets, padded
+  # or not, since either is published.
   defp der_public_key?(secret) do
-    case secret |> String.replace(~r/\s/, "") |> Base.decode64() do
-      {:ok, der} ->
-        Enum.any?([:SubjectPublicKeyInfo, :RSAPublicKey, :Certificate], &der?(&1, der))
-
-      :error ->
-        false
-    end
+    Enum.any?([secret | base64_decodings(secret)], fn der ->
+      Enum.any?([:SubjectPublicKeyInfo, :RSAPublicKey, :Certificate], &der?(&1, der))
+    end)
   end
+
+  defp base64_decodings(secret) do
+    text = String.replace(secret, ~r/\s/, "")
+
+    for decode <- [&Base.decode64/2, &Base.url_decode64/2],
+        {:ok, decoded} <- [decode.(text, padding: false)],
+        do: decoded
+  end
+
+  # A PEM block opens with `-----BEGIN <LABEL>-----` at the start of a line.
+  # What may stand before the first block is not part of the key: whitespace,
+  # a byte-order mark, the attributes `openssl` prints above it. A secret that
+  # merely holds `-----BEGIN` somewhere in a line is still a secret.
+  defp pem_armor?(secret),
+    do: Regex.match?(~r/^(?:\xEF\xBB\xBF)?[ \t]*-----BEGIN [A-Z0-9 ]+-----/m, secret)
 
   defp der?(type, der) do
     is_tuple(:public_key.der_decode(type, der))

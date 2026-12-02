@@ -773,6 +773,7 @@ defmodule Bier.Plugs.FallbackController do
   defp error(conn, status, body, opts \\ []) do
     response = Bier.ErrorPayload.encode(body, verbosity(conn))
     code = body_code(body)
+    status = sendable_status(status)
 
     conn
     |> Vary.mark_error()
@@ -781,6 +782,16 @@ defmodule Bier.Plugs.FallbackController do
     |> maybe_proxy_status(code)
     |> put_extra_headers(Keyword.get(opts, :headers, []))
     |> send_resp(status, response)
+  end
+
+  # A raise picks its own status (`PT<nnn>`, or the `status` of a `PGRST`
+  # raise), and any number from 100 to 599 gets this far. One the server has no
+  # reason phrase for cannot be written — the attempt raises, and the client
+  # got a bare 500 with the raise's message, details and hint lost. The
+  # envelope is answered as a 500 instead; `config :plug, :statuses` in the host
+  # application makes such a status sendable.
+  defp sendable_status(status) do
+    if Bier.Guc.sendable_status?(status), do: status, else: 500
   end
 
   # Every PostgREST-originated error carries `Proxy-Status: PostgREST; error=<code>`

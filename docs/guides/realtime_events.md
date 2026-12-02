@@ -96,7 +96,9 @@ a role that does not exist, or one the connecting role was never granted, is
 refused here as it is on `GET /<relation>` — also for a `channel=`-only
 subscription, which is otherwise not role-gated — and whatever your
 `db_pre_request` hook raises (a revoked token, a missing API key) is the
-response. This costs one short database transaction per subscription request. An
+response. A hook that switches roles (`SET LOCAL ROLE`) decides the role a
+`table=` subscription is authorized as, now and on every later recheck, as
+it decides the role of a read. This costs one short database transaction per subscription request. An
 instance with neither `jwt_secret` nor `db_anon_role` has no auth context:
 it skips all of this, and ignores a token entirely.
 
@@ -242,8 +244,9 @@ serving throughout, and table subscribers get a `stream_restarted` reset
 A stream that fails *after* it started is restarted too, but not at any
 speed. One that had been running for at least five seconds is restarted at
 once, like any dropped connection. One that ended sooner — a
-`START_REPLICATION` the server refuses, or a publication dropped under a
-running feed, which then fails on every change it decodes — earns its
+`START_REPLICATION` the server refuses, or, before PostgreSQL 18, a
+publication dropped under a running feed, which then fails on every change it
+decodes — earns its
 successor a delay on the same backoff slot creation uses (500ms, doubling to
 a 30s ceiling), logged as a warning each time. Every stream that does start
 is announced with `stream_restarted`, because whatever changed between two

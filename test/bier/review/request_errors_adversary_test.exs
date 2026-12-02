@@ -618,7 +618,8 @@ defmodule Bier.Adversary.RequestErrorsTest do
     end
 
     @tag skip:
-           "by design: a status the server cannot send is refused before the commit (PGRST112), not sent"
+           "by design: a status the server has no reason phrase for cannot be sent; the raise keeps " <>
+             "its envelope and is answered as a 500 (request_errors_test.exs)"
     test "raised as PT<nnn> is the response's, registered or not", %{base: base} do
       for code <- ["402", "299", "420", "599"] do
         resp = request!(:post, base <> "/rpc/raise_pt", json: %{code: code})

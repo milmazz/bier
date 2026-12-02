@@ -186,8 +186,9 @@ defmodule Bier.Wal.Consumer do
   # with leftover state, whatever path led to it.
   #
   # This is also where a stream that did not last is noticed. A stream error
-  # (a `START_REPLICATION` the server refuses, a publication dropped under a
-  # running feed, which then fails on every change it decodes) lands here and
+  # (a `START_REPLICATION` the server refuses, or, before PostgreSQL 18, a
+  # publication dropped under a running feed, which then fails on every change
+  # it decodes) lands here and
   # postgrex reconnects IMMEDIATELY — its `:reconnect_backoff` only covers a
   # failing `connect`. `handle_connect/1` used to create a new slot just as
   # immediately, so a stream that kept failing cycled at connection-setup

@@ -19,6 +19,12 @@ defmodule Bier.RootPreRequestTest do
   @secret "reallyreallyreallyreallyverysafe"
 
   setup_all do
+    # `id` 1 switches to postgrest_test_author; `id` 3 raises
+    # `Disabled ID --> 3`.
+    %{base: start_instance("test.switch_role")}
+  end
+
+  defp start_instance(hook) do
     port = TestPorts.free_port()
 
     opts =
@@ -29,15 +35,13 @@ defmodule Bier.RootPreRequestTest do
         pool_size: 2,
         db_schemas: ["test"],
         openapi_mode: "follow-privileges",
-        # `id` 1 switches to postgrest_test_author; `id` 3 raises
-        # `Disabled ID --> 3`.
-        db_pre_request: "test.switch_role"
+        db_pre_request: hook
       )
 
     {:ok, pid} = Bier.start_link(opts)
     on_exit(fn -> if Process.alive?(pid), do: stop_instance(pid) end)
     TestPorts.wait_until_listening(port)
-    %{base: "http://127.0.0.1:#{port}"}
+    "http://127.0.0.1:#{port}"
   end
 
   defp jwt(claims) do
@@ -89,6 +93,22 @@ defmodule Bier.RootPreRequestTest do
     refute "/authors_only" in paths(root!(base, :get, nil))
     refute "/authors_only" in paths(root!(base, :get, %{"id" => 9}))
     assert "/authors_only" in paths(root!(base, :get, %{"id" => 1}))
+  end
+
+  # The hook is called by the name the operator gave it. Without a schema it
+  # is found through the transaction's `search_path`, which leads with the
+  # request's schema on every path (`iSchema : configDbExtraSearchPath`) — the
+  # root included, where the context used to carry no schema and the hook that
+  # works for `GET /items` was a 404 `42883` for `GET /`.
+  test "a hook named without its schema is found, as it is for a relation" do
+    base = start_instance("switch_role")
+
+    items = Req.get!(base <> "/items?limit=1", retry: false, decode_body: false)
+    assert items.status == 200, "got #{items.status}: #{items.body}"
+
+    assert "/items" in paths(root!(base, :get, nil))
+    assert "/authors_only" in paths(root!(base, :get, %{"id" => 1}))
+    assert root!(base, :get, %{"id" => 3}).status == 400
   end
 
   # The instance is linked to the process that started it, and that process is

@@ -260,6 +260,25 @@ defmodule Bier.RpcTransactionTest do
       assert job_ids(db) == []
     end
 
+    # `db-root-spec` makes the root a call to that routine, read-only like any
+    # other `GET` call. With no auth configured it was an autocommitted
+    # statement instead, and the routine's write stood.
+    test "a VOLATILE db-root-spec routine cannot write on GET /", %{db: db} do
+      {pid, base} =
+        start_instance!(Bier.ConformanceServer.base_opts(), "root_spec",
+          db_tx_end: :commit,
+          db_root_spec: "add_one"
+        )
+
+      on_exit(fn -> if Process.alive?(pid), do: stop_instance(pid) end)
+
+      resp = get!(base, "/")
+
+      assert resp.status == 405, "got #{resp.status}: #{resp.body}"
+      assert %{"code" => "25006"} = decode!(resp.body)
+      assert job_ids(db) == []
+    end
+
     test "a relation read under auth is read-only", %{auth: base} do
       resp = get!(base, "/tx_mode")
 

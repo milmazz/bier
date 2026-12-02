@@ -186,7 +186,8 @@ defmodule Bier.Plugs.ActionController do
     # to PostgreSQL, which raises for one that does not exist (a typo in
     # `db_anon_role`, a signed token naming an unknown role). That is the
     # request's error, with an envelope, like any other the database reports.
-    error in Postgrex.Error -> {:error, error}
+    # So is a pool with no connection to give for that lookup (PGRST001).
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
   end
 
   # The request's auth context when auth is configured (a JWT verification
@@ -211,7 +212,14 @@ defmodule Bier.Plugs.ActionController do
   defp root_doc_role(nil, _config), do: {:ok, nil}
   defp root_doc_role(context, %{db_pre_request: nil}), do: {:ok, context.role}
 
+  #
+  # The transaction's `search_path` leads with the schema the document
+  # describes, as it does for every other action (`maybe_auth/3`): a hook named
+  # without its schema, or one reading that schema's tables unqualified, is the
+  # same hook here as on `GET /<relation>`.
   defp root_doc_role(context, config) do
+    context = Map.put(context, :schema, hd(config.db_schemas))
+
     result =
       Bier.ServerTiming.measure(:transaction, fn ->
         QueryExecutor.query_in_context(
@@ -256,7 +264,11 @@ defmodule Bier.Plugs.ActionController do
           # A NULL result is the JSON `null`, as it is for any call.
           "SELECT coalesce((#{fun}())::text, 'null')",
           [],
-          auth_setup(conn, config)
+          auth_setup(conn, config),
+          # A call on GET/HEAD is read-only whether or not auth is configured;
+          # left to the default, an instance without auth runs it as an
+          # autocommitted statement and the routine may write.
+          tx: :read_only
         )
       end)
       |> case do

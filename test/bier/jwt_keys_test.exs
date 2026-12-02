@@ -110,6 +110,54 @@ defmodule Bier.JWTKeysTest do
     end
   end
 
+  # The 32-byte minimum on a text secret measures the key. On a JWK it has to
+  # measure `k`, not the JSON around it: the document is always longer than 32
+  # bytes, so an empty `k` (a template whose variable was never set) used to
+  # boot, and anyone could then sign a token with the empty key.
+  describe ~s(an "oct" JWK's key is held to the text secret's 32-byte minimum) do
+    test "an empty key is refused at boot" do
+      secret = json(%{"kty" => "oct", "kid" => "primary-2026", "k" => ""})
+
+      assert {:error, message} = Bier.Config.new([jwt_secret: secret], Bier.schema())
+      assert message =~ "oct"
+      assert message =~ "32 bytes"
+    end
+
+    test "a key one byte short is refused, a 32-byte one boots" do
+      short = json(oct_jwk(String.duplicate("k", 31)))
+      enough = json(oct_jwk(String.duplicate("k", 32)))
+
+      assert {:error, message} = Bier.Config.new([jwt_secret: short], Bier.schema())
+      assert message =~ "32 bytes"
+      assert {:ok, _conf} = Bier.Config.new([jwt_secret: enough], Bier.schema())
+    end
+
+    test "inside a JWK Set, beside a key that is fine" do
+      secret = jwk_set([public(ec_key()), oct_jwk("short")])
+
+      assert {:error, message} = Bier.Config.new([jwt_secret: secret], Bier.schema())
+      assert message =~ "32 bytes"
+    end
+
+    test "under jwt_secret_is_base64, on the decoded document" do
+      secret = Base.encode64(json(oct_jwk("short")))
+
+      assert {:error, message} =
+               Bier.Config.new([jwt_secret: secret, jwt_secret_is_base64: true], Bier.schema())
+
+      assert message =~ "32 bytes"
+    end
+
+    # A base64 text secret is measured before decoding, as upstream does, so
+    # its decoded bytes may be fewer than 32. That rule is not this one.
+    test "a text secret is still measured as text" do
+      secret = Base.encode64(:crypto.strong_rand_bytes(24))
+
+      assert {:ok, _conf} =
+               Bier.Config.new([jwt_secret: secret, jwt_secret_is_base64: true], Bier.schema())
+    end
+  end
+
   describe "each key carries the algorithms of its own type" do
     # Algorithm confusion: a public key is public, so an HS256 token signed
     # with its text must never verify — including when the set also holds a
@@ -152,6 +200,43 @@ defmodule Bier.JWTKeysTest do
 
     test "whatever leads it: whitespace, or another PEM label" do
       for secret <- ["\n  " <> @pem, String.replace(@pem, "PUBLIC KEY", "RSA PUBLIC KEY")] do
+        assert {:error, message} = Bier.Config.new([jwt_secret: secret], Bier.schema())
+        assert message =~ "PEM"
+      end
+    end
+
+    # The key itself, however it is spelled. Identity providers hand out the
+    # bare base64 of the DER in either alphabet, and `jwt_secret_is_base64`
+    # over that leaves the DER bytes as the secret.
+    test "without its armor: the base64 of the DER, in either alphabet" do
+      der = der(@pem)
+
+      for secret <- [
+            Base.encode64(der),
+            Base.url_encode64(der),
+            Base.url_encode64(der, padding: false)
+          ] do
+        assert {:error, message} = Bier.Config.new([jwt_secret: secret], Bier.schema())
+        assert message =~ "PEM"
+      end
+    end
+
+    test "without its armor, under jwt_secret_is_base64" do
+      for secret <- [Base.encode64(der(@pem)), Base.url_encode64(der(@pem), padding: false)] do
+        assert {:error, message} =
+                 Bier.Config.new([jwt_secret: secret, jwt_secret_is_base64: true], Bier.schema())
+
+        assert message =~ "PEM"
+      end
+    end
+
+    # What may come before the first block is not part of the key: a
+    # byte-order mark, or the attributes `openssl` prints above it.
+    test "behind a byte-order mark or a text preamble" do
+      for secret <- [
+            "﻿" <> @pem,
+            "Bag Attributes\n    localKeyID: 01 02\nKey Attributes: <No Attributes>\n" <> @pem
+          ] do
         assert {:error, message} = Bier.Config.new([jwt_secret: secret], Bier.schema())
         assert message =~ "PEM"
       end
@@ -226,6 +311,15 @@ defmodule Bier.JWTKeysTest do
   defp public(jwk, extra \\ %{}) do
     {_kty, map} = jwk |> JOSE.JWK.to_public() |> JOSE.JWK.to_map()
     Map.merge(map, extra)
+  end
+
+  # The DER bytes a PEM block armors.
+  defp der(pem) do
+    pem
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.starts_with?(&1, "-----"))
+    |> Enum.join()
+    |> Base.decode64!()
   end
 
   defp oct_jwk(secret), do: %{"kty" => "oct", "k" => Base.url_encode64(secret, padding: false)}

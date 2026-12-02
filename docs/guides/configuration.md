@@ -445,10 +445,17 @@ alg-confusion attempts), also inside a set that holds an `oct` key, and
 is skipped; a set with no usable key verifies nothing. The keys are built
 once, when the configuration is validated (`Bier.JWT.Keys`).
 
+An `oct` key is held to the minimum a text secret is: its key (`k`, decoded)
+must be at least 32 bytes, on its own or in a set. Boot refuses a shorter
+one — `"k": ""` from a template whose variable was never set is a key anyone
+can sign with.
+
 A **PEM**-encoded key (`-----BEGIN PUBLIC KEY-----` …) is not accepted: it is
 neither JSON form, so it would be read as an HMAC secret and tokens signed
-with the public key's own text would verify. Boot refuses it; convert the key
-to a JWK and configure that instead.
+with the public key's own text would verify. Boot refuses it, with or without
+its armor (the DER as base64 in either alphabet, or as the bytes
+`jwt_secret_is_base64` decodes to); convert the key to a JWK and configure
+that instead.
 
 `jwt_role_claim_key` is an [RFC 9535][] JSON Path into the decoded claims,
 e.g. `$.role` (default), `$["https://example.com/roles"][0]`, or
@@ -726,15 +733,16 @@ tables above (plus their deprecated aliases and the three
 Beyond per-field type checking (`Bier.schema/0`'s NimbleOptions types),
 `Bier.Config.new/2` and `Bier.CLI.Config.load/3` share most cross-field/semantic
 validators. They are not identical: `db_channel`, the three `events_*` rules,
-the `db_schemas` non-emptiness rule, the `jwt_secret` PEM rule and the port
-range rule run only on the library boot path, so the CLI reports those at
+the `db_schemas` non-emptiness rule, the `jwt_secret` PEM and `oct` key
+length rules and the port range rule run only on the library boot path, so the CLI reports those at
 `start_link/1` rather than at config load — which is what keeps
 `--dump-config` printing whatever it parsed.
 
 | Validator | Rule | Rejected with |
 | --- | --- | --- |
 | `jwt_secret` | A configured secret must be **≥ 32 bytes** (`byte_size/1` — octets, not characters) | `"The JWT secret must be at least 32 characters long."` |
-| `jwt_secret` | Must not be a PEM-encoded key: a value that begins, after any whitespace, with `-----BEGIN`, or the bare base64 of a DER public key or certificate. Checked again after `jwt_secret_is_base64` decoding | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
+| `jwt_secret` | Must not be a PEM-encoded key: a value with a line that opens a PEM block (`-----BEGIN <LABEL>-----`), or a DER public key or certificate, as bytes or as base64 in either alphabet. Checked again after `jwt_secret_is_base64` decoding | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
+| `jwt_secret` | An `"oct"` JWK, on its own or in a JWK Set, must hold a key (`k`) of **≥ 32 bytes**. Checked after `jwt_secret_is_base64` decoding | `"The JWT secret holds an \"oct\" JWK whose key (\"k\") is shorter than 32 bytes. …"` |
 | `jwt_aud` | Any string is accepted, unless it contains `:`, in which case it must parse as an absolute URI (a scheme is required; a host is not) | `"jwt-aud should be a string or a valid URI"` |
 | `jwt_secret_is_base64` | When `true`, `jwt_secret` must decode as base64 after URL-safe normalization (`-`→`+`, `_`→`/`, `.`→`=`, whitespace stripped) | `"the jwt-secret is not valid base64"` |
 | `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter — or, failing that, as the deprecated pre-v16 leading-dot syntax (accepted with a boot warning) | `"failed to parse role-claim-key value (<input>)"` |
@@ -750,11 +758,11 @@ range rule run only on the library boot path, so the CLI reports those at
 | `events_path` | Non-empty, and a single path segment (no `/`) | `"events-path cannot be empty"` / `"events-path must be a single path segment (no '/')"` |
 
 Every rule above except `db_channel`, the `events_*` rules, the
-`db_schemas` non-emptiness/blank-entry rules, the `jwt_secret` PEM rule, the
-`router` TLS rule and the port range rule reproduces PostgREST's own
-validation (PostgREST reads a PEM text as an HMAC secret without comment,
-does not terminate TLS, and leaves an out-of-range port to fail at bind
-time). `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
+`db_schemas` non-emptiness/blank-entry rules, the `jwt_secret` PEM and `oct`
+key length rules, the `router` TLS rule and the port range rule reproduces
+PostgREST's own validation (PostgREST reads a PEM text as an HMAC secret
+without comment, holds only a text secret to the 32-byte minimum, does not
+terminate TLS, and leaves an out-of-range port to fail at bind time). `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
 validates it at boot because `Postgrex.Notifications.listen/3` would
 otherwise raise the same violation at connect time, turning a configuration
 mistake into a crash loop instead of a clean startup failure.

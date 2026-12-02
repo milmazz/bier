@@ -94,10 +94,9 @@ defmodule Bier.Events do
   @spec handle(Plug.Conn.t(), Bier.Config.t()) :: Plug.Conn.t() | {:error, term()}
   def handle(%Plug.Conn{method: "GET"} = conn, config) do
     with {:ok, conn} <- ActionController.maybe_auth(bearer_fallback(conn), config),
-         :ok <- enter_auth_context(conn, config),
+         {:ok, role} <- enter_auth_context(conn, config),
          {:ok, channels, tables} <- parse_subscriptions(conn, config),
          :ok <- authorize(channels, config),
-         role = resolve_role(conn),
          {:ok, columns} <- authorize_tables(conn, tables, config, role),
          :ok <- feed_available(tables, config),
          :ok <- negotiate(conn) do
@@ -127,19 +126,27 @@ defmodule Bier.Events do
   #   * whatever the operator's `db-pre-request` hook enforces: a revoked
   #     token, an API key, a downgraded role.
   #
+  # The role it returns is the one the context ends in — the token's, or the
+  # one the hook switched to (`SET LOCAL ROLE`). Every read runs as that role,
+  # so it is the role a `table=` subscription is authorized as, now and on
+  # every later recheck: judged by the token's role instead, a request the
+  # hook had downgraded was refused `GET /orders` and still handed the table's
+  # row images here.
+  #
   # It costs one short transaction per subscription request on an instance with auth
   # configured. An instance with none (`Bier.Auth.applicable?/1`) has no
-  # context to enter and pays nothing.
+  # context to enter and pays nothing; its `nil` role is the connection's own.
   defp enter_auth_context(conn, config) do
     case ActionController.auth_setup(conn, config) do
       nil ->
-        :ok
+        {:ok, nil}
 
       auth ->
         pool = Bier.Registry.via(config.name, Postgrex)
 
-        with {:ok, _result} <- Bier.QueryExecutor.query_in_context(pool, "SELECT 1", [], auth),
-             do: :ok
+        with {:ok, %Postgrex.Result{rows: [[role]]}} <-
+               Bier.QueryExecutor.query_in_context(pool, "SELECT current_user::text", [], auth),
+             do: {:ok, role}
     end
   end
 
@@ -183,13 +190,6 @@ defmodule Bier.Events do
     case Enum.find(channels, &(&1 not in config.events_channels)) do
       nil -> :ok
       unknown -> {:error, {:events_unknown_channel, unknown}}
-    end
-  end
-
-  defp resolve_role(conn) do
-    case conn.assigns[:bier_auth] do
-      %{role: role} -> role
-      nil -> nil
     end
   end
 
@@ -570,11 +570,11 @@ defmodule Bier.Events do
   # `release/1`, which every exit from this loop goes through by way of
   # `finish/4`). A failed write (client gone) ends the
   # loop; detection of a silent disconnect is bounded by the heartbeat.
-  # `sub` (`%{columns, tables, names, role}`) is the per-subscriber WAL
+  # `sub` (`%{columns, tables, names, epoch}`) is the per-subscriber WAL
   # state: the column allowlist per table, the subscribed table keys, their
-  # rendered `event:` names, and the role authorization was last checked
-  # against (remembered so a later `{:bier_wal_recheck}` can re-run the
-  # exact same check).
+  # rendered `event:` names, and the epoch its cursors are stamped with. The
+  # role authorization was checked against is not here: it is the value of
+  # the subscriber's Registry entry, where a recheck reads it.
   defp loop(conn, config, sub, delivered, start, metadata) do
     receive do
       # Only what THIS subscription asked for is written. The connection process

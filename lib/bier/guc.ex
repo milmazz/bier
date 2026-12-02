@@ -144,7 +144,12 @@ defmodule Bier.Guc do
   # client gets a bare 500 for a write that happened. Judged here, the request
   # fails before the commit (PGRST112). A host application makes a
   # non-standard code sendable with `config :plug, :statuses`.
-  defp sendable_status?(code) do
+  #
+  # `Bier.Plugs.FallbackController` asks the same of the status an error
+  # carries (a `PT<nnn>` or `PGRST` raise names its own).
+  @doc false
+  @spec sendable_status?(integer()) :: boolean()
+  def sendable_status?(code) do
     is_binary(Status.reason_phrase(code))
   rescue
     ArgumentError -> false
