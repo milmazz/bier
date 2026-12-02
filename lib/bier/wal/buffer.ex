@@ -30,6 +30,14 @@ defmodule Bier.Wal.Buffer do
   history this generation never had: a reset, never a quiet resume from
   post-restart events only.
 
+  The floor is a position, and positions only compare within one history. A
+  generation therefore also records the **epoch** its stream is on — the
+  cluster's system identifier and the server's timeline (`epoch` in
+  `new_generation/2`, and in `Bier.Wal.Cursor`, which renders it into every
+  cursor): a cursor issued in another epoch resets whatever its position,
+  which is what catches a failover to a standby that was behind, and a
+  cutover to a different cluster.
+
   A reset carries its **reason**, because it is the client's only signal for
   how to recover: `"stream_restarted"`
   when the cursor belongs to an earlier generation or epoch (everything
@@ -56,8 +64,18 @@ defmodule Bier.Wal.Buffer do
     GenServer.start_link(__MODULE__, conf, name: Registry.via(conf.name, __MODULE__))
   end
 
-  def new_generation(name), do: GenServer.call(Registry.via(name, __MODULE__), :new_generation)
+  @doc """
+  Starts a new generation, discarding all history, and returns its number.
+  `epoch` is the cluster and timeline the stream that feeds it is on (see
+  `Bier.Wal.Cursor`), or `nil` when that is not known.
+  """
+  def new_generation(name, epoch \\ nil),
+    do: GenServer.call(Registry.via(name, __MODULE__), {:new_generation, epoch})
+
   def generation(name), do: GenServer.call(Registry.via(name, __MODULE__), :generation)
+
+  @doc "The epoch of the current generation, `nil` when unknown."
+  def epoch(name), do: GenServer.call(Registry.via(name, __MODULE__), :epoch)
 
   def append(name, entries),
     do: GenServer.call(Registry.via(name, __MODULE__), {:append, entries})
@@ -89,9 +107,9 @@ defmodule Bier.Wal.Buffer do
   `ArgumentError` from the ETS traversal, which runs in THIS process
   against a table its owner's death has just deleted.
   """
-  def replay_after(name, tables, cursor, generation) do
+  def replay_after(name, tables, cursor, generation, epoch \\ nil) do
     server = Registry.via(name, __MODULE__)
-    plan = {:replay_plan, tables, cursor, generation}
+    plan = {:replay_plan, tables, {cursor, epoch}, generation}
 
     with {:ok, tid, rel_tid} <- GenServer.call(server, plan),
          {:ok, replayed} <- traverse(tid, rel_tid, tables, cursor) do
@@ -139,6 +157,7 @@ defmodule Bier.Wal.Buffer do
        rel_tid: rel_tid,
        limit: conf.events_buffer_size,
        generation: 0,
+       epoch: nil,
        floor: :unanchored,
        counts: %{},
        oldest: %{}
@@ -146,22 +165,30 @@ defmodule Bier.Wal.Buffer do
   end
 
   @impl true
-  def handle_call(:new_generation, _from, state) do
+  def handle_call({:new_generation, epoch}, _from, state) do
     :ets.delete_all_objects(state.tid)
     :ets.delete_all_objects(state.rel_tid)
     generation = state.generation + 1
 
     {:reply, generation,
-     %{state | generation: generation, floor: :unanchored, counts: %{}, oldest: %{}}}
+     %{
+       state
+       | generation: generation,
+         epoch: epoch,
+         floor: :unanchored,
+         counts: %{},
+         oldest: %{}
+     }}
   end
 
   def handle_call(:generation, _from, state), do: {:reply, state.generation, state}
+  def handle_call(:epoch, _from, state), do: {:reply, state.epoch, state}
 
   def handle_call({:append, entries}, _from, state) do
     state =
       Enum.reduce(entries, state, fn {cursor, table_key, event}, acc ->
         {acc, event} = intern_relation(acc, table_key, event)
-        :ets.insert(acc.tid, {{table_key, cursor}, event})
+        :ets.insert(acc.tid, {{table_key, cursor}, own_bytes(event)})
         counts = Map.update(acc.counts, table_key, 1, &(&1 + 1))
         oldest = restore_oldest(acc.oldest, table_key, cursor)
 
@@ -183,9 +210,10 @@ defmodule Bier.Wal.Buffer do
   # subscribed table also wrapped since, "the stream restarted" is the
   # accurate (and the stronger) thing to tell the client. Only a cursor this
   # generation could have served is a per-table `history_evicted`.
-  def handle_call({:replay_plan, tables, cursor, generation}, _from, state) do
+  def handle_call({:replay_plan, tables, {cursor, epoch}, generation}, _from, state) do
     cond do
-      generation != state.generation or before_floor?(state, cursor) ->
+      generation != state.generation or other_epoch?(state, epoch) or
+          before_floor?(state, cursor) ->
         {:reply, {:reset, "stream_restarted"}, state}
 
       Enum.any?(tables, &stale?(state, &1, cursor)) ->
@@ -195,6 +223,28 @@ defmodule Bier.Wal.Buffer do
         {:reply, {:ok, state.tid, state.rel_tid}, state}
     end
   end
+
+  # A decoded event's binaries — column values, and the names in its relation
+  # — are slices of the socket read they arrived in, and ETS keeps a slice as
+  # a reference to the whole of it. Stored as decoded, one retained row kept
+  # its entire read alive, so a quiet table on a busy stream could pin many
+  # times what `events_buffer_size` rows are worth. Every slice is replaced by
+  # a copy of just its own bytes; a binary that already owns its bytes is
+  # left alone. The relation is walked once per table (when it is interned),
+  # not once per event.
+  defp own_bytes(binary) when is_binary(binary) do
+    if :binary.referenced_byte_size(binary) > byte_size(binary),
+      do: :binary.copy(binary),
+      else: binary
+  end
+
+  defp own_bytes(list) when is_list(list), do: Enum.map(list, &own_bytes/1)
+  defp own_bytes(struct) when is_struct(struct), do: struct
+
+  defp own_bytes(map) when is_map(map),
+    do: Map.new(map, fn {key, value} -> {own_bytes(key), own_bytes(value)} end)
+
+  defp own_bytes(other), do: other
 
   # Strip the relation off the stored entry, keeping one copy per table.
   #
@@ -212,12 +262,12 @@ defmodule Bier.Wal.Buffer do
           state
 
         [] ->
-          :ets.insert(state.rel_tid, {table_key, relation})
+          :ets.insert(state.rel_tid, {table_key, own_bytes(relation)})
           state
 
         [_changed] ->
           state = forget_table(state, table_key)
-          :ets.insert(state.rel_tid, {table_key, relation})
+          :ets.insert(state.rel_tid, {table_key, own_bytes(relation)})
           state
       end
 
@@ -244,6 +294,19 @@ defmodule Bier.Wal.Buffer do
   # spec's reset contract, not a gap: the per-table `oldest` map cannot see
   # this on its own, because a bump clears it and a never-touched table
   # reads as `nil` ("nothing to compare against").
+  # The floor is a POSITION, and positions are only comparable within one
+  # history. After a failover to a standby that was behind, or a
+  # point-in-time restore, this generation's floor is lower than cursors
+  # issued before it, and the same positions now name different changes: a
+  # cursor from before would clear the floor and be served from the middle of
+  # the new history, with nothing said. The epoch — the cluster's system
+  # identifier and the server's timeline, which PostgreSQL increments on
+  # exactly those occasions — tells the two histories apart. A cursor that names none (issued up to v0.4.0), or a
+  # generation that does not know its own, cannot be judged this way and is
+  # left to the floor, as before.
+  defp other_epoch?(%{epoch: current}, epoch),
+    do: epoch != nil and current != nil and epoch != current
+
   defp before_floor?(%{floor: :unanchored}, _cursor), do: true
   defp before_floor?(%{floor: floor}, cursor), do: Cursor.compare(cursor, floor) == :lt
 

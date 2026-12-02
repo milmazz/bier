@@ -140,8 +140,9 @@ defmodule Bier.RequestParsingCostTest do
       # One ANDed filter per occurrence, accumulated last-first as before.
       assert Enum.map(filters, & &1.value) == ["3", "5", "1"]
 
-      # `order` takes the LAST occurrence, so the order of a repeated key shows.
-      assert {:ok, %{order: [%{column: "c"}]}} =
+      # `order` takes the FIRST occurrence (upstream's `foldr addOrderToNode`),
+      # so the order of a repeated key shows.
+      assert {:ok, %{order: [%{column: "a"}]}} =
                QueryParser.parse_request("order=a&order=b&order=c")
     end
 

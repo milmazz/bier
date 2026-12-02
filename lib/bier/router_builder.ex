@@ -9,8 +9,20 @@ defmodule Bier.RouterBuilder do
   PostgREST's schema selection (and `/rpc/*`) which a static route table cannot.
 
   The generated module is named `<instance_name>.Router` and rebuilt on every
-  boot, so it is not checked in.
+  boot, so it is not checked in. It exports `__bier_router__/0` (the owning
+  instance's name), which is how `generated?/1` — and through it the guard in
+  `Bier.start_link/1` — tells a router Bier built from a module of the same
+  name that the host application defines.
   """
+
+  @doc """
+  Whether `module` is a router this builder generated. `false` for a module
+  that does not exist, and for one that exists but was defined by someone else.
+  """
+  @spec generated?(module()) :: boolean()
+  def generated?(module) do
+    Code.ensure_loaded?(module) and function_exported?(module, :__bier_router__, 0)
+  end
 
   @doc """
   Builds a `Plug.Router` module that dispatches everything to
@@ -25,6 +37,7 @@ defmodule Bier.RouterBuilder do
         use Plug.Router
 
         alias Bier.Plugs.ActionController
+        alias Bier.Plugs.Cors
 
         plug(:match)
 
@@ -33,7 +46,7 @@ defmodule Bier.RouterBuilder do
         # instance config from the registry.
         plug(:assign_instance)
 
-        plug(Bier.Plugs.Cors)
+        plug(Cors)
 
         plug(Bier.Plugs.Vary)
 
@@ -41,13 +54,24 @@ defmodule Bier.RouterBuilder do
 
         plug(Bier.Plugs.Observability)
 
+        # A CORS preflight the CORS plug accepted is answered by the server, not
+        # by whatever its path resolves to. Here rather than in that plug so the
+        # answer passes the observability middleware first: it is logged, and it
+        # carries the `Server` header, like any other response.
+        plug(:answer_preflight)
+
         plug(Bier.Plugs.ReadBody)
 
         plug(:dispatch)
 
+        @doc false
+        def __bier_router__, do: unquote(supervisor_name)
+
         defp assign_instance(conn, _opts) do
           Plug.Conn.assign(conn, :supervisor_name, unquote(supervisor_name))
         end
+
+        defp answer_preflight(conn, _opts), do: Cors.answer_preflight(conn)
 
         match _ do
           ActionController.call(var!(conn), ActionController.init([]))

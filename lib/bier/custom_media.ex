@@ -61,10 +61,17 @@ defmodule Bier.CustomMedia do
 
   `run_call` executes the handler's statement. It is given a function from the
   routine's call expression (`"schema"."fn"(<args>)`) to the statement to run,
-  and returns `{:ok, %Postgrex.Result{}}` or `{:error, reason}`. `Bier.Rpc`
+  and a function from that statement's result to the number of rows the
+  routine returned (for `Prefer: max-affected`), and returns `{:ok, %Postgrex.Result{}, guc}` or `{:error, reason}`. `Bier.Rpc`
   supplies it, so the statement runs the way every other call does: inside the
   request's auth context, READ ONLY on GET/HEAD, with the request's arguments
   bound.
+
+  `guc` is what the routine left in `response.headers` / `response.status`
+  (`Bier.Guc.read/2`). It is folded into the response like any other call's:
+  the status when one is set, and each header over the response's own — which
+  is how a function returning the `*/*` domain says what it is serving
+  (`Content-Type: text/html`). It used to be read and dropped here (#183).
   """
   def maybe_rpc(conn, config, fn_def, run_call) do
     if media_domain?(fn_def.ret_type) do
@@ -85,13 +92,17 @@ defmodule Bier.CustomMedia do
   defp run_relation_aggregate(conn, config, relation, handler) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          {:ok, source, params} <- QE.build_media_source(relation, plan) do
+      # A relation read does not carry the response GUCs.
       QE.query_in_context(
         Bier.Registry.via(config.name, Postgrex),
         aggregate_sql(handler, "(#{source}) __s(__r)"),
         params,
         ActionController.auth_setup(conn, config)
       )
-      |> send_aggregate(conn, handler, & &1)
+      |> case do
+        {:ok, result} -> send_aggregate({:ok, result, nil}, conn, handler, & &1)
+        {:error, _} = err -> err
+      end
     end
   end
 
@@ -103,11 +114,11 @@ defmodule Bier.CustomMedia do
     if any_or_matches?(conn, fn_def.ret_type) do
       # The `*/*` domain is over bytea; selecting the value as bytea yields the
       # raw bytes (Postgrex returns them as a binary).
-      case run_call.(fn call -> "SELECT #{call}::bytea" end) do
-        {:ok, %Postgrex.Result{rows: [[value]]}} ->
+      case run_call.(fn call -> "SELECT #{call}::bytea" end, & &1.num_rows) do
+        {:ok, %Postgrex.Result{rows: [[value] | _]}, guc} ->
           # When the handler does not set response headers, PostgREST defaults
           # the Content-Type to application/octet-stream.
-          send_octet(conn, value)
+          send_body(conn, "application/octet-stream", octet(value), guc)
 
         {:error, _} = err ->
           err
@@ -136,7 +147,10 @@ defmodule Bier.CustomMedia do
         # The anyelement aggregate path prepends a 0x01 SOH control byte to the
         # serialized output, mirroring PostgREST's "-- TODO SOH" behavior
         # (CustomMediaSpec, case 1636).
-        run_call.(fn call -> aggregate_sql(handler, "#{call} __r") end)
+        run_call.(
+          fn call -> aggregate_sql(handler, "#{call} __r") end,
+          fn %Postgrex.Result{rows: [[_value, rows]]} -> rows end
+        )
         |> send_aggregate(conn, handler, &soh/1)
     end
   end
@@ -145,16 +159,21 @@ defmodule Bier.CustomMedia do
   # call, already aliased so its rows bind to `__r`.
   defp aggregate_sql(handler, from_sql) do
     agg = "#{QE.quote_ident(handler.agg_schema)}.#{QE.quote_ident(handler.agg_name)}"
-    "SELECT #{agg}(__r)::text FROM #{from_sql}"
+    "SELECT #{agg}(__r)::text, count(*) FROM #{from_sql}"
   end
 
   # Send the aggregate's serialized output, decorated by `transform`, as the
   # response body.
-  defp send_aggregate({:ok, %Postgrex.Result{rows: [[value]]}}, conn, handler, transform),
-    do: send_custom(conn, handler.media_type, transform.(value))
+  defp send_aggregate(
+         {:ok, %Postgrex.Result{rows: [[value, _rows]]}, guc},
+         conn,
+         handler,
+         transform
+       ),
+       do: send_body(conn, content_type(handler.media_type), transform.(value), guc)
 
-  defp send_aggregate({:ok, %Postgrex.Result{rows: []}}, conn, handler, transform),
-    do: send_custom(conn, handler.media_type, transform.(""))
+  defp send_aggregate({:ok, %Postgrex.Result{rows: []}, guc}, conn, handler, transform),
+    do: send_body(conn, content_type(handler.media_type), transform.(""), guc)
 
   defp send_aggregate({:error, _} = err, _conn, _handler, _transform), do: err
 
@@ -189,22 +208,17 @@ defmodule Bier.CustomMedia do
 
   # ---- responses -----------------------------------------------------------
 
-  defp send_custom(conn, "application/json", value) do
-    conn
-    |> put_resp_header("content-type", "application/json; charset=utf-8")
-    |> send_resp(200, value)
-  end
+  defp content_type("application/json"), do: "application/json; charset=utf-8"
+  defp content_type(media_type), do: media_type
 
-  defp send_custom(conn, media_type, value) do
+  # The handler's own Content-Type first, then whatever the routine set: its
+  # headers replace the response's of the same name (`addHeadersIfNotIncluded`,
+  # `Response.hs`), and its status the 200.
+  defp send_body(conn, content_type, body, guc) do
     conn
-    |> put_resp_header("content-type", media_type)
-    |> send_resp(200, value)
-  end
-
-  defp send_octet(conn, value) do
-    conn
-    |> put_resp_header("content-type", "application/octet-stream")
-    |> send_resp(200, octet(value))
+    |> put_resp_header("content-type", content_type)
+    |> Bier.Guc.put_headers(guc)
+    |> send_resp(Bier.Guc.status(guc, 200), body)
   end
 
   defp octet(value) when is_binary(value), do: value

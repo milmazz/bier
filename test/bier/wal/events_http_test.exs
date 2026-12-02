@@ -301,7 +301,9 @@ defmodule Bier.Wal.EventsHttpTest do
     # return a keepalive instead of the event this test is waiting for.
     frame = SSETestClient.recv_until(sock, "data: {")
     assert frame =~ "event: orders\n"
-    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0\n/
+    # `<LSN>.<sequence>@<timeline>` — the timeline suffix is #185's cursor
+    # epoch (`Bier.Wal.CursorEpochHttpTest`).
+    assert frame =~ ~r/id: [0-9A-F]+\/[0-9A-F]+\.0@\d+:\d+\n/
     data = decode_frame(frame)
     assert data["type"] == "INSERT"
     assert data["schema"] == @schema and data["table"] == "orders"
@@ -456,13 +458,15 @@ defmodule Bier.Wal.EventsHttpTest do
         retry: false
       )
 
-    # `has_column_privilege` raises 42704 (undefined_object) for a role
-    # absent from pg_roles; Bier.PgError has no specific 42704 clause so it
-    # falls through to the generic SQLSTATE mapping's `true -> 400` branch.
-    # Pinned here by direct observation against a live Postgres (verified in
-    # the task report), not guessed.
-    assert resp.status == 400
-    assert resp.body["code"] == "42704"
+    # The subscription enters the request's auth context before anything else
+    # touches the database (#183), so the role switch is what meets the
+    # missing role: `set_config('role', …)` raises 22023, which Bier answers
+    # as PostgREST does, `401`, the same as `GET /orders` with this token.
+    # (Before #183 the first statement to see the role was the publication
+    # check, whose `has_column_privilege` raises 42704 — a `400`.) Observed
+    # against a live PostgreSQL 17, not guessed.
+    assert resp.status == 401
+    assert resp.body["code"] == "22023"
     assert resp.body["message"] =~ "does not exist"
   end
 

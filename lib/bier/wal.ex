@@ -29,8 +29,10 @@ defmodule Bier.Wal do
 
     pub_rows != [] ||
       raise ArgumentError,
-            "events_publication '#{publication}' does not exist — " <>
-              "run: CREATE PUBLICATION \"#{publication}\" FOR TABLE ...;"
+            "events_publication '#{publication}' does not exist — the name is matched " <>
+              "exactly, including case" <>
+              namesake_hint(pool, publication) <>
+              ". Run: CREATE PUBLICATION \"#{publication}\" FOR TABLE ...;"
 
     %{rows: [[can_replicate]]} =
       Postgrex.query!(
@@ -70,6 +72,29 @@ defmodule Bier.Wal do
     :exit, reason ->
       Bier.ErrorLogger.schema_cache_load_error(conf.name, reason)
       exit(reason)
+  end
+
+  # The likeliest way to configure a publication that "does not exist": it was
+  # created unquoted (`CREATE PUBLICATION BierEvents`, which PostgreSQL stores
+  # as `bierevents`) and configured as written. Naming the publication that
+  # differs only in case turns "it is right there" into the two ways out —
+  # configure that name, or create the quoted one.
+  defp namesake_hint(pool, publication) do
+    %{rows: rows} =
+      Postgrex.query!(
+        pool,
+        "SELECT pubname FROM pg_publication WHERE lower(pubname) = lower($1) ORDER BY pubname",
+        [publication]
+      )
+
+    case List.flatten(rows) do
+      [] ->
+        ""
+
+      namesakes ->
+        " (#{Enum.map_join(namesakes, ", ", &~s("#{&1}"))} differs only in case: set " <>
+          "events_publication to that name if it is the one meant)"
+    end
   end
 
   # Deliberately a warning, not a `raise`. The three checks above are

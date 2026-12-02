@@ -3,9 +3,11 @@ defmodule Bier.Health do
   Health checks backing the per-instance admin endpoints.
 
   `ready?/1` reports whether a named `Bier` instance can serve requests: its
-  schema cache must be populated AND its Postgrex pool must answer a trivial
+  schema cache must have been loaded AND its Postgrex pool must answer a trivial
   query. The schema-cache check runs first and short-circuits, so a name with no
   cache returns `false` without touching (a possibly absent) connection pool.
+  "Loaded" means an introspection completed, whatever it found: an instance
+  whose exposed schemas hold only functions is ready.
 
   `wal_feed/1` reports on the WAL change feed separately. The feed is strictly
   additive — when it is given up on, the API and `channel=` streams keep
@@ -18,11 +20,11 @@ defmodule Bier.Health do
 
   @doc """
   Returns `true` when the instance `name` is ready to serve requests:
-  the schema cache is populated and the database answers `SELECT 1`.
+  the schema cache has been loaded and the database answers `SELECT 1`.
   """
   @spec ready?(Bier.name()) :: boolean()
   def ready?(name) do
-    schema_cache_populated?(name) and database_responsive?(name)
+    schema_cache_loaded?(name) and database_responsive?(name)
   end
 
   @doc """
@@ -51,7 +53,7 @@ defmodule Bier.Health do
     end
   end
 
-  defp schema_cache_populated?(name) do
+  defp schema_cache_loaded?(name) do
     Bier.SchemaCache.loaded?(name)
   end
 

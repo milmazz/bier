@@ -19,10 +19,24 @@ defmodule Bier.Plugs.Cors do
       `Access-Control-Allow-Origin: *` is returned (no credentials, per the WAI
       wildcard rule).
 
-  For a CORS preflight (`OPTIONS` carrying `Access-Control-Request-Method`) the
-  response additionally advertises the allowed methods, headers, and a 24h
-  max-age — the fixed set PostgREST configures, widened by the WAI middleware's
-  union with the CORS "simple" methods and headers.
+  A CORS preflight (`OPTIONS` carrying `Access-Control-Request-Method`) is a
+  question about the server, and the server answers it: wai-cors replies 200
+  from inside the middleware, before the application runs, whatever the path.
+  The preflight carries nothing of the request it precedes — no body, no
+  profile header, no arguments — so letting it fall through to target
+  resolution made the answer depend on things it cannot say (`OPTIONS
+  /rpc/<fn>` for a function with a required argument was a 404, and the browser
+  then refused to send the POST). `call/2` therefore marks a preflight it
+  accepts, and `answer_preflight/1` — plugged after the observability
+  middleware, so the answer is logged and carries the `Server` header — sends
+  the 200 and halts. The response advertises the allowed methods, headers, and
+  a 24h max-age — the fixed set PostgREST configures, widened by the WAI
+  middleware's union with the CORS "simple" methods and headers.
+
+  A preflight wai-cors does NOT accept — an origin outside the allowlist, or a
+  requested method outside the policy's — is no CORS request to it at all
+  (`corsIgnoreFailures = True`): it goes on to the application with no CORS
+  header added.
   `Access-Control-Allow-Headers` is emitted only when the preflight actually
   carried `Access-Control-Request-Headers`: wai-cors' `hdrRequestHeader`
   returns no header at all for the `Nothing` case (see `put_allow_headers/1`).
@@ -49,6 +63,7 @@ defmodule Bier.Plugs.Cors do
   # PostgREST's corsMethods, unioned by the WAI middleware with the CORS simple
   # methods (GET, HEAD, POST) — which only contributes HEAD.
   @allow_methods "GET, POST, PATCH, PUT, DELETE, OPTIONS, HEAD"
+  @preflight_methods ~w(GET POST PATCH PUT DELETE OPTIONS HEAD)
   @expose_headers "Content-Encoding, Content-Location, Content-Range, Content-Type, Date, Location, Server, Transfer-Encoding, Range-Unit"
   @default_allow_headers ["Authorization"]
   # The CORS simple request headers minus Content-Type, which the WAI
@@ -71,23 +86,56 @@ defmodule Bier.Plugs.Cors do
     end
   end
 
-  # Empty/unset allowlist allows every origin with the wildcard (no credentials).
-  defp apply_cors(conn, _origin, :all) do
-    conn
-    |> put_resp_header("access-control-allow-origin", "*")
-    |> put_preflight_headers()
+  @doc """
+  Answer a preflight `call/2` accepted: 200, no body, and stop. Any other
+  request passes through untouched.
+  """
+  @spec answer_preflight(Plug.Conn.t()) :: Plug.Conn.t()
+  def answer_preflight(%Plug.Conn{private: %{bier_cors_preflight: true}} = conn),
+    do: conn |> send_resp(200, "") |> halt()
+
+  def answer_preflight(conn), do: conn
+
+  defp apply_cors(conn, origin, allowed) do
+    cond do
+      not allowed_origin?(origin, allowed) ->
+        # Origin not in the allowlist: emit no Access-Control-Allow-Origin header.
+        conn
+
+      not preflight?(conn) ->
+        conn
+        |> put_allow_origin(origin, allowed)
+        |> put_resp_header("access-control-expose-headers", @expose_headers)
+
+      requested_method(conn) in @preflight_methods ->
+        conn
+        |> put_allow_origin(origin, allowed)
+        |> put_resp_header("access-control-allow-methods", @allow_methods)
+        |> put_allow_headers()
+        |> put_resp_header("access-control-max-age", @max_age)
+        |> put_private(:bier_cors_preflight, true)
+
+      true ->
+        # A preflight for a method outside the policy: not a CORS request.
+        conn
+    end
   end
 
-  defp apply_cors(conn, origin, origins) when is_list(origins) do
-    if origin in origins do
-      conn
-      |> put_resp_header("access-control-allow-origin", origin)
-      |> put_resp_header("access-control-allow-credentials", "true")
-      |> put_preflight_headers()
-    else
-      # Origin not in the allowlist: emit no Access-Control-Allow-Origin header.
-      conn
-    end
+  defp allowed_origin?(_origin, :all), do: true
+  defp allowed_origin?(origin, origins) when is_list(origins), do: origin in origins
+
+  # Empty/unset allowlist allows every origin with the wildcard (no credentials).
+  defp put_allow_origin(conn, _origin, :all),
+    do: put_resp_header(conn, "access-control-allow-origin", "*")
+
+  defp put_allow_origin(conn, origin, _origins) do
+    conn
+    |> put_resp_header("access-control-allow-origin", origin)
+    |> put_resp_header("access-control-allow-credentials", "true")
+  end
+
+  defp requested_method(conn) do
+    conn |> get_req_header("access-control-request-method") |> List.first()
   end
 
   @doc """
@@ -101,20 +149,6 @@ defmodule Bier.Plugs.Cors do
   @spec preflight?(Plug.Conn.t()) :: boolean()
   def preflight?(conn) do
     conn.method == "OPTIONS" and get_req_header(conn, "access-control-request-method") != []
-  end
-
-  # Preflight extras are only meaningful when the request is an actual preflight
-  # (OPTIONS with Access-Control-Request-Method). Other requests just carry the
-  # allow-origin / expose-headers.
-  defp put_preflight_headers(conn) do
-    if preflight?(conn) do
-      conn
-      |> put_resp_header("access-control-allow-methods", @allow_methods)
-      |> put_allow_headers()
-      |> put_resp_header("access-control-max-age", @max_age)
-    else
-      put_resp_header(conn, "access-control-expose-headers", @expose_headers)
-    end
   end
 
   # wai-cors' `hdrRequestHeader` looks up Access-Control-Request-Headers and

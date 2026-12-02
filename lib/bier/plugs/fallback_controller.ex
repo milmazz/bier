@@ -81,6 +81,26 @@ defmodule Bier.Plugs.FallbackController do
     error(conn, 404, body)
   end
 
+  # More than one overload fits the request (`AmbiguousRpc`, `Error.hs`): 300,
+  # naming each candidate as `schema.name(param => type, …)`. Choosing one for
+  # the client would call a function it may not have meant.
+  def call(conn, {:error, {:rpc_ambiguous, candidates}}) do
+    signatures =
+      Enum.map_join(candidates, ", ", fn fn_def ->
+        params = Enum.map_join(fn_def.args, ", ", &"#{&1.name} => #{&1.type}")
+        "#{fn_def.schema}.#{fn_def.name}(#{params})"
+      end)
+
+    error(conn, 300, %{
+      code: "PGRST203",
+      message: "Could not choose the best candidate function between: #{signatures}",
+      details: nil,
+      hint:
+        "Try renaming the parameters or the function itself in the database " <>
+          "so function overloading can be resolved"
+    })
+  end
+
   # PATCH/PUT/DELETE on /rpc/<fn> is unsupported (PGRST101, 405).
   def call(conn, {:error, {:rpc_invalid_method, method}}) do
     error(conn, 405, %{
@@ -121,11 +141,35 @@ defmodule Bier.Plugs.FallbackController do
     })
   end
 
+  # A CSV body whose quoting is not well-formed: a quote never closed, text
+  # after a closing quote, a quote inside a bare field. Upstream answers with
+  # cassava's own parse error as the message; the code and status are the same.
+  def call(conn, {:error, :invalid_csv}) do
+    error(conn, 400, %{
+      code: "PGRST102",
+      message: "The request body is not valid CSV",
+      details: nil,
+      hint: nil
+    })
+  end
+
   # ---- mutation body parse errors (400 PGRST102) --------------------------
   def call(conn, {:error, :invalid_json}) do
     error(conn, 400, %{
       code: "PGRST102",
       message: "Empty or invalid json",
+      details: nil,
+      hint: nil
+    })
+  end
+
+  # A CSV or form body that is not UTF-8. A JSON one already fails to decode
+  # (`:invalid_json`); these two are split on bytes and would only fail later,
+  # when the rows are re-encoded as JSON for the statement.
+  def call(conn, {:error, :invalid_body_encoding}) do
+    error(conn, 400, %{
+      code: "PGRST102",
+      message: "The request body is not valid UTF-8",
       details: nil,
       hint: nil
     })
@@ -535,6 +579,11 @@ defmodule Bier.Plugs.FallbackController do
     range_not_satisfiable(conn, range_details(reason))
   end
 
+  # A filter the executor could not render (an unknown operator or quantifier,
+  # a bad `is` value), reported as a value rather than thrown: the call path
+  # returning SETOF relation catches the throw to keep its own error shape.
+  def call(conn, {:error, {:bad_request, _reason}}), do: call(conn, {:error, :unprocessable})
+
   # ---- query parsing errors (PGRST100) ------------------------------------
   def call(conn, {:error, reason})
       when reason in [
@@ -724,6 +773,7 @@ defmodule Bier.Plugs.FallbackController do
   defp error(conn, status, body, opts \\ []) do
     response = Bier.ErrorPayload.encode(body, verbosity(conn))
     code = body_code(body)
+    status = sendable_status(status)
 
     conn
     |> Vary.mark_error()
@@ -732,6 +782,16 @@ defmodule Bier.Plugs.FallbackController do
     |> maybe_proxy_status(code)
     |> put_extra_headers(Keyword.get(opts, :headers, []))
     |> send_resp(status, response)
+  end
+
+  # A raise picks its own status (`PT<nnn>`, or the `status` of a `PGRST`
+  # raise), and any number from 100 to 599 gets this far. One the server has no
+  # reason phrase for cannot be written — the attempt raises, and the client
+  # got a bare 500 with the raise's message, details and hint lost. The
+  # envelope is answered as a 500 instead; `config :plug, :statuses` in the host
+  # application makes such a status sendable.
+  defp sendable_status(status) do
+    if Bier.Guc.sendable_status?(status), do: status, else: 500
   end
 
   # Every PostgREST-originated error carries `Proxy-Status: PostgREST; error=<code>`

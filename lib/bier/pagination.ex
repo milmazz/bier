@@ -230,11 +230,17 @@ defmodule Bier.Pagination do
   defp put_window(plan, {lower, upper}),
     do: %{plan | offset: lower, limit: max(upper - lower + 1, 0)}
 
+  # The cap bounds the top-level window here, and is left on the plan as
+  # `:max_rows` for the read builder to apply to every embedded resource: upstream
+  # restricts each node of the read tree (`treeRestrictRange`, `Plan.hs`
+  # L563-L568), and only the builder knows where the embeds are.
   defp apply_max_rows(plan, nil), do: plan
-  defp apply_max_rows(%{limit: nil} = plan, max_rows), do: %{plan | limit: max_rows}
+
+  defp apply_max_rows(%{limit: nil} = plan, max_rows),
+    do: plan |> Map.put(:limit, max_rows) |> Map.put(:max_rows, max_rows)
 
   defp apply_max_rows(%{limit: limit} = plan, max_rows),
-    do: %{plan | limit: min(limit, max_rows)}
+    do: plan |> Map.put(:limit, min(limit, max_rows)) |> Map.put(:max_rows, max_rows)
 
   @doc """
   Render the `Content-Range` header value.

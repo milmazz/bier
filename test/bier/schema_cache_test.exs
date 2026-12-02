@@ -33,7 +33,9 @@ defmodule Bier.SchemaCacheTest do
         relations: %{{"public", "users"} => :fake_relation},
         functions: %{{"public", "fn"} => [:fake_overload]},
         media_handlers: [:fake_handler],
-        schema_comment: "a comment"
+        schema_comment: "a comment",
+        # What `load!/4` stamps on every successful load; `loaded?/1` reads it.
+        generation: make_ref()
       }
 
       assert :ok = SchemaCache.put(name, cache)
@@ -49,12 +51,23 @@ defmodule Bier.SchemaCacheTest do
       assert :persistent_term.get({Bier, :schema_cache, name}) == cache
     end
 
-    test "loaded?/1 is false for a present but empty snapshot" do
+    test "loaded?/1 is false for a snapshot no introspection produced" do
       name = unique_name()
       on_exit(fn -> :persistent_term.erase({Bier, :schema_cache, name}) end)
 
       assert :ok = SchemaCache.put(name, %SchemaCache{})
       refute SchemaCache.loaded?(name)
+    end
+
+    # #184: "loaded" is "an introspection completed", not "it found a table".
+    # An RPC-only API has no relations and is loaded all the same.
+    test "loaded?/1 is true for a loaded snapshot that holds no relations" do
+      name = unique_name()
+      on_exit(fn -> :persistent_term.erase({Bier, :schema_cache, name}) end)
+
+      assert :ok = SchemaCache.put(name, %SchemaCache{generation: make_ref()})
+      assert SchemaCache.relations(name) == %{}
+      assert SchemaCache.loaded?(name)
     end
   end
 

@@ -27,8 +27,8 @@ children = [
 | `events_path` | `"events"` | Reserved top-level path segment. Change it if you expose a relation named `events`. |
 | `events_heartbeat_interval` | `15_000` | ms of silence before a `: keepalive` comment is sent. |
 | `events_publication` | `nil` | Name of an operator-created `PUBLICATION` to stream as a WAL change feed. |
-| `events_buffer_size` | `1024` | Ring-buffer entries retained per table, for `Last-Event-ID` resume. |
-| `events_max_tx_events` | `10_000` | Per-transaction event cap before the transaction is dropped and a reset is announced. A fixed, non-configurable 64 MiB cap on a transaction's accumulated event payload applies alongside it (see [Limits](#limits)). |
+| `events_buffer_size` | `1024` | Ring-buffer entries retained per table, for `Last-Event-ID` resume. A resume cannot reach back across a transaction that put more events than this on one table (see [Limits](#limits)). |
+| `events_max_tx_events` | `10_000` | Per-transaction event cap before the transaction is dropped and a reset is announced. A fixed, non-configurable 64 MiB cap on a transaction's accumulated event payload applies alongside it. It also sets how far a subscriber may fall behind before it is disconnected: this many messages plus 1,000 (see [Limits](#limits)). |
 
 The endpoint is enabled as soon as *either* `events_channels` lists a
 channel or `events_publication` names a publication; with neither set the
@@ -87,6 +87,21 @@ const es = new EventSource(`/events?channel=orders&access_token=${jwt}`);
 Note that query strings tend to end up in server logs; prefer the
 `Authorization` header for non-browser clients.
 
+"Exactly like API requests" includes what happens after the signature
+checks out. A subscription request enters the same auth context a read does,
+once, before anything else is looked at: the connecting role switches to the
+token's role (or the anonymous role), the `request.*` settings are
+populated, and `db_pre_request` runs if one is configured. So a token naming
+a role that does not exist, or one the connecting role was never granted, is
+refused here as it is on `GET /<relation>` — also for a `channel=`-only
+subscription, which is otherwise not role-gated — and whatever your
+`db_pre_request` hook raises (a revoked token, a missing API key) is the
+response. A hook that switches roles (`SET LOCAL ROLE`) decides the role a
+`table=` subscription is authorized as, now and on every later recheck, as
+it decides the role of a read. This costs one short database transaction per subscription request. An
+instance with neither `jwt_secret` nor `db_anon_role` has no auth context:
+it skips all of this, and ignores a token entirely.
+
 The token is verified at connect time, and the stream is then bounded by
 its `exp` (plus the same 30s skew allowance the request path uses): when
 the token lapses the stream ends with a terminal
@@ -108,11 +123,13 @@ subscriptions follow the same "auth before existence" ordering:
 | Status | Code | When |
 |---|---|---|
 | 401 | `PGRST3xx` | JWT missing/invalid, same as the rest of the API. Checked first. |
+| 401 | `22023` (raw `SQLSTATE`) | The JWT's role does not exist in `pg_roles`. The role switch fails exactly as it does for an API request with the same token (see the [API reference](api.md#errors)) — never a 500 or a hang. Checked second, with the two rows below, when the request enters its auth context (see [Authentication](#authentication)). |
+| 403 | `42501` (raw `SQLSTATE`) | The JWT's role exists, but the connecting role may not assume it (`permission denied to set role`). |
+| *varies* | *varies* | Whatever `db_pre_request` raises, rendered as it is for an API request. |
 | 400 | `BIER002` | Neither a `channel` nor a `table` query parameter was supplied. |
 | 404 | `BIER001` | A requested channel is not in `events_channels`. |
 | 503 | `BIER004` | The instance's WAL change feed was given up on after repeated failures (see [Enabling](#enabling)): any request with a `table=` subscription — and so every `Last-Event-ID` resume — is refused until the instance is restarted. `channel=`-only requests are unaffected. Checked after authorization and the `BIER003` checks. |
-| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, is in a schema the role has no `USAGE` on, leaves the role no `SELECT`-able column, or names a role the authenticator may not assume — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. |
-| 400 | `42704` (raw `SQLSTATE`) | The JWT's role does not exist in `pg_roles` — surfaced like any other Postgres error (see the [API reference](api.md#errors)), never a 500 or a hang. |
+| 404 | `BIER003` | A requested table doesn't exist, isn't a table the publication streams under its own name (a view, materialized view, or foreign table; a partitioned table whose publication isn't `publish_via_partition_root = true`; a partition whose changes are published under its partitioned ancestor — see [Partitioned tables](#partitioned-tables)), isn't in the configured publication, has RLS enabled, is in a schema outside `db_schemas`, is in a schema the role has no `USAGE` on, or leaves the role no `SELECT`-able column — one indistinguishable shape for every one of them (see [Change feed (WAL)](#change-feed-wal)); also returned for any `table=` request when `events_publication` isn't configured at all. (A role the connecting role may not assume never gets this far: it is the `403 42501` above.) |
 | 406 | `PGRST107` | `Accept` excludes `text/event-stream`. |
 | 405 | `PGRST117` | Any method other than `GET` or `OPTIONS`. |
 
@@ -134,15 +151,21 @@ pretend otherwise:
   rows, notify a key and fetch the row through the regular API
   (see the tutorial for the pattern).
 * **Ordering** follows Postgres's notification queue per connection.
-* **Slow clients buffer in their own mailbox.** Delivery to each subscriber
-  is a plain Erlang message send; if a client reads slower than events
-  arrive, the backlog piles up in that subscriber's Bandit connection
-  process mailbox, affecting only that one subscriber — the listener
-  process and every other subscriber are unaffected. For `channel=`
-  (NOTIFY) delivery this backlog is unbounded; a mailbox-size guard is
-  possible future hardening and is not currently implemented. `table=`
-  (WAL) delivery *is* guarded: a subscriber past ~1,000 queued frames is
-  disconnected and resumes by cursor — see [Limits](#limits).
+* **Slow clients are disconnected, not buffered without limit.** Delivery to
+  each subscriber is a plain Erlang message send; if a client reads slower
+  than events arrive, the backlog piles up in that subscriber's Bandit
+  connection process mailbox, affecting only that one subscriber — the
+  listener process and every other subscriber are unaffected. Once more than
+  `events_max_tx_events` + 1,000 messages (11,000 at the defaults) are
+  waiting there, the stream is ended (telemetry reason `:overloaded`). For
+  `channel=` (NOTIFY) delivery there is nothing to resume from: what was
+  queued is dropped, `EventSource` reconnects after its `retry:` delay, and
+  the subscription carries on from the live head — the same at-most-once
+  loss as any other disconnect. The mark bounds a burst as well as a slow
+  reader: that many notifications arriving faster than one connection can
+  write them (a transaction that notifies a channel tens of thousands of
+  times, say) can disconnect a client that was keeping up. `table=` (WAL)
+  delivery resumes by cursor — see [Limits](#limits).
 
 ## Telemetry
 
@@ -199,6 +222,16 @@ connecting role has the `REPLICATION` attribute (or is a superuser). The
 raised error names the exact statement to run for whichever precondition is
 missing.
 
+`events_publication` is the publication's name exactly as PostgreSQL stores
+it, case included, and that one spelling is used everywhere: for the boot
+check, for authorizing subscriptions, and for the replication stream.
+PostgreSQL folds an unquoted name to lower case, so `CREATE PUBLICATION
+BierEvents …` creates `bierevents` and that is the name to configure; a
+publication created as `"BierEvents"` is configured as `BierEvents`. When
+the configured name does not exist but one differing only in case does, the
+boot error names it. (A name may not contain quotes, backslashes, commas or
+null bytes — see [Configuration](configuration.md#validators).)
+
 The feed runs under its own supervisor inside the instance
 (`Bier.Wal.Supervisor`: the ring buffer, then the replication consumer), so
 its failures stay its own. The consumer is built not to crash on anything
@@ -206,7 +239,22 @@ transient — a dropped connection reconnects, a failed slot creation retries
 on a backoff — and when it does crash it restarts on that supervisor's
 budget, never the instance's: the HTTP API, RPC and `channel=` events keep
 serving throughout, and table subscribers get a `stream_restarted` reset
-(see [Resume and reset](#resume-and-reset)). A crash of the ring buffer
+(see [Resume and reset](#resume-and-reset)).
+
+A stream that fails *after* it started is restarted too, but not at any
+speed. One that had been running for at least five seconds is restarted at
+once, like any dropped connection. One that ended sooner — a
+`START_REPLICATION` the server refuses, or, before PostgreSQL 18, a
+publication dropped under a running feed, which then fails on every change it
+decodes — earns its
+successor a delay on the same backoff slot creation uses (500ms, doubling to
+a 30s ceiling), logged as a warning each time. Every stream that does start
+is announced with `stream_restarted`, because whatever changed between two
+streams is gone; the backoff is what keeps a feed that cannot stay up from
+turning that into a reset, and a re-bootstrapping `GET` from every
+subscriber, many times a second. Such a feed is not given up on: it heals by
+itself once the cause is removed (the publication recreated, say), and
+`GET /ready/wal` keeps answering `200` in the meantime — watch the log. A crash of the ring buffer
 restarts the consumer with it and ends in the same `stream_restarted`
 reset — possibly preceded by a `history_evicted` one for tables whose
 transaction committed in the instant the buffer was down.
@@ -288,15 +336,25 @@ pool connection.
 
 Every `table=` refusal is **byte-identical** — the same `404 BIER003` body
 for a given request, whatever the reason — but **not time-identical**. A name in a schema outside
-`db_schemas`, one using the reserved `bier:` prefix, and any `table=`
+`db_schemas`, one using the reserved `bier:` prefix or holding a line break
+(the name is written as the frame's `event:` field, where a line break would
+start a field of its own), and any `table=`
 request when `events_publication` is not configured are all refused without
-a database round trip; the existence, table-kind, publication, RLS,
-privilege and role-membership checks all run in one query, in a short
+a database round trip *of their own*; the existence, table-kind, publication,
+RLS, privilege and role-membership checks all run in one query, in a short
 transaction of its own. A client timing refusals can therefore tell
 "refused by the instance's configuration" from "checked against the
 database". That is a deliberate trade: the round-trip gap reveals only
 configuration the operator chose. The one query's own cost is not equalized
 either, but bier adds no data- or existence-dependent branch around it.
+
+What the gap is measured against depends on whether auth is configured. With
+`jwt_secret` or `db_anon_role` set, every subscription request has already
+made one round trip by this point — entering its auth context (see
+[Authentication](#authentication)) — so a configuration-only refusal costs
+that one round trip and a database-checked refusal costs two. On an instance
+with no auth configured there is no auth context, and a configuration-only
+refusal touches the database not at all.
 
 ### Partitioned tables
 
@@ -401,7 +459,7 @@ a resume cursor; `data:` is one JSON object per row-level change:
 
 ```
 event: orders
-id: 0/1A2B3C40.2
+id: 0/1A2B3C40.2@7412345678901234567:1
 data: {"type":"UPDATE","schema":"api","table":"orders",
        "commit_at":"2026-08-24T03:11:30.972793Z",
        "row":{"id":3,"name":"grace","payload":{"answer":42},"tags":"{a,b}"},
@@ -481,9 +539,28 @@ table you also exclude from `UPDATE`/`DELETE` in the publication (e.g.
 ### Resume and reset
 
 Every frame's `id:` is a cursor — `<commit LSN>.<sequence within that
-transaction>`. LSNs are global and monotonically increasing, so **one
-cursor covers every subscribed table on the connection**, exactly like
-SSE's own single `Last-Event-ID`.
+transaction>@<cluster>:<timeline>`, for example
+`1A/2B3C40.2@7412345678901234567:1`. LSNs are global and
+monotonically increasing, so **one cursor covers every subscribed table on
+the connection**, exactly like SSE's own single `Last-Event-ID`. Treat it as
+opaque: store it and send it back, nothing else.
+
+The cluster and the timeline are the PostgreSQL server's own
+(`IDENTIFY_SYSTEM`). The timeline is what PostgreSQL increments whenever a
+standby is promoted or a point-in-time recovery ends. Those are the occasions
+on which a server issues, for different changes, LSNs that clients may
+already hold: a standby that was behind when it took over starts again from
+where *it* was. The cluster is its system identifier, fixed when the cluster
+is initialised: a different cluster — a blue/green cutover, a `pg_upgrade`, a
+restored dump — begins again at timeline 1, and its LSNs mean something else
+entirely. A position alone cannot tell such histories apart; the pair can, so
+a cursor from another cluster or timeline is answered with `bier:reset`
+(`stream_restarted`) whatever its position. Two things follow from both being
+the server's and not Bier's: a cursor stays valid across Bier nodes attached
+to the same database, and a cursor without the suffix is still accepted — it
+is what releases up to v0.4.0 issued, and what this one issues if the server
+does not report them. Such a cursor resumes by position alone, as it always
+did, without that check.
 
 Reconnecting with `Last-Event-ID` (which `EventSource` sends automatically
 on its own reconnects) replays everything strictly after that cursor, then
@@ -512,7 +589,7 @@ defines exactly three reset reasons:
 
 | Reason | When |
 |---|---|
-| `stream_restarted` | The replication consumer (re)connected — a fresh temporary slot always begins at the current LSN. Every currently-open table subscriber gets this pushed live, mid-stream, and a connection that resumes with a cursor minted before that restart gets it too: everything before the restart is gone, for every subscriber. |
+| `stream_restarted` | The replication consumer (re)connected — a fresh temporary slot always begins at the current LSN. Every currently-open table subscriber gets this pushed live, mid-stream, and a connection that resumes with a cursor minted before that restart gets it too: everything before the restart is gone, for every subscriber. A cursor issued on another timeline (before a failover or a point-in-time recovery) gets it as well, even when its position is one the current stream could serve. |
 | `history_evicted` | A connection resumes with a cursor from the current stream that the ring buffer can no longer replay: it aged out, an oversized transaction dropped that table's history, or a DDL changed the table's columns. History is still flowing — this subscription merely fell behind. Also pushed live, mid-stream, for the tables of a transaction that was delivered but could not be recorded for resume because the ring buffer was momentarily unavailable. |
 | `transaction_too_large` | A single transaction exceeded `events_max_tx_events`, or accumulated more than 64 MiB of event payload; its events are dropped rather than delivered, and every table it touched gets this pushed live (see [Limits](#limits)). |
 
@@ -550,6 +627,13 @@ rather than handed back to a pool as if it were reusable. A consumer
 restart does **not** end the stream: it arrives as a `bier:reset` on a
 connection that stays open.
 
+A `channel=`-only stream that the server ends (its token expired) leaves an
+HTTP/1.1 connection open and reusable, and a client — or a proxy pooling
+upstream connections — may send its next request on it. The subscription
+itself ends with the stream: it is removed from the instance's registry
+before the response completes, so whatever is requested next on that
+connection receives only what it subscribes to, once.
+
 When the server ends a stream deliberately, it says why first, with one
 terminal frame, then closes the connection:
 
@@ -560,7 +644,7 @@ data: {"reason":"revoked"}
 
 | Reason | When | What the client should do |
 |---|---|---|
-| `revoked` | A schema reload found the role no longer authorized for a subscribed table (its last visible column, the table's publication membership, or the table itself is gone), or the role itself was dropped. A failed or interrupted re-check never revokes — the subscription stands until a reload can actually confirm the loss. | Stop. Reconnecting gets the refusal instead of a stream — `404 BIER003`, or `400 42704` for a dropped role (see [Errors](#errors)). Subscribe again once access is restored. |
+| `revoked` | A schema reload found the role no longer authorized for a subscribed table (its last visible column, the table's publication membership, or the table itself is gone), or the role itself was dropped. A failed or interrupted re-check never revokes — the subscription stands until a reload can actually confirm the loss. | Stop. Reconnecting gets the refusal instead of a stream — `404 BIER003`, or `401 22023` for a dropped role (see [Errors](#errors)). Subscribe again once access is restored. |
 | `token_expired` | The JWT that opened the stream reached its `exp` (plus 30s skew). | Open a new `EventSource` with a fresh token, passing `?last_event_id=` to resume (see [Authentication](#authentication)). |
 | `feed_stopped` | The instance's WAL change feed was given up on (see [Enabling](#enabling)). Also closes a subscription mixing `channel=` and `table=`. | Stop. Table subscriptions get `503 BIER004` until the instance is restarted; a `channel=`-only subscription still works. |
 
@@ -602,7 +686,13 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
   ceiling in mind.
 * **One temporary replication slot per instance**, minted at boot and
   re-minted on every consumer restart; it counts against PostgreSQL's
-  `max_replication_slots` (default `10`) like any other slot.
+  `max_replication_slots` (default `10`) like any other slot. The slot holds
+  back WAL only as far as the consumer has confirmed, and it confirms on
+  every keepalive PostgreSQL sends — also for WAL it had nothing to deliver
+  from, such as writes to unpublished tables — not just when the server asks
+  for a reply. How promptly the slot's `confirmed_flush_lsn` advances
+  therefore does not depend on `wal_sender_timeout`, including when that is
+  set to `0`.
 * **RLS tables refuse subscription** in v1 — per-event row-security
   evaluation is future work.
 * **Partitioned tables need `publish_via_partition_root = true`.** Without
@@ -612,21 +702,59 @@ exactly as after a `bier:reset` (or resume with `?last_event_id=` after a
 * **A table whose name begins with `bier:` cannot be subscribed** — that
   prefix is reserved for the stream's own control frames (`event:
   bier:reset`, `event: bier:closed`), and `events_channels` is held to the
-  same reservation at boot.
+  same reservation at boot. Nor can a table whose name holds a line break
+  (CR or LF), and an `events_channels` entry holding one is refused at
+  boot: the name is the frame's `event:` field, and a line break there
+  would let the name add fields of its own to every frame.
 * **Table names containing a literal `.` must be written schema-qualified**
   — the qualifier is split off at the first dot only, so the bare form is
   unaddressable.
+* **A channel or table whose name contains a comma cannot be requested** —
+  `channel=` and `table=` are comma-separated lists, and there is no way to
+  escape one.
+* **Channel names are case-sensitive, and listened to exactly as written in
+  `events_channels`.** PostgreSQL folds an unquoted name to lower case, so
+  `NOTIFY Orders, '…'` is delivered on `orders`: an entry spelled `"Orders"`
+  only ever receives `NOTIFY "Orders", '…'` or `pg_notify('Orders', '…')`.
 * **A multi-table subscription resets as a whole** when any one of its
   tables loses history (see [Resume and reset](#resume-and-reset) above).
-* **Connections that stop reading are disconnected** once ~1,000 frames
-  back up in their mailbox — bounded memory by construction; reconnecting
-  with the cursor resumes from the ring buffer.
+* **A cursor names the cluster and the timeline it was issued on, and
+  nothing finer.** A copied data directory started without recovery keeps
+  both, so a cursor from before the copy is judged by its position alone. So
+  is a cursor that carries no suffix. And a node running v0.4.0 or earlier
+  does not recognize the suffix at all: it treats such a cursor like any
+  other it cannot parse and starts at the live head, with no reset, so finish
+  upgrading every node before clients that hold new cursors can reach an old
+  one.
+* **Connections that stop reading are disconnected** once more than
+  `events_max_tx_events` + 1,000 messages (11,000 at the defaults) back up
+  in their mailbox — bounded memory by construction; reconnecting with the
+  cursor resumes from the ring buffer. The mark follows
+  `events_max_tx_events` because a committed transaction is delivered in one
+  burst: a subscriber that is fully caught up holds the whole transaction
+  for a moment, so the mark has to clear the largest transaction the feed
+  delivers. Raising `events_max_tx_events` raises, with it, what one stalled
+  connection can hold.
+* **A resume cannot reach back across a transaction larger than
+  `events_buffer_size`.** Every event of a transaction carries the same
+  commit LSN, and the ring keeps the most recent `events_buffer_size` events
+  of each table. Once one transaction has put more than that many events on
+  a table, only its tail can be replayed: a client reconnecting with a
+  cursor from earlier in that transaction, or from before it, gets
+  `bier:reset` `history_evicted`. Live delivery is not affected — the whole
+  transaction reaches every connected subscriber. At the defaults (a ring
+  of 1,024 against a cap of 10,000) a transaction of 1,025 to 10,000 events
+  on one table is delivered in full and is resumable only from its last
+  1,024. Set `events_buffer_size` to at least `events_max_tx_events` if a
+  reconnect has to be able to resume across the largest transaction you
+  deliver, at the memory cost described below.
 * **`REPLICA IDENTITY` governs `old`** — see above.
 * **The ring buffer retains history for every published table**, subscribed
   or not, so its footprint is `published tables × events_buffer_size`
   entries — not `events_buffer_size` overall. (Column metadata is stored
-  once per table rather than per entry, so an entry costs about its row
-  payload.) Scope the publication to the tables that are actually
+  once per table rather than per entry, and a retained entry holds a copy of
+  its own values rather than a slice of the network read it arrived in, so
+  an entry costs about its row payload.) Scope the publication to the tables that are actually
   subscribable rather than reaching for `FOR ALL TABLES`.
 * **A DDL that changes a table's columns invalidates that table's buffered
   history**, because entries retained from before the change were decoded

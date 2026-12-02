@@ -16,10 +16,14 @@ defmodule Bier.Response do
   pagination (`Content-Range`, 200/206) and out-of-bounds offsets.
 
   Options: `:columns` (CSV column order), `:status` (override status for
-  mutations, e.g. 201).
+  mutations, e.g. 201), `:rows` (the number of rows in `body`, when the caller
+  already has it; otherwise the body is decoded to count them), `:guc` (what a
+  routine left in `response.headers` / `response.status`, `Bier.Guc.read/2`:
+  its status replaces the response's, and each of its headers the response's
+  own of that name — `overrideStatusHeaders`, `Response.hs`).
   """
   def render(conn, body, count, plan, count_mode, media, opts \\ []) do
-    rows = row_count(body)
+    rows = opts[:rows] || row_count(body)
     offset = plan_offset(plan)
     total = if count_mode == :none, do: nil, else: count
 
@@ -36,7 +40,8 @@ defmodule Bier.Response do
           |> put_resp_header("content-type", MediaType.content_type(media))
           |> put_resp_header("content-range", range)
           |> put_resp_header("content-length", Integer.to_string(byte_size(out)))
-          |> send_resp(status, out)
+          |> Bier.Guc.put_headers(opts[:guc])
+          |> send_resp(Bier.Guc.status(opts[:guc], status), out)
 
         {:error, _} = err ->
           err

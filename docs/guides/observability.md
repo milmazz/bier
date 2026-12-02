@@ -173,8 +173,10 @@ never collide with table names — exposing:
 * `GET /live` — `200` whenever the instance's process is up (pure liveness,
   no dependency checks).
 * `GET /ready` — `200` when `Bier.Health.ready?/1` holds, `503` otherwise.
-  Ready means: the schema cache is populated **and** the database answers a
-  trivial query (`SELECT 1`). The schema-cache check runs first and
+  Ready means: the schema cache has been loaded **and** the database answers
+  a trivial query (`SELECT 1`). "Loaded" is that an introspection completed,
+  whatever it found — an instance whose exposed schemas hold only functions,
+  or no objects at all yet, is ready. The schema-cache check runs first and
   short-circuits, so an instance with no cache yet reports `503` without
   touching the connection pool.
 * `GET /ready/wal` — the WAL change feed on its own
@@ -268,7 +270,12 @@ JSON diagnostics, mirroring PostgREST's stderr behavior:
 * **PGRST002** — `"Could not query the database for the schema cache.
   Retrying."` — schema-cache introspection failed, on boot or on reload
   (logged from `Bier.SchemaCache.load!/3`, which then re-raises so the
-  caller's own failure handling still runs).
+  caller's own failure handling still runs). The text is PostgREST's, word
+  for word; Bier itself schedules no retry. A load that fails at boot fails
+  `Bier.start_link/1` (see
+  [Postgres connection & pool](configuration.md#postgres-connection-pool)),
+  and a reload that fails keeps the previous snapshot serving until the next
+  reload signal.
 
 Each is a single `Logger.error/2` call whose *message* is the JSON envelope
 `{code, message, details, hint}` — `details` is the underlying exception

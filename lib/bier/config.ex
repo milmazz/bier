@@ -9,6 +9,7 @@ defmodule Bier.Config do
   properly.
   """
 
+  alias Bier.JWT.Keys
   alias Bier.JWT.RoleClaim
 
   # Schemas PostgREST v16.0 refuses to expose through `db-schemas`
@@ -20,7 +21,9 @@ defmodule Bier.Config do
   """
   @type router_opts :: [
           port: pos_integer(),
-          scheme: :http | :https
+          scheme: :http | :https,
+          keyfile: String.t(),
+          certfile: String.t()
         ]
 
   @type t :: %__MODULE__{
@@ -31,7 +34,7 @@ defmodule Bier.Config do
           database: String.t(),
           username: String.t() | nil,
           password: String.t() | nil,
-          ssl: boolean(),
+          ssl: boolean() | keyword(),
           pool_size: pos_integer(),
           db_pool_max_idletime: pos_integer() | nil,
           server_host: String.t(),
@@ -57,6 +60,7 @@ defmodule Bier.Config do
           db_channel: String.t(),
           db_channel_enabled: boolean(),
           jwt_secret: String.t() | nil,
+          jwt_keys: Keys.t() | nil,
           jwt_secret_is_base64: boolean(),
           jwt_aud: String.t() | nil,
           jwt_role_claim_path: RoleClaim.t(),
@@ -87,8 +91,9 @@ defmodule Bier.Config do
   # whenever one of them fails to start or crashes — a port already in use at
   # boot is enough. Nothing that prints it may print the secrets.
   # `app_settings` is on the list because `app.settings.*` is where an API's
-  # own secrets conventionally live.
-  @derive {Inspect, except: [:password, :jwt_secret, :app_settings]}
+  # own secrets conventionally live, and `jwt_keys` because the key built from
+  # an HMAC secret is that secret.
+  @derive {Inspect, except: [:password, :jwt_secret, :jwt_keys, :app_settings]}
   defstruct [
     :router,
     :hostname,
@@ -100,6 +105,7 @@ defmodule Bier.Config do
     :db_max_rows,
     :db_pre_request,
     :jwt_secret,
+    :jwt_keys,
     :jwt_aud,
     :server_cors_allowed_origins,
     :db_profile_default,
@@ -174,10 +180,14 @@ defmodule Bier.Config do
   @spec new(Keyword.t(), Keyword.t()) :: {:ok, t()} | {:error, String.t()}
   def new(opts, schema) do
     with {:ok, conf} <- validate_schema(opts, schema),
+         :ok <- validate_router_tls(conf[:router]),
+         :ok <- validate_port("server-port", get_in(conf, [:router, :port])),
+         :ok <- validate_port("admin-server-port", conf[:admin_server_port]),
          :ok <-
            validate_admin_server_port(conf[:admin_server_port], get_in(conf, [:router, :port])),
          :ok <- validate_db_schemas(Keyword.fetch!(conf, :db_schemas)),
          :ok <- validate_jwt_secret(conf[:jwt_secret]),
+         :ok <- validate_jwt_secret_not_pem(conf[:jwt_secret]),
          :ok <- validate_jwt_aud(conf[:jwt_aud]),
          :ok <- validate_db_channel(conf[:db_channel]),
          :ok <- validate_socket_mode(Keyword.get(conf, :server_unix_socket_mode, "660")),
@@ -186,8 +196,24 @@ defmodule Bier.Config do
          :ok <- validate_events_path(Keyword.get(conf, :events_path, "events")),
          :ok <- validate_events_publication(conf[:events_publication]),
          {:ok, conf} <- decode_jwt_secret(conf),
+         # Again on the secret as it will be used: `jwt-secret-is-base64` over a
+         # PEM key is the same key.
+         :ok <- validate_jwt_secret_not_pem(conf[:jwt_secret]),
+         :ok <- validate_jwt_secret_oct_keys(conf[:jwt_secret]),
          {:ok, conf} <- parse_jwt_role_claim_key(conf) do
-      {:ok, struct!(__MODULE__, conf)}
+      {:ok, struct!(__MODULE__, build_jwt_keys(conf))}
+    end
+  end
+
+  # Build the verification keys once, from the secret as it will be used (after
+  # any base64 decoding), so that verifying a token never parses the secret
+  # again — the counterpart of PostgREST's `decodeJWKS`, which fills
+  # `configJWKS` when the configuration is read. `jwt_secret` keeps the text:
+  # whether auth is configured at all is still asked of it.
+  defp build_jwt_keys(conf) do
+    case conf[:jwt_secret] do
+      nil -> conf
+      secret -> Keyword.put(conf, :jwt_keys, Keys.build(secret))
     end
   end
 
@@ -267,6 +293,99 @@ defmodule Bier.Config do
     else
       {:error, "The JWT secret must be at least 32 characters long."}
     end
+  end
+
+  @doc """
+  An HMAC key given as a `"kty": "oct"` JWK — on its own or in a JWK Set — must
+  be at least 32 bytes long, like a text secret. `validate_jwt_secret/1` cannot
+  see it: that measures the secret's text, and the JSON around a key is always
+  longer than 32 bytes, so `{"kty":"oct","k":""}` passed and anyone could sign a
+  token with the empty key.
+
+  Takes the secret as it will be used, after any `jwt-secret-is-base64`
+  decoding. A text secret is not judged here. Bier-only and boot-only, like
+  `validate_jwt_secret_not_pem/1`.
+  """
+  @spec validate_jwt_secret_oct_keys(String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_jwt_secret_oct_keys(nil), do: :ok
+
+  def validate_jwt_secret_oct_keys(secret) when is_binary(secret) do
+    if Enum.all?(Keys.oct_jwk_sizes(secret), &(&1 >= 32)) do
+      :ok
+    else
+      {:error,
+       ~s|The JWT secret holds an "oct" JWK whose key ("k") is shorter than 32 bytes. | <>
+         "An HMAC key must be at least 32 bytes long."}
+    end
+  end
+
+  @doc """
+  A PEM-encoded key is not a form `jwt-secret` takes. Nothing would reject it
+  on its own: a text that is neither a JWK nor a JWK Set is an HMAC secret, so
+  a PEM public key would boot cleanly and Bier would then accept HS256 tokens
+  signed *with the public key's text* — which is public. Refusing it at boot,
+  with a pointer at the JWK form, turns that silent misconfiguration into a
+  message.
+
+  The test is for a line that opens a PEM block (`-----BEGIN <LABEL>-----`),
+  which no JWK has; a byte-order mark or a text preamble before the first
+  block does not hide it. The same key without its armor — a DER public key or
+  certificate, as bytes or as base64 in either alphabet — is refused too, and
+  the check runs again on the secret after `jwt-secret-is-base64` decoding.
+  Bier-only and boot-only — PostgREST has no such check, so the CLI parse
+  layer (`--dump-config`) does not run it, like the `db-schemas` emptiness
+  rules.
+  """
+  @spec validate_jwt_secret_not_pem(String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_jwt_secret_not_pem(nil), do: :ok
+
+  def validate_jwt_secret_not_pem(secret) when is_binary(secret) do
+    if pem_armor?(secret) or der_public_key?(secret) do
+      {:error,
+       "The JWT secret is a PEM-encoded key, which is not supported: it would be used as a " <>
+         "shared HMAC secret. Convert the key to a JWK (a JSON object with \"kty\") or a " <>
+         "JWK Set and configure that as jwt-secret."}
+    else
+      :ok
+    end
+  end
+
+  # The same key without its PEM armor: the base64 of a DER public key or
+  # certificate, which is how some identity providers hand a realm's key out
+  # (`MIIBIjANBgkq…`). Text that base64-decodes to a well-formed
+  # SubjectPublicKeyInfo, RSAPublicKey or X.509 certificate is not a shared
+  # secret anyone chose.
+  #
+  # The secret is tried as it stands too: `jwt-secret-is-base64` over such a
+  # value leaves the DER bytes themselves. And in both base64 alphabets, padded
+  # or not, since either is published.
+  defp der_public_key?(secret) do
+    Enum.any?([secret | base64_decodings(secret)], fn der ->
+      Enum.any?([:SubjectPublicKeyInfo, :RSAPublicKey, :Certificate], &der?(&1, der))
+    end)
+  end
+
+  defp base64_decodings(secret) do
+    text = String.replace(secret, ~r/\s/, "")
+
+    for decode <- [&Base.decode64/2, &Base.url_decode64/2],
+        {:ok, decoded} <- [decode.(text, padding: false)],
+        do: decoded
+  end
+
+  # A PEM block opens with `-----BEGIN <LABEL>-----` at the start of a line.
+  # What may stand before the first block is not part of the key: whitespace,
+  # a byte-order mark, the attributes `openssl` prints above it. A secret that
+  # merely holds `-----BEGIN` somewhere in a line is still a secret.
+  defp pem_armor?(secret),
+    do: Regex.match?(~r/^(?:\xEF\xBB\xBF)?[ \t]*-----BEGIN [A-Z0-9 ]+-----/m, secret)
+
+  defp der?(type, der) do
+    is_tuple(:public_key.der_decode(type, der))
+  rescue
+    _error -> false
+  catch
+    _kind, _reason -> false
   end
 
   @doc """
@@ -484,10 +603,69 @@ defmodule Bier.Config do
   end
 
   @doc """
+  A listener port has to be a TCP port, 1 to 65535. The option types only say
+  "positive integer", so `router: [port: 70_000]` used to pass validation and
+  fail when the listener tried to bind. `key` is the PostgREST spelling the
+  message names (`server-port` for `router[:port]`). Library-enforced and
+  boot-only: PostgREST parses any integer and fails at bind time, so the CLI
+  parse layer (`--dump-config`) does not run it.
+  """
+  @spec validate_port(String.t(), integer() | nil) :: :ok | {:error, String.t()}
+  def validate_port(_key, nil), do: :ok
+  def validate_port(_key, port) when port in 1..65_535, do: :ok
+  def validate_port(key, port), do: {:error, "#{key} must be between 1 and 65535, got: #{port}"}
+
+  @doc """
+  `router: [scheme: :https]` can only be served with a private key and a
+  certificate, so both `keyfile` and `certfile` must be given, as absolute
+  paths (Bandit resolves a relative one against an `otp_app`, which Bier has no
+  option for). Without this check the instance booted and then crash-looped:
+  Bandit refuses to start a TLS listener it has no key for, and it is started
+  only after `Bier.start_link/1` has returned. Whether the files exist and hold
+  what they should is left to Bandit, which reads them when the listener
+  starts. Library-enforced; the standalone server always serves `:http`.
+  """
+  @spec validate_router_tls(router_opts() | nil) :: :ok | {:error, String.t()}
+  def validate_router_tls(router) do
+    if is_list(router) and router[:scheme] == :https do
+      validate_tls_files(router[:keyfile], router[:certfile])
+    else
+      :ok
+    end
+  end
+
+  defp validate_tls_files(keyfile, certfile) when is_nil(keyfile) or is_nil(certfile) do
+    {:error,
+     "router scheme :https needs both router[:keyfile] and router[:certfile] " <>
+       "(the PEM files holding the private key and the certificate)"}
+  end
+
+  defp validate_tls_files(keyfile, certfile) do
+    case Enum.find([keyfile: keyfile, certfile: certfile], fn {_key, path} ->
+           Path.type(path) != :absolute
+         end) do
+      nil -> :ok
+      {key, path} -> {:error, "router[:#{key}] must be an absolute path, got: #{inspect(path)}"}
+    end
+  end
+
+  @doc """
+  The Bandit options that carry the TLS key and certificate of a
+  `scheme: :https` router; empty for `:http`, whatever else was given. Shared
+  by the API listener and the admin listener, which is started with the same
+  scheme.
+  """
+  @spec tls_opts(t()) :: keyword()
+  def tls_opts(%__MODULE__{router: router}) do
+    if router[:scheme] == :https, do: Keyword.take(router, [:keyfile, :certfile]), else: []
+  end
+
+  @doc """
   Each `events-channels` entry must be a usable Postgres notification channel
-  name: non-empty, at most 63 bytes (the identifier limit), no null bytes, and
-  no double quotes (`Postgrex.Notifications.listen/3` wraps the name in double
-  quotes without escaping). Validated at boot so a bad entry is a fast
+  name: non-empty, at most 63 bytes (the identifier limit), no null bytes, no
+  double quotes (`Postgrex.Notifications.listen/3` wraps the name in double
+  quotes without escaping) and no line breaks (the name is written as the SSE
+  `event:` field). Validated at boot so a bad entry is a fast
   `ArgumentError` instead of a listener crash-loop. Bier-specific key.
   """
   @spec validate_events_channels([String.t()]) :: :ok | {:error, String.t()}
@@ -513,6 +691,13 @@ defmodule Bier.Config do
 
       String.contains?(channel, "\"") ->
         {:error, "events-channels entries cannot contain double quotes"}
+
+      String.contains?(channel, ["\r", "\n"]) ->
+        # The channel name is written as the frame's `event:` field. A line
+        # break ends that field for an SSE parser, so whatever followed it
+        # would be read as fields of its own — `"chat\nevent: bier:closed"`
+        # as the stream's own control event.
+        {:error, "events-channels entries cannot contain line breaks"}
 
       String.starts_with?(channel, "bier:") ->
         # The `bier:` prefix is how the SSE stream spells its own control

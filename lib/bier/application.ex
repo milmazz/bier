@@ -29,14 +29,26 @@ defmodule Bier.Application do
       :none ->
         []
 
-      {:ok, child} ->
-        [child]
+      {:ok, {Bier, opts}} ->
+        [standalone_child(opts)]
 
       {:error, message} ->
         IO.puts(:stderr, message)
         System.halt(1)
     end
   end
+
+  # `opts` holds the database password, the JWT secret and `app.settings.*` as
+  # plain terms, and a child spec is something OTP prints: a supervisor's
+  # progress and crash reports include the child's start arguments. So the
+  # spec does not carry the options but a closure over them, which prints as
+  # an opaque function.
+  defp standalone_child(opts) do
+    %{Bier.child_spec(opts) | start: {__MODULE__, :start_standalone, [fn -> opts end]}}
+  end
+
+  @doc false
+  def start_standalone(opts) when is_function(opts, 0), do: Bier.start_link(opts.())
 
   # Pure decision split out from `standalone_children/1` so it is testable
   # without halting the VM: returns `:none`, `{:ok, child_spec}`, or
@@ -51,7 +63,7 @@ defmodule Bier.Application do
       # exactly as it does on the escript's run path.
       with {:ok, resolved} <- Config.load(env, nil, %{}),
            {:ok, resolved} <- apply_db_settings(resolved, env),
-           {:ok, opts} <- Config.validated_start_opts(resolved) do
+           {:ok, opts} <- Config.validated_start_opts(resolved, env) do
         {:ok, {Bier, opts}}
       end
     else

@@ -130,14 +130,37 @@ set from the standalone/CLI surface at all).
 
 | Option | Type | Default | `PGRST_*` var |
 | --- | --- | --- | --- |
-| `name` | `atom` | `Bier` | — (library-only; also the registry key and `<name>.Router` module name) |
+| `name` | `atom` | `Bier` | — (library-only; also the registry key and `<name>.Router` module name — boot refuses a name whose `<name>.Router` is a module the host application already defines, or one a running instance owns) |
 | `router[:port]` | `pos_integer` | `4040` | `PGRST_SERVER_PORT` (default `3000` for the standalone binary) |
 | `router[:scheme]` | `:http \| :https` | `:http` | — (the CLI translation always emits `scheme: :http`; `:https` is only reachable via `start_link/1` opts or app env) |
+| `router[:keyfile]` | `string` | — | — (library-only; required with `scheme: :https`) |
+| `router[:certfile]` | `string` | — | — (library-only; required with `scheme: :https`) |
 | `admin_server_port` | `pos_integer \| nil` | `nil` | `PGRST_ADMIN_SERVER_PORT` |
 | `server_host` | `string` | `"!4"` | `PGRST_SERVER_HOST` |
 | `server_unix_socket` | `string \| nil` | `nil` | `PGRST_SERVER_UNIX_SOCKET` |
 | `server_unix_socket_mode` | `string` | `"660"` | `PGRST_SERVER_UNIX_SOCKET_MODE` |
 | `server_max_body_size` | `pos_integer \| nil` | `8_000_000` | — (Bier-only; the standalone server reads `BIER_SERVER_MAX_BODY_SIZE`) |
+
+`router[:scheme]` is `:http` by default — like PostgREST, Bier expects a
+reverse proxy to terminate TLS. To have Bier terminate it, pass `:https`
+together with the PEM files to serve:
+
+```elixir
+{Bier,
+ name: MyApp.Bier,
+ router: [
+   port: 4443,
+   scheme: :https,
+   keyfile: "/etc/bier/tls/key.pem",
+   certfile: "/etc/bier/tls/cert.pem"
+ ]}
+```
+
+Both paths are required with `:https` and must be absolute; boot fails with a
+message otherwise (see [Validators](#validators)). The files themselves are
+read by Bandit when the listener starts. With `:https` the admin listener is
+served over TLS with the same key and certificate, and the generated OpenAPI
+document advertises `https`. `keyfile` and `certfile` are ignored for `:http`.
 
 `admin_server_port`, when set, starts a second Bandit listener serving `/live`,
 `/ready` and `/ready/wal` (see the [Observability guide](observability.md)); it must
@@ -170,7 +193,7 @@ else is a boot error).
 | `database` | `string` | `"bier"` | via `PGRST_DB_URI` (path component) |
 | `username` | `string \| nil` | `nil` | via `PGRST_DB_URI` (userinfo) |
 | `password` | `string \| nil` | `nil` | via `PGRST_DB_URI` (userinfo) |
-| `ssl` | `boolean` | `false` | via `PGRST_DB_URI` (`sslmode=require\|verify-ca\|verify-full` → `true`) |
+| `ssl` | `boolean \| keyword` | `false` | via `PGRST_DB_URI` (`sslmode=require\|verify-ca\|verify-full` → `true`; the keyword form is library-only) |
 | `pool_size` | `pos_integer` | `10` | `PGRST_DB_POOL` |
 | `db_pool_max_idletime` | `pos_integer \| nil` | `nil` (defaults to `30` on the standalone binary) | `PGRST_DB_POOL_MAX_IDLETIME` (alias `db-pool-timeout` / `PGRST_DB_POOL_TIMEOUT`) |
 | `db_prepared_statements` | `boolean` | `true` | `PGRST_DB_PREPARED_STATEMENTS` |
@@ -186,6 +209,56 @@ run to completion. `db_pool_max_idletime` maps onto DBConnection's
 `nil` is the default for `Bier.start_link/1` and application env, and it
 defers to the driver default; the standalone/CLI surface instead defaults this
 key to `30` when it is not overridden.
+
+**PostgreSQL has to be reachable at boot.** `Bier.start_link/1` loads the
+schema cache before it returns, so with the database down, still starting, or
+refusing the credentials, it fails: the instance supervisor does not start,
+and neither — unless its supervisor is told to tolerate that — does the
+application that lists `{Bier, …}` as a child. There is no background retry
+and no "serve 503 until the database appears" mode; order the startup (or
+rely on the orchestrator restarting the application) instead. The failure is
+logged as `PGRST002` (see the [Observability guide](observability.md)), whose
+message ends in PostgREST's "Retrying." even though Bier does not. The
+standalone server fails the same way, with the reason on stderr and a
+non-zero exit status. Only boot is fail-fast: a running instance survives a database
+outage — requests fail while it lasts, the pool and the `LISTEN` connections
+reconnect on their own, and `/ready` reports `503` in the meantime.
+
+`ssl` decides whether, and how, Bier's database connections — the pool, the
+`LISTEN` connections and the replication connection — use TLS:
+
+* `false` (the default): plain TCP.
+* `true`: TLS, verifying the server's certificate against the operating
+  system's trust store **and** checking its host name. That is libpq's
+  `verify-full` against public CAs; a server whose certificate comes from a
+  private CA, or is self-signed, is refused.
+* a keyword list: TLS with those Erlang `:ssl` client options, merged over
+  certificate verification and the host-name check — but **not** over the
+  operating system's trust store, which only `true` adds. So verification
+  stays on unless the list turns it off, and a list has to say what to verify
+  against: name a CA (`cacertfile:` / `cacerts:`) or set
+  `verify: :verify_none`. This is how to trust a private CA, or to encrypt
+  without verifying:
+
+  ```elixir
+  # verify against a private CA (the host name is still checked)
+  {Bier, ssl: [cacertfile: "/etc/bier/db-ca.pem"], …}
+
+  # encrypt only — libpq's `sslmode=require`
+  {Bier, ssl: [verify: :verify_none], …}
+  ```
+
+The keyword form exists only for `Bier.start_link/1` and application env. The
+standalone server has just `sslmode` to go on, and maps it to the boolean —
+see [`PGRST_DB_URI`](#pgrst_db_uri) for what that leaves out.
+
+Every pool and `LISTEN` connection sends three session parameters in its
+startup packet, where they outrank a role's or a database's own defaults
+(`ALTER ROLE … SET`): `timezone` is `UTC`; `search_path` is the
+`db_extra_search_path` list (left out when that list is empty); and
+`standard_conforming_strings` is `on`, because the string literals Bier
+writes into SQL are only correct with it on. A connection pooler placed in
+front of PostgreSQL has to let those three through.
 
 `db_prepared_statements` caches the hot-path statements (the auth preamble,
 reads, mutations, RPC) as named prepared statements on each pool connection,
@@ -235,6 +308,10 @@ override. `db_profile_default`, `db_profile_schemas`, `db_schema_aliases`,
 multi-schema profile routing, per-schema row caps, and safe-update emulation —
 they have no `PGRST_*` counterpart and cannot be set from the standalone
 binary.
+
+`db_max_rows` caps the rows of a read at every level: the top-level resource
+and each embedded resource, however deeply nested (PostgREST's `db-max-rows`).
+It does not bound the representation a write returns, at any level.
 
 `db_extra_search_path` is applied in two places. Every pooled connection
 starts with `search_path` set to the configured extras, so schemas listed here
@@ -303,8 +380,11 @@ bounds the per-table `Last-Event-ID` resume window, and
 `events_max_tx_events` caps how many events a single transaction may
 contribute before it is dropped and an explicit reset is announced (a fixed,
 non-configurable 64 MiB cap on a transaction's decoded column values applies
-alongside it). See the
-[Realtime events guide](realtime_events.md#change-feed-wal).
+alongside it). The two interact: a resume cannot reach back across a
+transaction that put more than `events_buffer_size` events on one table, and
+a subscriber is disconnected as too far behind once more than
+`events_max_tx_events` + 1,000 messages are waiting for it. See the
+[Realtime events guide](realtime_events.md#limits).
 
 ### Schema-cache reload options
 
@@ -325,14 +405,57 @@ See [Schema-cache reload](#schema-cache-reload) below.
 | `jwt_role_claim_key` | `string` | `"$.role"` | `PGRST_JWT_ROLE_CLAIM_KEY` (alias `role-claim-key` / `PGRST_ROLE_CLAIM_KEY`) |
 | `jwt_cache_max_entries` | `integer` | `1000` | `PGRST_JWT_CACHE_MAX_ENTRIES` |
 
+> #### With neither `jwt_secret` nor `db_anon_role`, there is no authentication {: .warning}
+>
+> Both default to `nil`, and an instance left that way applies no auth
+> context at all (`Bier.Auth.applicable?/1`): every request runs as the role
+> the pool connected with, with that role's full privileges; an
+> `Authorization` header is ignored — not verified, not rejected;
+> `db_pre_request` never runs, since it runs inside the auth context; and no
+> `request.*` setting is populated; and a relation `GET` is a single
+> autocommitted statement rather than a read-only transaction, so a function
+> the read calls (a volatile computed column, say) is free to write. The
+> listener meanwhile binds every IPv4
+> interface by default (`server_host`). This is a supported mode — a trusted
+> network, or a connecting role that is itself the whole policy — but it is
+> also exactly what a forgotten setting looks like, so Bier logs a warning
+> when an instance boots in it. Setting either option switches the auth
+> context on for every exposed schema: with `db_anon_role`, requests without
+> a token run as that role; with `jwt_secret`, a token's role claim selects
+> the role, and without `db_anon_role` a request that carries no token is
+> answered `401`.
+
 Bier verifies both symmetric and asymmetric JWTs through `:jose`
 (`Bier.JWT`): HS256/384/512 (HMAC) as well as RS256/384/512, ES256/384/512,
-PS256/384/512, and EdDSA. Which family applies is decided by the shape of
-`jwt_secret` — a JWK (a JSON object with `kty`, or a JWK Set) selects
-asymmetric verification, any other secret an HMAC `oct` key — not by the
-token's own `alg` header, and each key type carries a fixed algorithm
-allowlist. This keeps a public JWK from ever being usable as an HMAC key
-(rejecting alg-confusion attempts) and rejects `alg: none` outright.
+PS256/384/512, and EdDSA. What a token is verified against is decided by the
+shape of `jwt_secret`, not by the token's own `alg` header:
+
+* a **JWK Set** (a JSON object with a `keys` list) contributes every key it
+  lists, and a token is accepted when any one of them verifies it — so a set
+  can hold the old and the new key during a rotation, or an identity
+  provider's whole published document;
+* a single **JWK** (a JSON object with `kty`) is one key;
+* any other value is the text of an HMAC secret.
+
+Each key verifies only the algorithms of its own type: a `kty: "oct"` key
+HS256/384/512, an `RSA` key RS\*/PS\*, an `EC` key ES\*, an `OKP` key EdDSA.
+This keeps a public JWK from ever being usable as an HMAC key (rejecting
+alg-confusion attempts), also inside a set that holds an `oct` key, and
+`alg: none` is rejected outright. An entry of a set that is not a usable key
+is skipped; a set with no usable key verifies nothing. The keys are built
+once, when the configuration is validated (`Bier.JWT.Keys`).
+
+An `oct` key is held to the minimum a text secret is: its key (`k`, decoded)
+must be at least 32 bytes, on its own or in a set. Boot refuses a shorter
+one — `"k": ""` from a template whose variable was never set is a key anyone
+can sign with.
+
+A **PEM**-encoded key (`-----BEGIN PUBLIC KEY-----` …) is not accepted: it is
+neither JSON form, so it would be read as an HMAC secret and tokens signed
+with the public key's own text would verify. Boot refuses it, with or without
+its armor (the DER as base64 in either alphabet, or as the bytes
+`jwt_secret_is_base64` decodes to); convert the key to a JWK and configure
+that instead.
 
 `jwt_role_claim_key` is an [RFC 9535][] JSON Path into the decoded claims,
 e.g. `$.role` (default), `$["https://example.com/roles"][0]`, or
@@ -453,9 +576,20 @@ accepts both libpq forms PostgREST does:
   (whitespace-separated `key=value` pairs; single-quoted values have their
   quotes stripped — libpq's full quoting/escaping is not modeled).
 
-The default, `postgresql://` (an empty URI), carries no fields, so Bier's own
-`hostname`/`port`/`database`/etc. defaults apply unchanged. Of the URI's
-query parameters, only `sslmode` maps onto anything Bier exposes:
+Whatever the value leaves out is filled the way libpq fills it, since that is
+what PostgREST connects through: first from the `PGHOST`, `PGPORT`,
+`PGDATABASE`, `PGUSER` and `PGPASSWORD` environment variables, then
+`localhost` and `5432` for the host and port (or the `:bier` application
+environment's `hostname` / `port`, when set), and the user name for a missing
+database name. One difference from libpq: a `PGHOST` that names a Unix-socket
+directory is ignored, since Bier has no option for one. The default, `postgresql://` (an empty URI), carries no fields,
+so with it the whole connection comes from those variables; only when no
+database name and no user name can be found does Bier's own `database`
+default (`bier`) apply. The same resolution is used for the connection that
+reads the [in-database configuration](#in-database-configuration) at boot and
+for the pool that serves the API, so the two always reach the same database.
+
+Of the URI's query parameters, only `sslmode` maps onto anything Bier exposes:
 `require`, `verify-ca`, and `verify-full` all set `ssl: true` (Bier does not
 separately model libpq's certificate-verification depth); `disable`,
 `allow`, and `prefer` leave `ssl` at its default (`false`) — Postgrex offers
@@ -463,6 +597,22 @@ no non-retrying "opportunistic TLS" mode to express `allow`/`prefer`
 precisely. A password embedded in the URI (`p%40ss`) is percent-decoded
 before use, since `@`/`:` inside a raw password would otherwise be read as
 URI delimiters.
+
+> #### TLS on the standalone server is verify-full or nothing {: .warning}
+>
+> `ssl: true` is stricter than two of the three modes that select it. It
+> verifies the server's certificate against the operating system's trust
+> store and checks the host name, which is what libpq does for `verify-full`
+> with a public CA — but libpq's `require` does not, by default, verify the
+> certificate at all, and `verify-ca` does not check the host name. So
+> `sslmode=require` against a
+> server with a self-signed or private-CA certificate connects with libpq and
+> PostgREST, and is **refused** by Bier. It fails closed: the connection is
+> never made unverified. `sslrootcert`, `sslcert` and `sslkey` are not read.
+> A deployment that needs a private CA, a client certificate or encryption
+> without verification has to embed Bier and pass `ssl:` a keyword list (see
+> [Postgres connection & pool](#postgres-connection-pool)); there is no
+> `PGRST_*` spelling for it.
 
 ```sh
 PGRST_DB_URI="postgresql://authenticator:secret@localhost:5432/brewery_dev?sslmode=require"
@@ -583,13 +733,16 @@ tables above (plus their deprecated aliases and the three
 Beyond per-field type checking (`Bier.schema/0`'s NimbleOptions types),
 `Bier.Config.new/2` and `Bier.CLI.Config.load/3` share most cross-field/semantic
 validators. They are not identical: `db_channel`, the three `events_*` rules,
-and the `db_schemas` non-emptiness rule run only on the library boot path, so
-the CLI reports those at `start_link/1` rather than at config load — which is
-what keeps `--dump-config` printing whatever it parsed.
+the `db_schemas` non-emptiness rule, the `jwt_secret` PEM and `oct` key
+length rules and the port range rule run only on the library boot path, so the CLI reports those at
+`start_link/1` rather than at config load — which is what keeps
+`--dump-config` printing whatever it parsed.
 
 | Validator | Rule | Rejected with |
 | --- | --- | --- |
 | `jwt_secret` | A configured secret must be **≥ 32 bytes** (`byte_size/1` — octets, not characters) | `"The JWT secret must be at least 32 characters long."` |
+| `jwt_secret` | Must not be a PEM-encoded key: a value with a line that opens a PEM block (`-----BEGIN <LABEL>-----`), or a DER public key or certificate, as bytes or as base64 in either alphabet. Checked again after `jwt_secret_is_base64` decoding | `"The JWT secret is a PEM-encoded key, which is not supported: …"` |
+| `jwt_secret` | An `"oct"` JWK, on its own or in a JWK Set, must hold a key (`k`) of **≥ 32 bytes**. Checked after `jwt_secret_is_base64` decoding | `"The JWT secret holds an \"oct\" JWK whose key (\"k\") is shorter than 32 bytes. …"` |
 | `jwt_aud` | Any string is accepted, unless it contains `:`, in which case it must parse as an absolute URI (a scheme is required; a host is not) | `"jwt-aud should be a string or a valid URI"` |
 | `jwt_secret_is_base64` | When `true`, `jwt_secret` must decode as base64 after URL-safe normalization (`-`→`+`, `_`→`/`, `.`→`=`, whitespace stripped) | `"the jwt-secret is not valid base64"` |
 | `jwt_role_claim_key` | Must parse as an RFC 9535 JSON Path in the supported subset — rooted at `$`, dotted/bracketed name selectors, `[n]` indices, one comparison or `search()` filter — or, failing that, as the deprecated pre-v16 leading-dot syntax (accepted with a boot warning) | `"failed to parse role-claim-key value (<input>)"` |
@@ -597,14 +750,19 @@ what keeps `--dump-config` printing whatever it parsed.
 | `server_unix_socket_mode` | The longest leading run of octal digits (Haskell `readOct` semantics — so `"599"` reads as `5`, `"800"` has no octal prefix at all) must fall within `0o600`..`0o777`; checked at boot even with no socket configured | `"...needs to be between 600 and 777"` or `"...not an octal"` |
 | `openapi_server_proxy_uri` | Must be an absolute `http`/`https` URI with a non-empty host | `"Malformed proxy uri, a correct example: https://example.com:8443/basePath"` |
 | `admin_server_port` | When set, must differ from `router[:port]` (`server-port`) | `"admin-server-port cannot be the same as server-port"` |
+| `router[:port]`, `admin_server_port` | Must be a TCP port, 1 to 65535 | `"server-port must be between 1 and 65535, got: <n>"` / `"admin-server-port must be …"` |
+| `router` | With `scheme: :https`, both `keyfile` and `certfile` must be given, as absolute paths | `"router scheme :https needs both router[:keyfile] and router[:certfile] …"` / `"router[:keyfile] must be an absolute path, got: …"` |
 | `db_channel` | Non-empty, ≤ 63 bytes (the Postgres identifier limit), no null byte | `"db-channel cannot be empty"` / `"...cannot exceed 63 bytes"` / `"...cannot contain null bytes"` |
-| `events_channels` | Each entry non-empty, ≤ 63 bytes, no null byte, no double quote, and not claiming the reserved `bier:` prefix | `"events-channels entries cannot be empty"` / `"...cannot exceed 63 bytes"` / `"...cannot contain null bytes"` / `"...cannot contain double quotes"` / `"events-channels entries cannot start with the reserved \"bier:\" prefix"` |
+| `events_channels` | Each entry non-empty, ≤ 63 bytes, no null byte, no double quote, no line break, and not claiming the reserved `bier:` prefix | `"events-channels entries cannot be empty"` / `"...cannot exceed 63 bytes"` / `"...cannot contain null bytes"` / `"...cannot contain double quotes"` / `"...cannot contain line breaks"` / `"events-channels entries cannot start with the reserved \"bier:\" prefix"` |
 | `events_publication` | Non-empty identifier, ≤ 63 bytes, no quotes, backslashes, commas, or null bytes | `"events-publication cannot be empty"` / `"...cannot exceed 63 bytes"` / `"events-publication cannot contain quotes, backslashes, commas, or null bytes"` |
 | `events_path` | Non-empty, and a single path segment (no `/`) | `"events-path cannot be empty"` / `"events-path must be a single path segment (no '/')"` |
 
-Every rule above except `db_channel`, the `events_*` rules, and the
-`db_schemas` non-emptiness/blank-entry rules reproduces PostgREST's own
-validation. `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
+Every rule above except `db_channel`, the `events_*` rules, the
+`db_schemas` non-emptiness/blank-entry rules, the `jwt_secret` PEM and `oct`
+key length rules, the `router` TLS rule and the port range rule reproduces
+PostgREST's own validation (PostgREST reads a PEM text as an HMAC secret
+without comment, holds only a text secret to the 32-byte minimum, does not
+terminate TLS, and leaves an out-of-range port to fail at bind time). `db_channel`'s length/null-byte rule is Bier-only — PostgREST does not validate this key itself; Bier
 validates it at boot because `Postgrex.Notifications.listen/3` would
 otherwise raise the same violation at connect time, turning a configuration
 mistake into a crash loop instead of a clean startup failure.

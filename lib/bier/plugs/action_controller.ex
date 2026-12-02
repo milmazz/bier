@@ -58,13 +58,15 @@ defmodule Bier.Plugs.ActionController do
       [] ->
         dispatch_root(conn, config)
 
-      ["rpc", fn_name] when conn.method == "OPTIONS" ->
-        dispatch_routine_info(conn, config, fn_name)
+      ["rpc", segment] when conn.method == "OPTIONS" ->
+        dispatch_routine_info(conn, config, routine_name(segment))
 
       _ when conn.method == "OPTIONS" ->
         dispatch_relation_info(conn, config, relations)
 
-      ["rpc", fn_name] ->
+      ["rpc", segment] ->
+        fn_name = routine_name(segment)
+
         with {:ok, schema, content_profile} <- resolve_profile(conn, config),
              {:ok, conn} <- maybe_auth(conn, config, schema) do
           conn
@@ -131,7 +133,7 @@ defmodule Bier.Plugs.ActionController do
   # rejected token still outranks the decode failure.
   defp root_query_encoding(conn, config) do
     with {:error, _} = undecodable <- Bier.QueryString.validate(conn.query_string),
-         {:ok, _role} <- root_doc_role(conn, config) do
+         {:ok, _context} <- root_doc_auth(conn, config) do
       undecodable
     end
   end
@@ -174,21 +176,61 @@ defmodule Bier.Plugs.ActionController do
   end
 
   defp generated_root_doc(conn, config) do
-    with {:ok, role} <- root_doc_role(conn, config) do
+    with {:ok, context} <- root_doc_auth(conn, config),
+         {:ok, role} <- root_doc_role(context, config) do
       doc = build_openapi_document(config, role)
       root_doc_body(conn, Bier.json_library().encode!(doc))
     end
+  rescue
+    # The privileges lookup behind `follow-privileges` names the request's role
+    # to PostgreSQL, which raises for one that does not exist (a typo in
+    # `db_anon_role`, a signed token naming an unknown role). That is the
+    # request's error, with an envelope, like any other the database reports.
+    # So is a pool with no connection to give for that lookup (PGRST001).
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
   end
 
-  # The document is filtered by the request's role when auth is configured
-  # (a JWT verification failure short-circuits with the error envelope);
-  # otherwise there is no role to filter by, so `nil` yields the full document.
-  defp root_doc_role(conn, config) do
-    if Bier.Auth.applicable?(config) do
-      with {:ok, context} <- Bier.Auth.resolve(conn, config), do: {:ok, context.role}
-    else
-      {:ok, nil}
-    end
+  # The request's auth context when auth is configured (a JWT verification
+  # failure short-circuits with the error envelope); `nil` otherwise.
+  defp root_doc_auth(conn, config) do
+    if Bier.Auth.applicable?(config),
+      do: Bier.Auth.resolve(conn, config),
+      else: {:ok, nil}
+  end
+
+  # The role the document is filtered by. With no auth there is none, and
+  # `nil` yields the full document.
+  #
+  # With a `db-pre-request` hook, the document is built the way every other
+  # answer is: after the hook has run in the request's context (`mainTx` runs
+  # `mqPreReq` for every `Db` plan, the root's `InspectPlan` included). So a
+  # request the hook refuses gets the hook's error, not a description of the
+  # API, and the role is whatever the hook left — it may switch it
+  # (`SET LOCAL ROLE`), and upstream reads the accessible tables as that role.
+  # The hook used not to run here at all (#183). Without one there is nothing
+  # to run, and the token's role is the request's.
+  defp root_doc_role(nil, _config), do: {:ok, nil}
+  defp root_doc_role(context, %{db_pre_request: nil}), do: {:ok, context.role}
+
+  #
+  # The transaction's `search_path` leads with the schema the document
+  # describes, as it does for every other action (`maybe_auth/3`): a hook named
+  # without its schema, or one reading that schema's tables unqualified, is the
+  # same hook here as on `GET /<relation>`.
+  defp root_doc_role(context, config) do
+    context = Map.put(context, :schema, hd(config.db_schemas))
+
+    result =
+      Bier.ServerTiming.measure(:transaction, fn ->
+        QueryExecutor.query_in_context(
+          Registry.via(config.name, Postgrex),
+          "SELECT current_user::text",
+          [],
+          {context, config}
+        )
+      end)
+
+    with {:ok, %Postgrex.Result{rows: [[role]]}} <- result, do: {:ok, role}
   end
 
   # GET / returns the body with its byte length; HEAD / returns no body and no
@@ -219,9 +261,14 @@ defmodule Bier.Plugs.ActionController do
       Bier.ServerTiming.measure(:transaction, fn ->
         Bier.QueryExecutor.query_in_context(
           Registry.via(config.name, Postgrex),
-          "SELECT (#{fun}())::text",
+          # A NULL result is the JSON `null`, as it is for any call.
+          "SELECT coalesce((#{fun}())::text, 'null')",
           [],
-          auth_setup(conn, config)
+          auth_setup(conn, config),
+          # A call on GET/HEAD is read-only whether or not auth is configured;
+          # left to the default, an instance without auth runs it as an
+          # autocommitted statement and the routine may write.
+          tx: :read_only
         )
       end)
       |> case do
@@ -510,8 +557,17 @@ defmodule Bier.Plugs.ActionController do
   # Content-Location is the canonical request URL: the path plus the query
   # parameters re-emitted in alphabetical (key) order. With no params the path is
   # emitted alone (no trailing `?`). PostgREST renders this on table GET reads
-  # (QuerySpec L1234-1246). Values are kept verbatim (the conformance harness
-  # compares the raw header string).
+  # (QuerySpec L1234-1246).
+  #
+  # The query is upstream's `qsCanonical` (`QueryParams.hs`):
+  # `HTTP.urlEncodeVars` over the DECODED pairs, sorted by key. So every byte
+  # but an ASCII letter, a digit or `-_.~` is percent-encoded again, a key that
+  # repeats lists its values under one name (`id=gt.1,lt.5`), and a key with no
+  # value still gets its `=`. Emitting the decoded values as they were put a
+  # `%0A` from a filter value into the header as a raw line feed, which Plug
+  # refuses, so any such request was a 500 before it reached the database.
+  # (Upstream encodes a non-ASCII byte as if it were a Latin-1 character; this
+  # encodes the UTF-8 bytes as they are.)
   defp put_content_location(conn) do
     location =
       case canonical_query(conn.query_string) do
@@ -528,11 +584,13 @@ defmodule Bier.Plugs.ActionController do
     query_string
     |> URI.query_decoder()
     |> Enum.sort_by(fn {k, _v} -> k end)
-    |> Enum.map_join("&", fn
-      {k, ""} -> k
-      {k, v} -> k <> "=" <> v
+    |> Enum.chunk_by(fn {k, _v} -> k end)
+    |> Enum.map_join("&", fn [{k, _v} | _] = same_key ->
+      url_encode(k) <> "=" <> Enum.map_join(same_key, ",", fn {_k, v} -> url_encode(v) end)
     end)
   end
+
+  defp url_encode(text), do: URI.encode(text, &URI.char_unreserved?/1)
 
   # ---- handlers (relations) ------------------------------------------------
 
@@ -577,7 +635,7 @@ defmodule Bier.Plugs.ActionController do
     with {:ok, prefs} <- Bier.Preferences.parse_read(conn),
          {:ok, plan} <- parse(conn, config),
          conn = Warning.record(conn, plan),
-         {:ok, %{body: body, count: count}} <-
+         {:ok, %{body: body, count: count} = read} <-
            Bier.Cancellation.run(conn, config, fn ->
              QueryExecutor.run(pool, relation, plan, relations,
                count_mode: count_mode,
@@ -591,7 +649,8 @@ defmodule Bier.Plugs.ActionController do
       conn
       |> Bier.Preferences.put_applied(prefs.applied)
       |> Response.render(body, count, plan, count_mode, media,
-        columns: csv_columns(plan, relation)
+        columns: csv_columns(plan, relation),
+        rows: read[:rows]
       )
     end
   end
@@ -612,7 +671,18 @@ defmodule Bier.Plugs.ActionController do
   # NOT themselves a selectable multi-schema; they alias the default profile
   # schema (`db_profile_default`). `headers`/`multi` carry the MultipleSchemaSpec
   # cases whose default schema is v1.
+  #
+  # They are the harness's vocabulary, so they mean something only where that
+  # routing is switched on — `db_profile_default`, a Bier-only option the
+  # conformance instance sets. Everywhere else `Accept-Profile: multi` is what
+  # it is upstream, a schema that is not exposed: 406 PGRST106, not a quiet
+  # read of the default schema (#180).
   @profile_aliases ~w(headers multi)
+
+  defp profile_alias?(profile, %{db_profile_default: default}) when is_binary(default),
+    do: profile in @profile_aliases
+
+  defp profile_alias?(_profile, _config), do: false
 
   # Resolve the target schema for relation/RPC lookup AND the schema name to echo
   # in `Content-Profile`. Returns `{:ok, schema, content_profile}` where
@@ -637,7 +707,7 @@ defmodule Bier.Plugs.ActionController do
       # Content-Profile names the logical default (e.g. `v1`). Without that
       # model, PostgREST's rule applies: the resolved schema is echoed whenever
       # more than one schema is exposed (live-verified against 14.12).
-      is_nil(profile) or profile in @profile_aliases ->
+      is_nil(profile) or profile_alias?(profile, config) ->
         schema = default_profile_schema(profile, config, default)
         {:ok, schema, config.db_profile_default || multi_schema_profile(schema, config)}
 
@@ -785,23 +855,42 @@ defmodule Bier.Plugs.ActionController do
       else: producers
   end
 
-  # CSV column order: explicit select fields, else the relation's columns.
+  # CSV column order: the names the select list gives its output, in order, or
+  # `nil` when they cannot be told from the request alone — then `Bier.Render`
+  # takes them from the rows themselves, in the order PostgreSQL gave them.
+  #
+  # Each node is named the way the query names it (`Bier.Embed.build_node/7`):
+  # `*` is the relation's columns wherever it stands, a field its alias or else
+  # its JSON path's last key, an aggregate its alias or else its function, an
+  # embed its alias or else the name it was asked by. Only a spread is unknown
+  # here: its columns are its target's.
+  #
+  # This used to keep plain fields alone, and to run an alias through the JSON
+  # path naming. A list that leaves out a column of the rows drops it from the
+  # CSV, and one that misnames a column prints it empty: `select=*,x` lost the
+  # `*` columns, `x:data->>k` and `amount.sum()` printed empty cells under the
+  # wrong header, and an embed beside a plain field was not there (#180).
   @doc false
   def csv_columns(plan, relation) do
-    case plan.select do
-      [:star] -> Enum.map(relation.columns, & &1.name)
-      fields -> select_field_names(fields)
-    end
-  end
-
-  defp select_field_names(fields) do
-    fields
-    |> Enum.flat_map(fn
-      %{kind: :star} -> []
-      %{alias: al, column: col, json_path: jp} -> [QueryExecutor.json_output_name(al || col, jp)]
-      _ -> []
+    Enum.reduce_while(plan.select, [], fn node, names ->
+      case output_names(node, relation) do
+        :unknown -> {:halt, nil}
+        more -> {:cont, names ++ more}
+      end
     end)
   end
+
+  defp output_names(:star, relation), do: Enum.map(relation.columns, & &1.name)
+  defp output_names(%{kind: :star}, relation), do: Enum.map(relation.columns, & &1.name)
+
+  defp output_names(%{kind: :field} = field, _relation),
+    do: [field.alias || QueryExecutor.json_output_name(field.column, field.json_path)]
+
+  defp output_names(%{kind: :agg} = agg, _relation), do: [agg.alias || agg.fun]
+  defp output_names(%{kind: :embed, spread: true}, _relation), do: :unknown
+  defp output_names(%{kind: :embed, empty: true}, _relation), do: []
+  defp output_names(%{kind: :embed} = embed, _relation), do: [embed.alias || embed.target]
+  defp output_names(_other, _relation), do: :unknown
 
   defp header(conn, name) do
     case get_req_header(conn, name) do
@@ -815,4 +904,13 @@ defmodule Bier.Plugs.ActionController do
   # The adapter does not decode `conn.path_info`, so do it here. Decoding is a
   # no-op for unencoded ASCII names.
   defp decode_segment(segment), do: URI.decode(segment)
+
+  # A routine's name is percent-decoded like a relation's, so `/rpc/odd%20name`
+  # reaches a function called `odd name`. A segment that does not decode to
+  # valid UTF-8 cannot name anything; it is kept as sent, so the not-found
+  # answer quotes what the client wrote.
+  defp routine_name(segment) do
+    decoded = decode_segment(segment)
+    if String.valid?(decoded), do: decoded, else: segment
+  end
 end

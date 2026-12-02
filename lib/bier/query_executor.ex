@@ -40,6 +40,15 @@ defmodule Bier.QueryExecutor do
               embed_orders: %{},
               embed_limits: %{},
               embed_offsets: %{},
+              # `db-max-rows`, as the bound of every embedded resource's window
+              # (the top-level one is already in `plan.limit`). Nil when it is
+              # not configured, and for the representation a write returns,
+              # which upstream leaves unrestricted (`treeRestrictRange`).
+              max_rows: nil,
+              # The name the top-level FROM source answers to when it carries no
+              # alias of ours (`alias_name: nil`): a set-returning function call
+              # is implicitly named after the function.
+              implicit_alias: nil,
               # When set, the FROM source for the top-level query (e.g. a mutation
               # CTE name) instead of the relation's qualified name.
               from_override: nil,
@@ -65,11 +74,14 @@ defmodule Bier.QueryExecutor do
     * `:format` — `:json` (default) or `:geojson` (aggregate the rows into a
       GeoJSON FeatureCollection via `ST_AsGeoJSON`; requires postgis).
 
-  Returns `{:ok, %{body: json_string, count: non_neg_integer}}` or
-  `{:error, %Postgrex.Error{}}`.
+  Returns `{:ok, %{body: json_string, count: non_neg_integer, rows: n | nil}}`
+  or `{:error, %Postgrex.Error{}}`. `rows` is the number of rows in `body` when
+  the statement itself counted them, which it does unless the count window is
+  on (`count=exact|estimated`); `nil` leaves it to the caller to find out.
   """
   @spec run(conn :: term(), Relation.t(), map(), map(), keyword()) ::
-          {:ok, %{body: String.t(), count: non_neg_integer()}} | {:error, term()}
+          {:ok, %{body: String.t(), count: non_neg_integer(), rows: non_neg_integer() | nil}}
+          | {:error, term()}
   def run(conn, %Relation{} = relation, plan, relations \\ %{}, opts \\ []) do
     count_mode = Keyword.get(opts, :count_mode, :none)
     timezone = Keyword.get(opts, :timezone)
@@ -87,18 +99,40 @@ defmodule Bier.QueryExecutor do
         # The count queries `resolve_count/8` may add run on `db` too — the
         # same transaction, hence the same role, GUCs and `db-pre-request` as
         # the read they count.
-        statement_in_context(conn, {sql, params}, auth, timezone, cache?, fn db, result ->
+        context = [timezone: timezone, statement_cache: cache?, tx: read_mode(auth)]
+
+        statement_in_context(conn, {sql, params}, auth, context, fn db, result ->
           read_result(db, result, relation, plan, relations, count_mode, opts)
         end)
       end)
     end
   end
 
-  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts),
-    do: resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0)
+  # A read's transaction is read-only (`WrappedReadPlan … SQL.Read`, `Plan.hs`)
+  # wherever it has one. Under an auth context it always does, and the mode
+  # rides in the preamble at no cost. Without one, a read is a single
+  # autocommitted statement, and making it read-only would mean wrapping every
+  # read in BEGIN / SET TRANSACTION / COMMIT — three more round trips to
+  # protect an instance on which every request already runs as the connecting
+  # role. That is left as it is.
+  defp read_mode(nil), do: nil
+  defp read_mode(_auth), do: :read_only
+
+  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts) do
+    with {:ok, result} <- resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0) do
+      {:ok, Map.put(result, :rows, page_rows(mode in [:exact, :estimated], exact || 0))}
+    end
+  end
 
   defp read_result(_db, %Postgrex.Result{rows: []}, _relation, _plan, _rels, _mode, _opts),
-    do: {:ok, %{body: "[]", count: 0}}
+    do: {:ok, %{body: "[]", count: 0, rows: 0}}
+
+  # The statement's second column is `count(*)` over the page unless the count
+  # window replaced it with the total (`full_count_col/1`). Handing it on spares
+  # `Bier.Response` decoding the whole body just to count its rows (#180).
+  # The flag says whether that window is on.
+  defp page_rows(false, counted), do: counted
+  defp page_rows(true, _total), do: nil
 
   @doc """
   Run one statement inside the request's context and return its result.
@@ -117,65 +151,135 @@ defmodule Bier.QueryExecutor do
   connecting role it reads what the request's role may not, and under an
   unprivileged one it fails requests that role is entitled to (#108).
 
+  The statement is a READ: under an auth context its transaction is read-only.
+
   Options: `:timezone` (a `Prefer: timezone` value, applied
   transaction-locally) and `:statement_cache`.
   """
   @spec query_in_context(term(), String.t(), [term()], {map(), map()} | nil, keyword()) ::
           {:ok, Postgrex.Result.t()} | {:error, term()}
   def query_in_context(pool, sql, params, auth, opts \\ []) do
-    timezone = Keyword.get(opts, :timezone)
-    cache? = Keyword.get(opts, :statement_cache, false)
+    context = Keyword.put_new(opts, :tx, read_mode(auth))
 
-    statement_in_context(pool, {sql, params}, auth, timezone, cache?, fn _db, result ->
+    statement_in_context(pool, {sql, params}, auth, context, fn _db, result ->
       {:ok, result}
     end)
   end
 
   # Run one statement on a connection that carries the request's context, then
   # hand that same connection and the result to `then` — so whatever `then`
-  # runs next (a count query) is still inside the request's context.
-  defp statement_in_context(pool, {sql, params}, auth, timezone, cache?, then) do
-    in_request_context(pool, auth, timezone, fn db ->
-      with :ok <- set_local_timezone(db, timezone, cache?),
-           {:ok, result} <-
+  # runs next (a count query, a check that may still fail the request) is
+  # inside the same transaction.
+  defp statement_in_context(pool, {sql, params}, auth, context, then) do
+    cache? = Keyword.get(context, :statement_cache, false)
+
+    in_request_context(pool, auth, context, fn db ->
+      with {:ok, result} <-
              Postgrex.query(db, sql, params, Bier.StatementCache.opts(cache?, sql)) do
         then.(db, result)
       end
     end)
   end
 
-  # Call `fun` with a connection that carries the request's context, and return
-  # what it returns (`{:ok, value}` or `{:error, reason}`).
-  #
-  # With neither an auth context nor a `Prefer: timezone` there is nothing
-  # transaction-local to set, so `fun` gets the pool itself and each statement
-  # autocommits. Otherwise `fun` gets a transaction that has already applied the
-  # auth context; an `{:error, reason}` from it rolls the transaction back and
-  # is returned unchanged, except that a Postgres error under an auth context is
-  # mapped the way `Bier.Auth.map_error/2` maps it.
-  defp in_request_context(pool, nil, nil, fun), do: fun.(pool)
+  @doc """
+  Call `fun` with a connection that carries the request's context, and return
+  what it returns (`{:ok, value}` or `{:error, reason}`).
 
-  defp in_request_context(pool, auth, _timezone, fun) do
+  `context` says what the request needs of its transaction:
+
+    * `:timezone` — a `Prefer: timezone` value, set transaction-locally;
+    * `:tx` — `:read_only`, `:read_write`, or `nil` when the request has no
+      need of a transaction for its own sake;
+    * `:rollback` — `true` to end the transaction by rolling it back even
+      though `fun` succeeded (`db_tx_end: :rollback`): `fun`'s value is still
+      returned, and nothing it wrote persists;
+    * `:statement_cache` — whether the setup statements may be cached.
+
+  With no auth context and none of those, `fun` gets the pool itself and each
+  statement autocommits. Otherwise it gets a transaction that has already
+  applied the auth context and the mode. An `{:error, reason}` from `fun` rolls
+  the transaction back and is returned unchanged, except that a Postgres error
+  under an auth context is mapped the way `Bier.Auth.map_error/2` maps it. So
+  anything `fun` checks before returning — a row count against a cap, a result
+  that must be singular — still decides whether the request's writes stand.
+
+  Public for `Bier.Rpc`, whose calls need the same transaction.
+  """
+  @spec in_request_context(term(), {map(), map()} | nil, keyword(), (term() -> term())) ::
+          {:ok, term()} | {:error, term()}
+  def in_request_context(pool, auth, context, fun) do
+    if is_nil(auth) and no_transaction_needed?(context) do
+      fun.(pool)
+    else
+      transact(pool, auth, context, fun)
+    end
+  end
+
+  defp no_transaction_needed?(context) do
+    is_nil(context[:timezone]) and is_nil(context[:tx]) and context[:rollback] != true
+  end
+
+  defp transact(pool, auth, context, fun) do
+    cache? = Keyword.get(context, :statement_cache, false)
+
     result =
-      Postgrex.transaction(pool, fn tx ->
-        apply_auth(tx, auth)
-
-        case fun.(tx) do
-          {:ok, value} -> value
-          {:error, reason} -> Postgrex.rollback(tx, reason)
-        end
+      checked_out(fn ->
+        Postgrex.transaction(pool, fn tx ->
+          with :ok <- begin_context(tx, auth, context[:tx]),
+               :ok <- set_local_timezone(tx, context[:timezone], cache?),
+               {:ok, value} <- fun.(tx) do
+            end_transaction(tx, value, context[:rollback] == true)
+          else
+            {:error, reason} -> Postgrex.rollback(tx, reason)
+          end
+        end)
       end)
 
     case {result, auth} do
+      {{:error, {:bier_rollback_ok, value}}, _auth} -> {:ok, value}
       {{:error, %Postgrex.Error{} = err}, {context, _config}} -> Bier.Auth.map_error(context, err)
       {other, _auth} -> other
     end
   end
 
-  defp apply_auth(_tx, nil), do: :ok
+  @doc """
+  Run `fun` — a `Postgrex.transaction/3` call — and turn a failed checkout into
+  an error value.
 
-  defp apply_auth(tx, {context, config}),
-    do: Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end)
+  `Postgrex.query/4` RETURNS `{:error, %DBConnection.ConnectionError{}}` when
+  the pool has no connection to give, but `Postgrex.transaction/3` RAISES it.
+  Once an instance has auth configured every request runs in a transaction, so
+  a saturated pool raised in the request process: a bare 500 with no envelope,
+  and neither the PGRST001 log line nor the `[:bier, :pool, :checkout_timeout]`
+  counter that `Bier.Plugs.FallbackController` owes such a failure.
+  """
+  @spec checked_out((-> term())) :: term()
+  def checked_out(fun) do
+    fun.()
+  rescue
+    error in DBConnection.ConnectionError -> {:error, error}
+  end
+
+  # `db_tx_end: :rollback`: the response is already computed, so the
+  # transaction is aborted with it in hand (upstream's `optionalRollback`).
+  defp end_transaction(tx, value, true), do: Postgrex.rollback(tx, {:bier_rollback_ok, value})
+  defp end_transaction(_tx, value, false), do: value
+
+  # The mode and the auth context, in that order: under a context the mode is
+  # part of its preamble statement; without one a read-only transaction says so
+  # in a statement of its own.
+  defp begin_context(tx, nil, :read_only) do
+    case Postgrex.query(tx, "SET TRANSACTION READ ONLY", []) do
+      {:ok, _result} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp begin_context(_tx, nil, _mode), do: :ok
+
+  defp begin_context(tx, {context, config}, mode) do
+    Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end, read_only: mode == :read_only)
+  end
 
   # `Prefer: timezone=<value>` shifts timestamptz rendering. PostgREST v16.0 no
   # longer screens the value against pg_timezone_names — PostgreSQL is the judge,
@@ -293,15 +397,33 @@ defmodule Bier.QueryExecutor do
   defp extract_plan_rows(_), do: 0
 
   @doc false
-  # A bare counting query for the planner: `SELECT 1 FROM <rel> WHERE <filters>`,
-  # with no select-list, order, or limit/offset (planned/estimated counts the
-  # unlimited filtered set). Embedded-resource filters are not applied here;
-  # PostgREST's planned count is on the top-level relation only.
-  def build_count_query(%Relation{} = relation, plan, _relations) do
-    state = %State{relation: relation, alias_name: nil}
-    column_filters = Enum.reject(plan.filters || [], &embed_null_filter?(&1, plan.select))
-    {where_sql, state} = build_where(column_filters, state)
-    sql = "SELECT 1 FROM #{qrel(relation)}" <> where_sql
+  # The query a count is taken over: `SELECT 1 FROM <rel> WHERE …`, with no
+  # select list, order or limit/offset. It runs as `count(*)` for an exact count
+  # whose page came back empty, and under EXPLAIN for a planned one.
+  #
+  # It has to count the rows the read returns, so everything that DROPS a
+  # top-level row is here, as in `readPlanToCountQuery` (`QueryBuilder.hs`): the
+  # request's filters, a null test on an embedded resource (`[NOT] EXISTS`,
+  # wherever in an `and`/`or` tree it sits) and every `!inner` embed (`EXISTS`,
+  # with the embed's own filters). It used to drop the null tests it could see
+  # and ignore `!inner` — a total larger than the set being paged — and render
+  # a null test nested in `or=()` as a column, a `42703` (#179).
+  def build_count_query(%Relation{} = relation, plan, relations) do
+    al = relation.name
+    select = plan[:select] || []
+    embed_filters = plan[:embed_filters] || %{}
+    state = %State{relation: relation, relations: relations, alias_name: al}
+
+    filters = Embed.rewrite_null_embed_filters(plan[:filters] || [], select, embed_filters)
+    {where_sql, state} = build_where_aliased(filters, al, state)
+
+    {inner_where, state} =
+      Embed.inner_join_where(select, relation, al, embed_filters, state, __MODULE__)
+
+    sql =
+      "SELECT 1 FROM #{qrel(relation)} #{quote_ident(al)}" <>
+        combine_where(where_sql, inner_where)
+
     {:ok, sql, Enum.reverse(state.params)}
   end
 
@@ -322,21 +444,11 @@ defmodule Bier.QueryExecutor do
     state = %State{relation: relation, alias_name: nil}
     {where_sql, state} = build_where(plan[:filters] || [], state)
     {limit_sql, state} = build_limit(plan, state)
-    order_sql = build_order(plan[:order] || [], relation)
+    order_sql = build_order(plan[:order] || [], relation, "__t")
 
     sql = "SELECT __t FROM #{qrel(relation)} __t" <> where_sql <> order_sql <> limit_sql
     {:ok, sql, Enum.reverse(state.params)}
   end
-
-  # A top-level leaf filter whose column names a selected embed is an embed
-  # null-filter, not a real column on the relation; skip it for counting.
-  defp embed_null_filter?(%{logic: _}, _select), do: false
-
-  defp embed_null_filter?(%{column: col}, select) do
-    MapSet.member?(embed_filter_names(select), col)
-  end
-
-  defp embed_null_filter?(_node, _select), do: false
 
   @doc """
   Build and run a read query whose source is a set-returning function
@@ -352,6 +464,13 @@ defmodule Bier.QueryExecutor do
   per-request auth transaction (`SET LOCAL ROLE`, `request.*` GUCs,
   `db-pre-request`) exactly like a relation read. Without it the statement would
   execute as the pool's connecting role — issue #108.
+
+  A call always runs in a transaction, described by `:tx` (`:read_only` or
+  `:read_write`), `:rollback` (`db_tx_end: :rollback`) and `:timezone`; see
+  `in_request_context/4`. `:check` is a function from the result body to `:ok`
+  or `{:error, reason}`, run before the transaction ends: an error rolls the
+  call back, which is how a result that is not singular, or affects more rows
+  than `max-affected` allows, leaves nothing written (#175).
   """
   @spec run_function(term(), map(), Relation.t(), [tuple()], map(), keyword()) ::
           {:ok, %{body: String.t(), count: non_neg_integer()}} | {:error, term()}
@@ -360,7 +479,12 @@ defmodule Bier.QueryExecutor do
     relations = Keyword.get(opts, :relations, %{})
     format = Keyword.get(opts, :format, :json)
     auth = Keyword.get(opts, :auth)
-    cache? = Keyword.get(opts, :statement_cache, false)
+    check = Keyword.get(opts, :check, fn _body -> :ok end)
+
+    context =
+      opts
+      |> Keyword.take([:statement_cache, :timezone, :rollback])
+      |> Keyword.put(:tx, Keyword.get(opts, :tx, :read_write))
 
     try do
       case Bier.ServerTiming.measure(:plan, fn ->
@@ -368,24 +492,23 @@ defmodule Bier.QueryExecutor do
            end) do
         {:ok, sql, params} ->
           Bier.ServerTiming.measure(:transaction, fn ->
-            # `Prefer: timezone` is not threaded on this path (the RPC read plan
-            # does not carry it today); the auth context is what
-            # `query_in_context/5` is here for.
             Bier.RequestLog.record(sql)
 
-            case query_in_context(conn, sql, params, auth, statement_cache: cache?) do
-              {:ok, %Postgrex.Result{rows: [[body, exact_count]]}} ->
-                # planned/estimated counts are not needed by the RPC pagination
-                # cases; exact reuses the window count, which (with a non-empty
-                # window) is the full count. Empty RPC windows are not exercised.
-                {:ok, %{body: body, count: count_for(count_mode, exact_count || 0)}}
+            statement_in_context(conn, {sql, params}, auth, context, fn db, result ->
+              # planned/estimated counts are not needed by the RPC pagination
+              # cases; exact reuses the window count, which (with a non-empty
+              # window) is the full count. Empty RPC windows are not exercised.
+              outcome = function_result(result, count_mode)
 
-              {:ok, %Postgrex.Result{rows: []}} ->
-                {:ok, %{body: "[]", count: 0}}
-
-              {:error, _} = err ->
-                err
-            end
+              # The routine's `response.headers` / `response.status` are
+              # transaction-local, so they are read here, before it ends. A
+              # call returning SETOF relation used not to read them at all,
+              # unlike every other kind of call (#183).
+              with :ok <- check.(outcome.body),
+                   {:ok, guc} <- Bier.Guc.read(db, Keyword.get(opts, :statement_cache, false)) do
+                {:ok, Map.put(outcome, :guc, guc)}
+              end
+            end)
           end)
 
         {:error, _} = err ->
@@ -397,6 +520,17 @@ defmodule Bier.QueryExecutor do
       {:embed_error_raw, reason} -> {:error, reason}
     end
   end
+
+  defp function_result(%Postgrex.Result{rows: [[body, exact_count]]}, count_mode) do
+    %{
+      body: body,
+      count: count_for(count_mode, exact_count || 0),
+      rows: page_rows(count_mode != :none, exact_count || 0)
+    }
+  end
+
+  defp function_result(%Postgrex.Result{rows: []}, _count_mode),
+    do: %{body: "[]", count: 0, rows: 0}
 
   defp count_for(:none, _exact), do: 0
   defp count_for(_mode, exact), do: exact
@@ -428,6 +562,8 @@ defmodule Bier.QueryExecutor do
       embed_orders: plan[:embed_orders] || %{},
       embed_limits: plan[:embed_limits] || %{},
       embed_offsets: plan[:embed_offsets] || %{},
+      max_rows: plan[:max_rows],
+      implicit_alias: fn_def.name,
       from_override: from,
       params: arg_state.params,
       count: arg_state.count,
@@ -447,6 +583,12 @@ defmodule Bier.QueryExecutor do
   # Named function arguments rendered as `"name" => $n` keyword-call syntax, with
   # each value bound as a typed literal so Postgres coerces it to the arg type.
   defp build_function_args([], state), do: {"", state}
+
+  # Arguments `Bier.Rpc` has already rendered (`"name" => <expr>` over `$1…$n`)
+  # with their parameters in order: they lead the statement's parameter list,
+  # and the read builder numbers its own after them.
+  defp build_function_args({:prebuilt, sql, params}, state),
+    do: {sql, %{state | params: Enum.reverse(params), count: length(params)}}
 
   defp build_function_args(args, state) do
     {parts, state} =
@@ -487,14 +629,27 @@ defmodule Bier.QueryExecutor do
 
   `opts` accepts `:format` — `:json` (default) or `:geojson` (aggregate the
   representation into a GeoJSON FeatureCollection via `ST_AsGeoJSON`), mirroring
-  `run/5`.
+  `run/5` — and `:returning`, which says what `source_sql` returns and so what
+  can be read back from it:
+
+    * `:representation` (default) — the rows: `body` is rendered, `meta` is not;
+    * `:key` — the primary key columns: `meta` is rendered, `body` is not;
+    * `:count` — `RETURNING 1`: neither is.
 
   The result is a single row `{body, count, meta}` where:
 
-    * `body`  — the JSON-array representation shaped by `plan.select`,
+    * `body`  — the JSON-array representation shaped by `plan.select`, or NULL,
     * `count` — the number of mutated rows,
-    * `meta`  — a JSON object `{"pk": <first row's PK cols>}` used to build the
-      `Location` header.
+    * `meta`  — a JSON object of the first row's primary key columns, each as
+      text, used to build the `Location` header; or NULL.
+
+  The representation is BUILT whatever is returned, and only then discarded:
+  PostgREST plans the read half of a mutation before it knows the preference,
+  so a `?select=` naming an embed that does not exist is refused even under
+  `return=minimal`. A column that does not exist is not — that would be the
+  database's error, and the read is never sent to it (`prepareWrite`:
+  "prevent using any of the column names in ?select= when no response is
+  returned from the CTE").
   """
   def build_representation(
         %Relation{} = relation,
@@ -529,7 +684,14 @@ defmodule Bier.QueryExecutor do
         # whose read half is an ordinary ReadPlan rendered over `pgrst_source`,
         # and `readPlanToQuery` emits its ORDER BY there — so `?order=` shapes a
         # `return=representation` body exactly as it shapes a GET (case 1230).
-        repr_plan = %{plan | filters: []}
+        #
+        # And no range at all: `addRanges` leaves a mutation's read plan alone
+        # (`ActDb (ActRelationMut _ _) -> Right rReq`, `Plan.hs`), the embedded
+        # resources' ranges included, and `treeRestrictRange` skips it too. A
+        # write's `limit`, `offset` and `db-max-rows` cut the body to a part of
+        # the rows that were written.
+        repr_plan = %{plan | filters: [], limit: nil, offset: nil}
+        state = %{state | embed_limits: %{}, embed_offsets: %{}}
 
         result =
           if advanced_select?(plan.select, relation) or advanced_order?(plan, relation) do
@@ -538,15 +700,8 @@ defmodule Bier.QueryExecutor do
             build_simple(relation, repr_plan, state)
           end
 
-        {:ok, repr_sql, params} = result
-        meta = build_meta_select(relation)
-
-        sql =
-          "WITH #{cte} AS (#{source_sql}) " <>
-            "SELECT (SELECT body FROM (#{repr_sql}) _bier_repr) AS body, " <>
-            "(SELECT count(*) FROM #{cte}) AS count, " <>
-            "(#{meta}) AS meta"
-
+        returning = Keyword.get(opts, :returning, :representation)
+        {sql, params} = write_statement(returning, relation, {source_sql, source_params}, result)
         {:ok, sql, params}
       end
     catch
@@ -555,8 +710,41 @@ defmodule Bier.QueryExecutor do
     end
   end
 
+  # The whole statement of a write: its source as the `pgrst_source` CTE, and
+  # one row of `{body, count, meta}` read back from it. `read` is the built
+  # representation, `{:ok, sql, params}`; where nothing of it is returned it
+  # was only built to be validated, and its own binds go with it.
+  defp write_statement(:representation, _relation, {source_sql, _}, {:ok, read_sql, params}) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT (SELECT body FROM (#{read_sql}) _bier_repr) AS body, " <>
+        "(SELECT count(*) FROM pgrst_source) AS count, NULL::text AS meta"
+
+    {sql, params}
+  end
+
+  defp write_statement(:key, relation, {source_sql, source_params}, _read) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT NULL::text AS body, (SELECT count(*) FROM pgrst_source) AS count, " <>
+        "(#{build_meta_select(relation)}) AS meta"
+
+    {sql, source_params}
+  end
+
+  defp write_statement(:count, _relation, {source_sql, source_params}, _read) do
+    sql =
+      "WITH pgrst_source AS (#{source_sql}) " <>
+        "SELECT NULL::text AS body, (SELECT count(*) FROM pgrst_source) AS count, " <>
+        "NULL::text AS meta"
+
+    {sql, source_params}
+  end
+
   # A JSON object carrying the first mutated row's PK values, for the Location
-  # header. NULL when the relation has no primary key.
+  # header. NULL when the relation has no primary key. Each value is the
+  # column's TEXT, as `locationF`'s `json_each_text` gives it, so a key of any
+  # type lands in the URL the way PostgreSQL writes it.
   defp build_meta_select(%Relation{primary_key: pk}) do
     pk_obj =
       case pk do
@@ -565,7 +753,7 @@ defmodule Bier.QueryExecutor do
 
         cols ->
           pairs =
-            Enum.map_join(cols, ", ", fn c -> "#{pg_literal(c)}, _s.#{quote_ident(c)}" end)
+            Enum.map_join(cols, ", ", fn c -> "#{pg_literal(c)}, _s.#{quote_ident(c)}::text" end)
 
           "(SELECT jsonb_build_object(#{pairs}) FROM pgrst_source _s LIMIT 1)"
       end
@@ -584,6 +772,7 @@ defmodule Bier.QueryExecutor do
       embed_orders: plan[:embed_orders] || %{},
       embed_limits: plan[:embed_limits] || %{},
       embed_offsets: plan[:embed_offsets] || %{},
+      max_rows: plan[:max_rows],
       format: format,
       full_count?: count_mode in [:exact, :estimated]
     }
@@ -654,7 +843,7 @@ defmodule Bier.QueryExecutor do
   defp build_simple(relation, plan, state) do
     {select_sql, state} = build_select(plan.select, relation, state)
     {where_sql, state} = build_where(plan.filters, state)
-    order_sql = build_order(plan.order, relation)
+    order_sql = build_order(plan.order, relation, state.alias_name || state.implicit_alias)
     {limit_sql, state} = build_limit(plan, state)
 
     # `_bier_cols` projects ONLY the named select-list (filtered, ordered) — no
@@ -1016,6 +1205,19 @@ defmodule Bier.QueryExecutor do
 
   def field_base_type(_rel, _col), do: nil
 
+  # A quantifier is read only after the operators that take one (`pOperation`,
+  # `QueryParams.hs`: `quantOperator` is eq, gte, gt, lte, lt, like, ilike,
+  # match, imatch). Anywhere else the `(` does not parse: `in(any).(1,2)`,
+  # `neq(any).{1}` and `is(all).null` are a 400 PGRST100 upstream. They were
+  # run with the quantifier dropped — `PATCH /t?id=in(any).(1,2)` wrote. The
+  # full-text operators take a language in the same place.
+  @quantified ~w(eq gt gte lt lte like ilike match imatch)
+  @with_language ~w(fts plfts phfts wfts)
+
+  defp operator_sql(op, _col, %{modifier: modifier}, _state)
+       when not is_nil(modifier) and op not in @quantified and op not in @with_language,
+       do: unknown_quantifier()
+
   # is.null / is.not_null / is.true / is.false / is.unknown
   defp operator_sql("is", col, f, state) do
     case String.downcase(f.value) do
@@ -1039,6 +1241,9 @@ defmodule Bier.QueryExecutor do
         # eq(any).{...} -> col = ANY('{...}'::coltype[])
         {ph, state} = bind(f.value, array_of(coltype(f, state)), state)
         {"#{col} #{cmp(op)} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1064,10 +1269,17 @@ defmodule Bier.QueryExecutor do
         {ph, state} = bind(like_value(f.value), :text, state)
         {"#{col} #{like_sql(op)} #{ph}", state}
 
+      # The value is PostgreSQL's own array literal, as it is for `eq(any)`:
+      # `pgFmtFilter` hands it over as it came, `*` mapped to `%` across the
+      # whole of it. Splitting it on commas and quoting each piece again, which
+      # this used to do, kept a quoted element's quotes as part of its text
+      # (`{"a,b*",c*}` looked for a name starting with a `"`) (#180).
       quant when quant in ["any", "all"] ->
-        vals = f.value |> parse_array_braces() |> Enum.map(&like_value/1)
-        {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
+        {ph, state} = bind(String.replace(f.value, "*", "%"), array_of(:text), state)
         {"#{col} #{like_sql(op)} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1081,9 +1293,11 @@ defmodule Bier.QueryExecutor do
         {"#{col} #{sql_op} #{ph}", state}
 
       quant when quant in ["any", "all"] ->
-        vals = parse_array_braces(f.value)
-        {ph, state} = bind(pg_text_array(vals), array_of(:text), state)
+        {ph, state} = bind(f.value, array_of(:text), state)
         {"#{col} #{sql_op} #{String.upcase(quant)}(#{ph})", state}
+
+      _other ->
+        unknown_quantifier()
     end
   end
 
@@ -1121,6 +1335,10 @@ defmodule Bier.QueryExecutor do
   end
 
   defp operator_sql(_op, _col, _f, _state), do: throw({:bad_request, :unknown_operator})
+
+  # `eq(foo).1`: the only quantifiers are `any` and `all` (`pQuantifier`,
+  # `QueryParams.hs`); anything else is a filter that does not parse.
+  defp unknown_quantifier, do: throw({:bad_request, :unknown_operator})
 
   # `fts` does not require a tsvector operand: PostgREST sets `cfToTsVector` on
   # the field of every fts-family filter whose BASE type is not already
@@ -1183,15 +1401,24 @@ defmodule Bier.QueryExecutor do
 
   # ---- order ---------------------------------------------------------------
 
-  defp build_order([], _relation), do: ""
+  # Every term is qualified with the name the FROM source answers to (`qualifier`),
+  # as `pgFmtOrderTerm` does. A bare `ORDER BY "name"` is resolved against the
+  # OUTPUT columns first, so `select=name:full_name&order=name` sorted by
+  # `full_name`, the column the alias renamed, instead of by `name` (#179).
+  defp build_order([], _relation, _qualifier), do: ""
 
-  defp build_order(terms, relation) do
+  defp build_order(terms, relation, qualifier) do
     " ORDER BY " <>
       Enum.map_join(terms, ", ", fn t ->
         dir = if t.dir == :desc, do: " DESC", else: " ASC"
-        column_expr(t.column, t.json_path, relation) <> dir <> order_nulls(t.nulls)
+        order_column(t, relation, qualifier) <> dir <> order_nulls(t.nulls)
       end)
   end
+
+  defp order_column(t, relation, nil), do: column_expr(t.column, t.json_path, relation)
+
+  defp order_column(t, relation, qualifier),
+    do: column_expr_aliased(t.column, t.json_path, qualifier, relation)
 
   defp order_nulls(:first), do: " NULLS FIRST"
   defp order_nulls(:last), do: " NULLS LAST"
@@ -1239,12 +1466,71 @@ defmodule Bier.QueryExecutor do
     {"$#{n}", %{state | count: n, params: [to_param(value) | state.params]}}
   end
 
+  #
+  #     The type is cast WITHOUT its modifier (`unmodified_type/1`): the value
+  #     is to be compared as the client sent it, not as it would be stored.
   def bind(value, type, %State{} = state) do
     n = state.count + 1
 
-    {"($#{n}::text)::#{quote_type(type)}",
+    {"($#{n}::text)::#{quote_type(unmodified_type(type))}",
      %{state | count: n, params: [to_param(value) | state.params]}}
   end
+
+  @doc """
+  A catalog type (`format_type(atttypid, atttypmod)`) with its modifier removed:
+  `character varying(3)` → `character varying`, `numeric(10,2)[]` → `numeric[]`,
+  `timestamp(3) without time zone` → `timestamp without time zone`.
+
+  This is the type to cast a request's value to. An EXPLICIT cast to a type
+  with a modifier coerces the value to the modifier without complaint — it
+  truncates a string, rounds a number, drops bits — so casting to
+  `character varying(3)` would compare `abcdef` as `abc`, and store it as `abc`
+  too. Cast to the bare type, a value is compared as sent; and when it is
+  written, it reaches the column through an assignment, which enforces the
+  modifier and raises (`22001`, `22003`, `22026`) when the value does not fit —
+  what PostgREST's `json_to_recordset` does through the type's input function.
+
+  Two bare names do not mean "any length": `character` is `character(1)` and
+  `bit` is `bit(1)`. Those become `bpchar` and `varbit`, which compare with and
+  assign to their fixed-length forms as expected. A parenthesis inside a quoted
+  type name is part of the name, not a modifier.
+  """
+  @spec unmodified_type(String.t()) :: String.t()
+  def unmodified_type(type) when is_binary(type) do
+    case drop_modifiers(type, [], false) do
+      "character" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "bpchar" <> rest
+      "bit" <> rest when rest == "" or binary_part(rest, 0, 1) == "[" -> "varbit" <> rest
+      "interval " <> fields -> "interval" <> array_suffix(fields)
+      bare -> bare
+    end
+  end
+
+  # `interval hour`, `interval day to second`: the fields restriction is a
+  # modifier written without parentheses, and a cast to it drops the rest of
+  # the value (`02:03:04` compared as `02:00:00`).
+  defp array_suffix(fields) do
+    case :binary.match(fields, "[") do
+      {at, _} -> binary_part(fields, at, byte_size(fields) - at)
+      :nomatch -> ""
+    end
+  end
+
+  # Copy `type`, skipping each `( … )` that is outside double quotes. A doubled
+  # quote inside a quoted name toggles twice, so it reads as still inside.
+  defp drop_modifiers(<<?", rest::binary>>, acc, quoted?),
+    do: drop_modifiers(rest, [?" | acc], not quoted?)
+
+  defp drop_modifiers(<<?(, rest::binary>>, acc, false) do
+    case :binary.split(rest, ")") do
+      [_modifier, after_modifier] -> drop_modifiers(after_modifier, acc, false)
+      [_unclosed] -> drop_modifiers(rest, [?( | acc], false)
+    end
+  end
+
+  defp drop_modifiers(<<char, rest::binary>>, acc, quoted?),
+    do: drop_modifiers(rest, [char | acc], quoted?)
+
+  defp drop_modifiers(<<>>, acc, _quoted?), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
 
   # `nil` is SQL NULL (a JSON `null` RPC argument), never the empty string
   # `to_string/1` would make of it.
@@ -1265,12 +1551,37 @@ defmodule Bier.QueryExecutor do
     end
   end
 
+  # A computed field has a type too — its function's return type. Treating it
+  # as text bound a bare `$n`, which PostgreSQL then typed from the function
+  # (`age(people) > $1` makes `$1` an integer) and the driver could not encode
+  # the request's string as.
   defp coltype(%{column: col}, %State{relation: rel}) do
     case Enum.find(rel.columns, &(&1.name == col)) do
-      %{type: type} -> type
-      _ -> :text
+      %{} = column -> value_type(column)
+      _ -> computed_type(rel, col)
     end
   end
+
+  @doc """
+  The type a request's value for `column` is cast to.
+
+  For a DOMAIN over a built-in type that is the base type, not the domain. An
+  explicit cast to a domain applies the modifier of its base type without a
+  word, exactly as a cast to `varchar(3)` does, so `code=eq.abcdef` on a
+  `varchar(3)` domain matched `abc` and an insert stored `abc`: #177 over
+  again, one level down. Cast to the bare base type, a value is compared as
+  sent, and on a write it reaches the column through an assignment to the
+  domain, which enforces the modifier and the domain's own constraints.
+  `base_type` is the column's own type for everything else.
+  """
+  @spec value_type(map()) :: String.t()
+  def value_type(%{base_type: base}) when is_binary(base), do: base
+  def value_type(%{type: type}), do: type
+
+  defp computed_type(%Relation{computed_column_types: types}, col) when is_map(types),
+    do: Map.get(types, col, :text)
+
+  defp computed_type(_rel, _col), do: :text
 
   # Bind a comparison value for filter `f`. When the filter's column is a DOMAIN
   # with a `text AS <domain>` cast (a data representation), the raw query-string
@@ -1392,25 +1703,6 @@ defmodule Bier.QueryExecutor do
 
   defp unquote_value(v), do: v
 
-  # `{1,2,4}` -> ["1","2","4"]
-  defp parse_array_braces(value) do
-    value
-    |> String.trim()
-    |> String.trim_leading("{")
-    |> String.trim_trailing("}")
-    |> case do
-      "" -> []
-      body -> body |> Bier.QueryParser.split_top_commas() |> Enum.map(&String.trim/1)
-    end
-  end
-
-  defp pg_text_array(values) do
-    inner =
-      Enum.map_join(values, ",", fn v -> "\"" <> String.replace(v, "\"", "\\\"") <> "\"" end)
-
-    "{" <> inner <> "}"
-  end
-
   def qrel(%Relation{schema: schema, name: name}) do
     "#{quote_ident(schema)}.#{quote_ident(name)}"
   end
@@ -1459,12 +1751,21 @@ defmodule Bier.QueryExecutor do
   # An INTROSPECTED type (`format_type/2` output reaching `bind/3`): array,
   # range, qualified and quoted forms, plus a type modifier (`numeric(4,2)`,
   # `character varying(255)`, `timestamp(3) without time zone`). It is trusted
-  # catalog output, validated to a conservative charset anyway. A `(...)` group
-  # is allowed only as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a
-  # request's cast through here: this charset admits `"`, and the result is
-  # rendered as an open `::<type>` suffix — see `apply_cast/2`.
+  # catalog output, validated for shape anyway. A `(...)` group is allowed only
+  # as a fully-formed digit list — `(\d+(,\d+)*)`. Never pass a request's cast
+  # through here: this admits a quoted name, and the result is rendered as an
+  # open `::<type>` suffix — see `apply_cast/2`.
+  #
+  # A quoted name is taken whole, whatever is between its quotes (`""` being a
+  # quote): `format_type` quotes every name that is not plain lower-case ASCII,
+  # so `"my-status"`, `"größe"` and `"with$dollar"` all arrive that way, and a
+  # quoted identifier cannot end before its closing quote. The check used to
+  # allow the quote character and then refuse what such names contain, which
+  # made every filter on a column of such a type a 400 (#180).
+  @introspected_type ~r/^(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+$/u
+
   def quote_type(type) do
-    if Regex.match?(~r/^(?:[A-Za-z0-9_ \[\]\".]|\(\d+(?:,\d+)*\))+$/, type) do
+    if Regex.match?(@introspected_type, type) do
       type
     else
       throw({:bad_request, :bad_cast})

@@ -64,14 +64,22 @@ defmodule Bier.Rpc do
       case resolve_overload(overloads, supplied) do
         {:ok, fn_def, args} ->
           with :ok <- check_max_affected(prefs, fn_def) do
+            cap = strict_max_affected(prefs)
+
             conn
-            |> Bier.Preferences.put_applied(prefs.applied)
-            # Stash the requested zone for `exec/4` to apply inside the call's
+            |> Bier.Preferences.put_applied(prefs.applied ++ max_affected_applied(cap))
+            # Stash the requested zone for `exec/6` to apply inside the call's
             # transaction. Echoing `timezone=` in Preference-Applied without
             # applying it would claim a preference we did not honor.
             |> Plug.Conn.assign(:bier_timezone, prefs.timezone)
+            # And the cap, for the same transaction to enforce once the call
+            # has run (`result_check/3`).
+            |> Plug.Conn.assign(:bier_max_affected, cap)
             |> run_resolved(config, fn_def, args)
           end
+
+        {:ambiguous, candidates} ->
+          {:error, {:rpc_ambiguous, candidates}}
 
         :error ->
           {:error,
@@ -125,6 +133,17 @@ defmodule Bier.Rpc do
 
   defp returns_set?(%{retset: retset}), do: retset == true
 
+  # The cap a call must honor: `max-affected` counts only under
+  # `handling=strict` (`failExceedsMaxAffectedPref`, `MainTx.hs`).
+  defp strict_max_affected(%{max_affected: cap, handling: :strict}) when is_integer(cap), do: cap
+  defp strict_max_affected(_prefs), do: nil
+
+  # A call keeps `max-affected` among its response preferences
+  # (`responsePreferences`, `Response.hs`: `CallReadPlan{} -> preferMaxAffected`)
+  # and `prefAppliedHeader` echoes it last, and only under `handling=strict`.
+  defp max_affected_applied(nil), do: []
+  defp max_affected_applied(cap), do: ["max-affected=#{cap}"]
+
   @doc """
   Resolve the routine an `OPTIONS /rpc/<fn>` request targets.
 
@@ -152,6 +171,9 @@ defmodule Bier.Rpc do
           # `userApiRequest`, whose info actions "don't apply preferences", so
           # an invalid preference is not judged here (cf. case 1590).
           with :ok <- check_max_affected(Bier.Preferences.read(conn), fn_def), do: {:ok, fn_def}
+
+        {:ambiguous, candidates} ->
+          {:error, {:rpc_ambiguous, candidates}}
 
         :error ->
           {:error,
@@ -197,6 +219,12 @@ defmodule Bier.Rpc do
       # passed through a real bound parameter (case 1622).
       octet_stream?(conn) ->
         {:ok, %{__body__: {:single_unnamed_raw, raw}}}
+
+      # `text/plain` and `text/xml` are the other two whole-body content types
+      # (`hasSingleUnnamedParam`, `Plan.hs`): the body is the value of a single
+      # unnamed `text` / `xml` parameter, as text.
+      kind = text_body_kind(conn) ->
+        {:ok, %{__body__: {:single_unnamed_text, raw, kind}}}
 
       # An application/x-www-form-urlencoded invocation binds its arguments from
       # the form body through the same DirectArgs path a GET uses —
@@ -261,6 +289,14 @@ defmodule Bier.Rpc do
 
   defp octet_stream?(conn), do: content_type?(conn, "application/octet-stream")
 
+  defp text_body_kind(conn) do
+    cond do
+      content_type?(conn, "text/plain") -> "text"
+      content_type?(conn, "text/xml") -> "xml"
+      true -> nil
+    end
+  end
+
   defp form_urlencoded?(conn), do: content_type?(conn, "application/x-www-form-urlencoded")
 
   defp content_type?(conn, mime) do
@@ -297,32 +333,62 @@ defmodule Bier.Rpc do
     named_keys = MapSet.new(Map.keys(named))
     extra_keys = MapSet.difference(MapSet.new(Map.keys(all_named)), all_params)
 
-    cond do
-      match = Enum.find(overloads, &named_match?(&1, named_keys)) ->
-        # Leftover non-param keys are result filters only for a setof/table
-        # relation result; for scalar/composite returns an unknown param is an
-        # unresolvable signature (PGRST202), matching PostgREST.
-        if MapSet.size(extra_keys) == 0 or match.ret_kind == :setof_rel do
-          {:ok, match, bind_named_args(match, named)}
-        else
-          :error
+    body = supplied[:__body__]
+    no_extra_keys? = MapSet.size(extra_keys) == 0
+
+    # `findProc` (`Plan.hs`): the overloads whose named parameters the request
+    # satisfies come first; only when there is none does a single unnamed
+    # parameter take the whole body. Either way, more than one candidate is not
+    # a choice to make for the client — it is a 300 PGRST203.
+    case Enum.filter(overloads, &named_match?(&1, named_keys, body)) do
+      [] ->
+        case Enum.filter(overloads, &takes_body?(&1, body)) do
+          [fn_def] -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
+          [] -> :error
+          candidates -> {:ambiguous, candidates}
         end
 
-      # Fall back to a single unnamed json/jsonb parameter binding the whole body.
-      body = supplied[:__body__] ->
-        case Enum.find(overloads, & &1.single_unnamed?) do
-          nil -> :error
-          fn_def -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
-        end
-
-      true ->
-        :error
+      # Leftover non-param keys are result filters only for a setof/table
+      # relation result; for scalar/composite returns an unknown param is an
+      # unresolvable signature (PGRST202), matching PostgREST — `matchesParams`
+      # compares the whole key set, so such a request matches NO overload. That
+      # is judged before the candidates are counted: two overloads that both
+      # lack the argument are a 404, not a choice between them.
+      candidates ->
+        candidates
+        |> Enum.filter(&(no_extra_keys? or &1.ret_kind == :setof_rel))
+        |> named_choice(named)
     end
   end
 
+  defp named_choice([match], named), do: {:ok, match, bind_named_args(match, named)}
+  defp named_choice([], _named), do: :error
+  defp named_choice(several, _named), do: {:ambiguous, several}
+
+  # A single unnamed parameter takes the whole body only when its type is the
+  # body's own (`hasSingleUnnamedParam`): JSON into `json`/`jsonb`, `text/plain`
+  # into `text`, `text/xml` into `xml`, `application/octet-stream` into `bytea`.
+  defp takes_body?(_fn_def, nil), do: false
+  defp takes_body?(%{single_unnamed?: false}, _body), do: false
+  defp takes_body?(%{args: [%{type: type}]}, body), do: type in body_types(body)
+  defp takes_body?(_fn_def, _body), do: false
+
+  defp body_types({:single_unnamed, _raw}), do: ["json", "jsonb"]
+  defp body_types({:single_unnamed_raw, _raw}), do: ["bytea"]
+  defp body_types({:single_unnamed_text, _raw, kind}), do: [kind]
+
   # An overload matches when every supplied key is one of its IN params and every
   # required (no-default, non-variadic) IN param is supplied.
-  defp named_match?(fn_def, named_keys) do
+  #
+  # A body that is one whole value (`text/plain`, `text/xml`, octet-stream) is
+  # not an argument list, so a routine WITHOUT parameters is not a match for it
+  # (`matchesParams`: `null params` requires the content type not to be one of
+  # those three) — otherwise such a POST would run it and drop the body.
+  defp named_match?(%{args: []}, _named_keys, body)
+       when is_tuple(body) and elem(body, 0) != :single_unnamed,
+       do: false
+
+  defp named_match?(fn_def, named_keys, _body) do
     param_names = MapSet.new(fn_def.args, & &1.name)
 
     required =
@@ -355,6 +421,12 @@ defmodule Bier.Rpc do
     {arg.name, arg.type, false, {:param, raw}}
   end
 
+  # A `text/plain` or `text/xml` body: the text itself, cast to the parameter.
+  defp bind_unnamed(fn_def, {:single_unnamed_text, raw, _kind}) do
+    [arg] = fn_def.args
+    {arg.name, arg.type, false, {:raw, raw}}
+  end
+
   # Normalize a supplied value to a binding instruction.
   #   * variadic arg: always a list of strings.
   #   * scalar arg: a single string (repeated GET params -> last wins).
@@ -369,7 +441,16 @@ defmodule Bier.Rpc do
 
   defp coerce_value(_arg, {:list, list}), do: {:scalar, List.last(list)}
   defp coerce_value(_arg, {:scalar, v}), do: {:scalar, v}
-  defp coerce_value(_arg, {:json, v}) when is_binary(v), do: {:scalar, v}
+  defp coerce_value(_arg, {:json, nil}), do: {:scalar, nil}
+
+  # A `json`/`jsonb` parameter receives the JSON value itself — a string stays
+  # a JSON string — and an array or object keeps its structure for whatever
+  # type the parameter has (`{:json_value, _}` in `call_arg/2`). Only a scalar
+  # bound for a non-JSON parameter is text to be cast.
+  defp coerce_value(%{type: type}, {:json, v}) when type in ["json", "jsonb"],
+    do: {:json_value, v}
+
+  defp coerce_value(_arg, {:json, v}) when is_list(v) or is_map(v), do: {:json_value, v}
   defp coerce_value(_arg, {:json, v}), do: {:scalar, to_text(v)}
 
   # A JSON `null` stays `nil` and is bound as SQL NULL: encoding it would hand
@@ -382,7 +463,7 @@ defmodule Bier.Rpc do
   # ---- running the resolved function ---------------------------------------
 
   defp run_resolved(conn, config, fn_def, args) do
-    run_call = &run_media_call(conn, config, fn_def, args, &1)
+    run_call = &run_media_call(conn, config, fn_def, args, &1, &2)
 
     case Bier.CustomMedia.maybe_rpc(conn, config, fn_def, run_call) do
       :no_handler -> run(conn, config, fn_def, args)
@@ -392,17 +473,29 @@ defmodule Bier.Rpc do
 
   # A custom media handler's statement is built around the call itself
   # (`to_sql` turns the call expression into the statement), so it runs the way
-  # every other call does — through `exec/4`: inside the request's auth context
-  # (role, `request.*` GUCs, `db-pre-request`), READ ONLY on GET/HEAD, under the
-  # client-disconnect watcher, and with the request's arguments bound. It used
-  # to be a bare query on the pool that called the routine with no arguments.
-  defp run_media_call(conn, config, fn_def, args, to_sql) do
+  # every other call does — through `exec/6`: inside the request's auth context
+  # (role, `request.*` GUCs, `db-pre-request`), in the call's transaction mode,
+  # under the client-disconnect watcher, and with the request's arguments bound.
+  # It used to be a bare query on the pool that called the routine with no
+  # arguments.
+  #
+  # `rows` tells how many rows the routine returned from the handler's result,
+  # for the one rule that can still fail such a call: `Prefer: max-affected`,
+  # which upstream applies to every call whatever renders it
+  # (`failExceedsMaxAffectedPref`, `MainTx.hs`). It was echoed in
+  # `Preference-Applied` and not enforced here.
+  defp run_media_call(conn, config, fn_def, args, to_sql, rows) do
     pool = Bier.Registry.via(config.name, Postgrex)
     {arg_sql, params} = build_call_args(args)
+    sql = to_sql.("#{qfn(fn_def)}(#{arg_sql})")
+    cap = conn.assigns[:bier_max_affected]
 
-    with {:ok, result, _guc} <- exec(pool, conn, to_sql.("#{qfn(fn_def)}(#{arg_sql})"), params) do
-      {:ok, result}
-    end
+    check =
+      if returns_set?(fn_def) and is_integer(cap),
+        do: fn result -> check_rows(rows.(result), false, cap) end,
+        else: fn _result -> :ok end
+
+    exec(pool, conn, fn_def, sql, params, check)
   end
 
   # void -> 204, no body, no Content-Type. response.headers / response.status
@@ -412,7 +505,7 @@ defmodule Bier.Rpc do
     {arg_sql, params} = build_call_args(args)
     sql = "SELECT #{qfn(fn_def)}(#{arg_sql})"
 
-    case exec(pool, conn, sql, params) do
+    case exec(pool, conn, fn_def, sql, params) do
       {:ok, _result, guc} ->
         conn
         |> delete_resp_header("content-type")
@@ -460,23 +553,49 @@ defmodule Bier.Rpc do
   end
 
   defp run_call(conn, pool, fn_def, from, params, %MediaType{symbol: :plan} = media) do
-    explain(conn, pool, media, fn ->
+    explain(conn, pool, fn_def, media, fn ->
       {:ok, result_sql(fn_def, from, MediaType.for_symbol(:json)), params}
     end)
   end
 
   defp run_call(conn, pool, fn_def, from, params, media) do
-    case exec(pool, conn, result_sql(fn_def, from, media), params) do
-      {:ok, %Postgrex.Result{rows: [[body]]}, guc} ->
-        render_result(conn, fn_def, body, media, guc)
+    sql = result_sql(fn_def, from, media)
+    check = result_check(conn, fn_def, media)
 
-      {:ok, %Postgrex.Result{rows: []}, guc} ->
-        render_result(conn, fn_def, empty_body(fn_def), media, guc)
-
-      {:error, _} = err ->
-        err
+    case exec(pool, conn, fn_def, sql, params, &check.(result_body(&1, fn_def))) do
+      {:ok, result, guc} -> render_result(conn, fn_def, result_body(result, fn_def), media, guc)
+      {:error, _} = err -> err
     end
   end
+
+  defp result_body(%Postgrex.Result{rows: [[body]]}, _fn_def), do: body
+  defp result_body(%Postgrex.Result{rows: []}, fn_def), do: empty_body(fn_def)
+
+  # The rules that can still fail a call AFTER it has run, as a function from
+  # the result body to `:ok` or the error. Upstream applies them inside the
+  # call's transaction and condemns it (`MainTx.hs`, `actionResult` for
+  # `CallReadPlan`: `failNotSingular`, then `failExceedsMaxAffectedPref`), so a
+  # call that is answered 406 or 400 leaves nothing written. They are judged on
+  # the row count, which only a set-returning routine has more than one of: a
+  # scalar or composite return is one row by construction, and `max-affected`
+  # on one was refused before the call (PGRST128).
+  defp result_check(conn, fn_def, media) do
+    cap = conn.assigns[:bier_max_affected]
+    singular? = match?(%MediaType{symbol: :singular}, media)
+
+    if returns_set?(fn_def) and (singular? or is_integer(cap)) do
+      fn body -> check_rows(Response.row_count(body), singular?, cap) end
+    else
+      fn _body -> :ok end
+    end
+  end
+
+  defp check_rows(rows, true, _cap) when rows != 1, do: {:error, {:not_singular, rows}}
+
+  defp check_rows(rows, _singular?, cap) when is_integer(cap) and rows > cap,
+    do: {:error, {:max_affected, rows}}
+
+  defp check_rows(_rows, _singular?, _cap), do: :ok
 
   # `application/vnd.pgrst.plan` over a call. Upstream has no RPC-specific plan
   # code: `mtSnippet` wraps the WHOLE statement — the routine invocation
@@ -487,12 +606,12 @@ defmodule Bier.Rpc do
   # target says.
   #
   # `EXPLAIN` without `ANALYZE` plans but does not execute, so the routine
-  # itself never runs — which is also why this can share the ordinary `exec/4`
+  # itself never runs — which is also why this can share the ordinary `exec/6`
   # transaction (role switch, request GUCs, pre-request hook, cancellation)
   # without a VOLATILE routine tripping the GET path's read-only transaction.
-  defp explain(conn, pool, media, build) do
+  defp explain(conn, pool, fn_def, media, build) do
     with {:ok, sql, params} <- Bier.ServerTiming.measure(:plan, build) do
-      case exec(pool, conn, Bier.Plan.explain_sql(media, sql), params) do
+      case exec(pool, conn, fn_def, Bier.Plan.explain_sql(media, sql), params) do
         {:ok, %Postgrex.Result{rows: rows}, _guc} -> Bier.Plan.render(conn, media, rows)
         {:error, _} = err -> err
       end
@@ -516,9 +635,9 @@ defmodule Bier.Rpc do
        ) do
     pool = Bier.Registry.via(config.name, Postgrex)
     count_mode = Pagination.call_count_mode(conn)
-    exec_args = Enum.map(args, fn {n, t, _v?, val} -> {n, t, value_for_named(val)} end)
+    exec_args = prebuilt_args(args)
 
-    explain(conn, pool, media, fn ->
+    explain(conn, pool, fn_def, media, fn ->
       QueryExecutor.build_function(
         fn_def,
         ret_rel,
@@ -538,7 +657,7 @@ defmodule Bier.Rpc do
   defp run_setof_rel(conn, config, fn_def, ret_rel, args, plan, media, relations) do
     pool = Bier.Registry.via(config.name, Postgrex)
     count_mode = Pagination.call_count_mode(conn)
-    exec_args = Enum.map(args, fn {n, t, _v?, val} -> {n, t, value_for_named(val)} end)
+    exec_args = prebuilt_args(args)
 
     result =
       Bier.Cancellation.run(conn, config, fn ->
@@ -547,14 +666,26 @@ defmodule Bier.Rpc do
           relations: relations,
           auth: ActionController.auth_setup(conn, config),
           format: MediaType.executor_format(media),
-          statement_cache: config.db_prepared_statements
+          statement_cache: config.db_prepared_statements,
+          # The same transaction every other call gets (`exec/6`): its mode,
+          # `Prefer: timezone`, `db_tx_end`, and the rules that can still fail
+          # the call once it has run.
+          tx: tx_mode(conn, fn_def),
+          timezone: conn.assigns[:bier_timezone],
+          rollback: config.db_tx_end == :rollback,
+          check: result_check(conn, fn_def, media)
         )
       end)
 
     case result do
-      {:ok, %{body: body, count: count}} ->
+      {:ok, %{body: body, count: count} = read} ->
         columns = ActionController.csv_columns(plan, ret_rel)
-        Response.render(conn, body, count, plan, count_mode, media, columns: columns)
+
+        Response.render(conn, body, count, plan, count_mode, media,
+          columns: columns,
+          rows: read[:rows],
+          guc: read[:guc]
+        )
 
       other ->
         other
@@ -698,16 +829,15 @@ defmodule Bier.Rpc do
     count_mode = Pagination.call_count_mode(conn)
     count = if count_mode == :none, do: 0, else: Response.row_count(body)
 
-    conn = Bier.Guc.put_headers(conn, guc)
-    Response.render(conn, body, count, %{offset: 0}, count_mode, media, [])
+    Response.render(conn, body, count, %{offset: 0}, count_mode, media, guc: guc)
   end
 
   # scalar / composite render as a single value/object. A singular Accept on a
   # scalar still returns the bare value (the scalar is the single object).
   defp render_result(conn, _fn_def, body, %MediaType{symbol: :octet}, guc) do
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-type", "application/octet-stream")
+    |> Bier.Guc.put_headers(guc)
     |> send_resp(Bier.Guc.status(guc, 200), octet_body(body))
   end
 
@@ -731,11 +861,14 @@ defmodule Bier.Rpc do
     count_mode = Pagination.call_count_mode(conn)
     out = body_for(conn, body)
 
+    # The function's headers go on last: one it set replaces the response's own
+    # of that name, `Content-Type` included (`addHeadersIfNotIncluded`,
+    # `Response.hs`). They used to go on first, and lose (#183).
     conn
-    |> Bier.Guc.put_headers(guc)
     |> put_resp_header("content-type", MediaType.content_type(media))
     |> maybe_scalar_content_range(count_mode)
     |> put_resp_header("content-length", Integer.to_string(byte_size(out)))
+    |> Bier.Guc.put_headers(guc)
     |> send_resp(Bier.Guc.status(guc, 200), out)
   end
 
@@ -764,17 +897,36 @@ defmodule Bier.Rpc do
     {Enum.join(parts, ", "), Enum.reverse(params)}
   end
 
-  # Bind the array as a text[] param and cast to the target element type;
-  # Postgres coerces the text[] to the variadic element array.
+  # Bind the values as a `text[]` parameter and cast THAT to the parameter's
+  # array type, so PostgreSQL converts each element. A bare `$n::integer[]`
+  # types the parameter itself as `integer[]`, and the driver then has to
+  # encode strings as integers, which it refuses to do (`VARIADIC v int[]` was
+  # a 500).
   defp call_arg({name, type, true = _variadic?, value}, {params, idx}) do
     {:list, list} = ensure_list(value)
-    {"VARIADIC \"#{name}\" => $#{idx}::#{type}", {[list | params], idx + 1}}
+
+    {"VARIADIC " <> keyword_call(name, "($#{idx}::text[])::#{cast_type(type)}"),
+     {[Enum.map(list, &text_param/1) | params], idx + 1}}
+  end
+
+  # A structured JSON value (or any value for a `json`/`jsonb` parameter): let
+  # `json_to_record` convert it to the parameter's type, exactly as upstream
+  # does for the whole body (`callPlanToQuery`). An array becomes an array of
+  # any dimension, an object a composite, and JSON stays JSON.
+  defp call_arg({name, type, _variadic?, {:json_value, value}}, {params, idx}) do
+    json = Bier.json_library().encode!(%{"pgrst_v" => value})
+
+    {keyword_call(
+       name,
+       "(SELECT pgrst_v FROM json_to_record(($#{idx}::text)::json) " <>
+         "AS _(pgrst_v #{cast_type(type)}))"
+     ), {[json | params], idx + 1}}
   end
 
   # Raw binary (octet-stream) bound through a real parameter and cast to the
   # arg type (e.g. bytea), preserving the exact bytes.
   defp call_arg({name, type, _variadic?, {:param, raw}}, {params, idx}) do
-    {keyword_call(name, "$#{idx}::#{type}"), {[raw | params], idx + 1}}
+    {keyword_call(name, "$#{idx}::#{cast_type(type)}"), {[raw | params], idx + 1}}
   end
 
   # Bind the scalar value as a text parameter and cast it to the arg type
@@ -785,9 +937,18 @@ defmodule Bier.Rpc do
   # calls that differ only in argument values, so the `db_prepared_statements`
   # cache is effective (mirrors `QueryExecutor.bind/3`).
   defp call_arg({name, type, _variadic?, value}, {params, idx}) do
-    {keyword_call(name, "($#{idx}::text)::#{type}"),
+    {keyword_call(name, "($#{idx}::text)::#{cast_type(type)}"),
      {[text_param(scalar_value(value)) | params], idx + 1}}
   end
+
+  # The type an argument is cast to. `format_type/2` names a `char(n)` or
+  # `bit(n)` parameter by its bare name, which as a cast target means a length
+  # of ONE: `by_country(code char(3))` was handed `U` for `USA`. Upstream maps
+  # both to their varying forms in `funcsSqlQuery` ("convert types that ignore
+  # the length and accept any value till maximum size"). `unmodified_type/1`,
+  # which the column casts already go through, has the same effect by way of
+  # `varbit` and `bpchar` — the unbounded forms of the same types (#176, #177).
+  defp cast_type(type), do: QueryExecutor.unmodified_type(type)
 
   # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
   defp text_param(nil), do: nil
@@ -796,7 +957,7 @@ defmodule Bier.Rpc do
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;
   # named params use keyword-call syntax.
   defp keyword_call(name, value) when name in ["", nil], do: value
-  defp keyword_call(name, value), do: "\"#{name}\" => #{value}"
+  defp keyword_call(name, value), do: "#{QueryExecutor.quote_ident(name)} => #{value}"
 
   defp ensure_list({:list, list}), do: {:list, list}
   defp ensure_list({:scalar, v}), do: {:list, [v]}
@@ -806,77 +967,71 @@ defmodule Bier.Rpc do
   defp scalar_value({:raw, v}), do: v
   defp scalar_value({:list, list}), do: List.last(list)
 
-  defp value_for_named({:scalar, v}), do: v
-  defp value_for_named({:raw, v}), do: v
-  defp value_for_named({:list, list}), do: list
+  # The call's arguments for `QueryExecutor.build_function/7`, rendered here so
+  # that a call returning SETOF relation binds them exactly as every other call
+  # does (variadics, JSON values, NULLs).
+  defp prebuilt_args(args) do
+    {arg_sql, params} = build_call_args(args)
+    {:prebuilt, arg_sql, params}
+  end
 
   # ---- helpers -------------------------------------------------------------
 
-  # Run the call inside a transaction and read the PostgREST response GUCs
+  # Run the call inside its transaction and read the PostgREST response GUCs
   # (response.headers / response.status) the function may have set, before the
-  # transaction ends. GET/HEAD run READ ONLY so a VOLATILE proc raises 25006
-  # (mapped to 405). Returns `{:ok, result, guc}` or `{:error, reason}` (the GUC
+  # transaction ends. Returns `{:ok, result, guc}` or `{:error, reason}` (the GUC
   # read may itself fail with PGRST111/PGRST112).
-  defp exec(pool, %Plug.Conn{method: m} = conn, sql, params) do
-    read_only? = m in ["GET", "HEAD"]
+  #
+  # The transaction is `QueryExecutor.in_request_context/4`'s: the request's
+  # auth context, the mode `tx_mode/2` picks, `Prefer: timezone`, and
+  # `db_tx_end`. `check` runs on the result before the transaction ends, and an
+  # error from it rolls the call back — see `result_check/3`.
+  defp exec(pool, conn, fn_def, sql, params, check \\ fn _result -> :ok end) do
     config = instance_config(conn)
     auth = ActionController.auth_setup(conn, config)
+    cache? = config.db_prepared_statements
 
-    timezone = conn.assigns[:bier_timezone]
+    context = [
+      tx: tx_mode(conn, fn_def),
+      timezone: conn.assigns[:bier_timezone],
+      rollback: config.db_tx_end == :rollback,
+      statement_cache: cache?
+    ]
 
-    Bier.Cancellation.run(conn, config, fn ->
-      exec_transaction(
-        pool,
-        read_only?,
-        auth,
-        sql,
-        params,
-        timezone,
-        config.db_prepared_statements
-      )
-    end)
-    |> case do
+    call = fn tx -> query_then_read_gucs(tx, sql, params, check, cache?) end
+
+    outcome =
+      Bier.Cancellation.run(conn, config, fn ->
+        Bier.ServerTiming.measure(:transaction, fn ->
+          QueryExecutor.in_request_context(pool, auth, context, call)
+        end)
+      end)
+
+    case outcome do
       {:ok, {result, guc}} -> {:ok, result, guc}
-      {:error, %Postgrex.Error{} = err} -> map_auth_error(auth, err)
-      {:error, other} -> {:error, other}
+      {:error, _reason} = error -> error
     end
   end
 
-  defp exec_transaction(pool, read_only?, auth, sql, params, timezone, cache?) do
-    Bier.ServerTiming.measure(:transaction, fn ->
-      Postgrex.transaction(pool, fn tx ->
-        if read_only?, do: Postgrex.query!(tx, "SET TRANSACTION READ ONLY", [])
-        apply_auth(tx, auth)
-
-        case Bier.QueryExecutor.set_local_timezone(tx, timezone, cache?) do
-          :ok -> query_then_read_gucs(tx, sql, params, cache?)
-          {:error, err} -> Postgrex.rollback(tx, err)
-        end
-      end)
-    end)
-  end
-
-  defp query_then_read_gucs(tx, sql, params, cache?) do
+  defp query_then_read_gucs(tx, sql, params, check, cache?) do
     Bier.RequestLog.record(sql)
 
     with {:ok, result} <- Postgrex.query(tx, sql, params, Bier.StatementCache.opts(cache?, sql)),
+         :ok <- check.(result),
          {:ok, guc} <- Bier.Guc.read(tx, cache?) do
-      {result, guc}
-    else
-      {:error, reason} -> Postgrex.rollback(tx, reason)
+      {:ok, {result, guc}}
     end
   end
 
-  # Apply the auth context (role + request GUCs + pre-request hook) on the
-  # transaction connection. No-op when the request schema does not require it.
-  defp apply_auth(_tx, nil), do: :ok
+  # `txMode` (`Plan.hs`, `callReadPlan`): a GET or HEAD invocation is read-only
+  # whatever the routine, so a VOLATILE one raises 25006 (mapped to 405); a
+  # POST is read-only for a STABLE or IMMUTABLE routine and read-write for a
+  # VOLATILE one.
+  defp tx_mode(%Plug.Conn{method: method}, _fn_def) when method in ["GET", "HEAD"],
+    do: :read_only
 
-  defp apply_auth(tx, {context, config}) do
-    Bier.Auth.with_context(tx, context, config, fn _tx -> :ok end)
-  end
-
-  defp map_auth_error(nil, err), do: {:error, err}
-  defp map_auth_error({context, _config}, err), do: Bier.Auth.map_error(context, err)
+  defp tx_mode(_conn, %{volatility: :volatile}), do: :read_write
+  defp tx_mode(_conn, _fn_def), do: :read_only
 
   defp instance_config(conn) do
     Bier.Registry.config(conn.assigns.supervisor_name)

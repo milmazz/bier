@@ -17,6 +17,8 @@ defmodule Bier.Guc do
 
   import Plug.Conn
 
+  alias Plug.Conn.Status
+
   @doc """
   Read the two response GUCs on transaction connection `tx`.
 
@@ -63,20 +65,30 @@ defmodule Bier.Guc do
     end
   end
 
-  # Each element must be an object with EXACTLY one key whose value is a string.
+  # Each element must be an object with EXACTLY one key whose value is a string
+  # — and the pair must be something that can go on the wire as a header: a
+  # token for a name, and no CR, LF or NUL in the value. That is judged HERE,
+  # while the transaction is still open, so a function that builds a bad header
+  # fails the request before its writes commit. Left to `put_resp_header/3` it
+  # raised after the commit, and a repeated `Set-Cookie`, which is appended to
+  # the response without going through it, went out as written.
   defp collect_header_objects([], acc), do: {:ok, Enum.reverse(acc)}
 
   defp collect_header_objects([obj | rest], acc) when is_map(obj) do
-    case Map.to_list(obj) do
-      [{name, value}] when is_binary(name) and is_binary(value) ->
-        collect_header_objects(rest, [{name, value} | acc])
-
-      _ ->
-        {:error, :bad_response_headers_guc}
+    with [{name, value}] when is_binary(name) and is_binary(value) <- Map.to_list(obj),
+         true <- header_name?(name) and header_value?(value) do
+      collect_header_objects(rest, [{name, value} | acc])
+    else
+      _ -> {:error, :bad_response_headers_guc}
     end
   end
 
   defp collect_header_objects(_other, _acc), do: {:error, :bad_response_headers_guc}
+
+  # RFC 9110 `token`.
+  defp header_name?(name), do: name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+
+  defp header_value?(value), do: not String.contains?(value, ["\r", "\n", <<0>>])
 
   # Emit each header preserving order/duplicates. `Plug.Conn.put_resp_header/3`
   # replaces an existing header, so a repeatable name (Set-Cookie) that appears
@@ -84,16 +96,26 @@ defmodule Bier.Guc do
   # matching PostgREST which emits two distinct Set-Cookie headers on the wire.
   # (Header values may not contain control chars, so values are never folded
   # with "\n".)
+  #
+  # Every header the routine set goes out, a name it set twice included: only
+  # the response's OWN header of that name is replaced (`addHeadersIfNotIncluded`,
+  # `Response.hs`). So the first of a name replaces, and the rest are appended.
   defp put_guc_headers(conn, headers) do
-    Enum.reduce(headers, conn, fn {name, value}, acc ->
-      lname = String.downcase(name)
+    {conn, _seen} =
+      Enum.reduce(headers, {conn, MapSet.new()}, fn {name, value}, {acc, seen} ->
+        lname = String.downcase(name)
 
-      if repeatable?(lname) and has_header?(acc, lname) do
-        %{acc | resp_headers: acc.resp_headers ++ [{lname, value}]}
-      else
-        put_resp_header(acc, lname, value)
-      end
-    end)
+        acc =
+          if MapSet.member?(seen, lname) or (repeatable?(lname) and has_header?(acc, lname)) do
+            %{acc | resp_headers: acc.resp_headers ++ [{lname, value}]}
+          else
+            put_resp_header(acc, lname, value)
+          end
+
+        {acc, MapSet.put(seen, lname)}
+      end)
+
+    conn
   end
 
   # Headers that legitimately repeat must not be comma-folded (Set-Cookie).
@@ -109,8 +131,27 @@ defmodule Bier.Guc do
 
   defp parse_status(raw) do
     case Integer.parse(raw) do
-      {code, ""} when code >= 100 and code <= 599 -> {:ok, code}
-      _ -> {:error, :bad_response_status_guc}
+      {code, ""} when code >= 100 and code <= 599 ->
+        if sendable_status?(code), do: {:ok, code}, else: {:error, :bad_response_status_guc}
+
+      _ ->
+        {:error, :bad_response_status_guc}
     end
+  end
+
+  # A status the server has no reason phrase for cannot be written: the
+  # response fails after the routine's transaction has committed, and the
+  # client gets a bare 500 for a write that happened. Judged here, the request
+  # fails before the commit (PGRST112). A host application makes a
+  # non-standard code sendable with `config :plug, :statuses`.
+  #
+  # `Bier.Plugs.FallbackController` asks the same of the status an error
+  # carries (a `PT<nnn>` or `PGRST` raise names its own).
+  @doc false
+  @spec sendable_status?(integer()) :: boolean()
+  def sendable_status?(code) do
+    is_binary(Status.reason_phrase(code))
+  rescue
+    ArgumentError -> false
   end
 end

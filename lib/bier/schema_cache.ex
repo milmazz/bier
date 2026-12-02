@@ -5,8 +5,10 @@ defmodule Bier.SchemaCache do
   One `%Bier.SchemaCache{}` per instance lives in `:persistent_term` under
   `{Bier, :schema_cache, name}`. Storing the four introspection results
   (relations, functions, media handlers, schema comment) as a single term
-  makes a reload swap atomic: a request in flight during a reload sees either
-  the old snapshot or the new one, never a mix.
+  makes a reload swap atomic: each read of the cache sees either the old
+  snapshot or the new one, never a mix of the four. A request reads the cache
+  more than once, though, so one in flight during a reload can resolve its
+  target against the old snapshot and plan against the new (#184).
 
   `:persistent_term.put/2` triggers a global GC pass when an existing key is
   replaced, so the snapshot must only be swapped at boot / reload frequency
@@ -119,9 +121,17 @@ defmodule Bier.SchemaCache do
   @spec postgis?(Bier.name()) :: boolean()
   def postgis?(name), do: get(name).postgis
 
-  @doc "Whether a non-empty snapshot has been loaded for `name`."
+  @doc """
+  Whether an introspection has completed for `name`.
+
+  Read from the snapshot's `generation`, which `load!/4` stamps on every
+  successful load — not from what the load found. The exposed schemas may
+  legitimately hold no table or view (an RPC-only API, a fresh database before
+  its migrations); such an instance serves `/rpc/*`, and is as loaded as any
+  other.
+  """
   @spec loaded?(Bier.name()) :: boolean()
-  def loaded?(name), do: map_size(relations(name)) > 0
+  def loaded?(name), do: get(name).generation != nil
 
   @doc """
   Re-runs the database introspection for the **running** instance `name` and

@@ -268,6 +268,22 @@ curl "http://localhost:4040/breweries?select=name&beers.name=like.*IPA*"
 {"code": "PGRST108", "message": "'beers' is not an embedded resource in this request", "details": null, "hint": "Verify that 'beers' is included in the 'select' query parameter."}
 ```
 
+A filter on the embed's own name, with no path, tests whether the embedding is
+empty: `beers=is.null` keeps the breweries with no (matching) beers and
+`beers=not.is.null` the ones with at least one. Both work inside `and=()` /
+`or=()`.
+
+```bash
+curl "http://localhost:4040/breweries?select=name,beers()&beers=is.null"
+```
+
+Only `is.null` and `not.is.null` have that meaning. Any other operator on the
+same name is an ordinary filter on a *column* of that name, which is what you
+want when the embed is named by its foreign key column
+(`select=name,brewery_id(name)&brewery_id=eq.3`) and a `42703` (*column …
+does not exist*) when the relation has no such column — `is.not_null`
+included.
+
 ## Ordering
 
 `order=<col>[.asc|.desc][.nullsfirst|.nullslast]`, comma-separated for
@@ -312,7 +328,10 @@ brewery column is `jsonb`): `order=metadata->>brewed_on.asc`.
 
 `limit`/`offset` bound the result window; `<embed>.limit`/`<embed>.offset`
 apply the same way to an embedded resource, independent of the top-level
-window.
+window. [`db_max_rows`](configuration.md), when set, is the upper bound of
+every one of those windows on a read — the top-level one and each embedded
+resource's, at any depth — whether or not the request asked for a limit. The
+representation a write returns is not bounded by it.
 
 ```bash
 curl "http://localhost:4040/beers?limit=3&offset=3"
@@ -460,7 +479,13 @@ curl "http://localhost:4040/beers?select=id,name,breweries!beers_brewery_id_fkey
 An unrecognized hint is a 400 with code `PGRST200`; when the relationship is
 genuinely ambiguous, Bier returns **300 Multiple Choices** with code
 `PGRST201`, a `details` array enumerating the candidates, and a `hint`
-listing the disambiguated targets to retry with.
+listing the disambiguated targets to retry with (each as
+`<table>!<constraint>`, whatever name the request used).
+
+A foreign key is a relationship only when both of its tables are exposed.
+One that references a table outside `db_schemas` — `api.profiles.user_id`
+pointing at `auth.users` — cannot be embedded through, and asking for it is a
+400 `PGRST200` like any other relationship that does not exist.
 
 ### Spread
 
@@ -508,7 +533,17 @@ see [Authentication](../tutorials/authentication.md).
 ### POST (insert)
 
 A single JSON object inserts one row; a JSON array inserts many. An empty
-object `{}` inserts a row using all column defaults.
+object `{}` inserts a row using all column defaults, and an array of them one
+such row each. An empty array `[]` inserts nothing — the statement still
+runs, so the role still needs `INSERT` on the table.
+
+A `Content-Type: text/csv` body is read as RFC 4180: the first record names
+the columns, a field may be wrapped in double quotes to hold a comma, a line
+break or a quote (written `""`), spaces around a field are part of it, blank
+lines are skipped, and the field `NULL` is a null. A CSV response of Bier's
+own can be posted back as it is, with one exception: a response writes a
+null as an empty cell, which is read back as an empty string (a 400 for a
+column that is not text), as in PostgREST.
 
 ```bash
 curl -i -X POST "http://localhost:4040/check_ins" \
@@ -518,8 +553,15 @@ curl -i -X POST "http://localhost:4040/check_ins" \
 ```
 
 With no `Prefer` header (or `Prefer: return=minimal`), a successful insert
-returns **201 Created** with an empty body. `Prefer: return=representation`
-returns the same status with the inserted row(s) as the body:
+returns **201 Created** with an empty body. Nothing is read back from the
+table for it, so a role that may `INSERT` and not `SELECT` — a write-only
+table behind a contact form — can post to it. The same holds for `PATCH`,
+`PUT` and `DELETE`, apart from the columns their filters name.
+`Prefer: return=representation` returns the same status with the inserted
+row(s) as the body, and needs `SELECT` on what it returns: the columns
+`?select=` names (and the key) when those are plain columns, every column
+otherwise. The body is every row that was written: `limit`, `offset` and
+`db_max_rows` do not apply to a write or to what it returns.
 
 ```bash
 curl -X POST "http://localhost:4040/check_ins" \
@@ -551,6 +593,11 @@ curl -i -X POST "http://localhost:4040/check_ins" \
 HTTP/1.1 201 Created
 Location: /check_ins?id=eq.6
 ```
+
+The key's value is percent-encoded in that URL, so it can be followed
+whatever the key holds. `return=headers-only` returns the columns `?select=`
+names and the key from the statement, like a representation, so with no
+`?select=` it needs `SELECT` on every column.
 
 `Prefer: missing=default` (with `?columns=`) fills a payload row's omitted
 column with its table DEFAULT instead of `NULL` — useful for bulk inserts
@@ -712,6 +759,20 @@ via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
 `GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
 
+In a JSON body a value keeps its structure on the way to the parameter, as it
+does through PostgREST's `json_to_record`: an array becomes a PostgreSQL array
+(`{"ids": [1, 2, 3]}` for `ids int[]`, nested arrays for more dimensions), an
+object becomes a composite, `null` is SQL `NULL`, and a `json`/`jsonb`
+parameter receives the value as JSON — so `{"data": "hello"}` hands a `jsonb`
+parameter the JSON string `"hello"`. A scalar for any other parameter type is
+cast from its text, so PostgreSQL's own literal syntax still works
+(`{"ids": "{1,2,3}"}`).
+
+A function with a **single unnamed parameter** takes the whole request body
+instead, when the body's content type matches the parameter's type:
+`application/json` for `json`/`jsonb`, `text/plain` for `text`, `text/xml` for
+`xml`, `application/octet-stream` for `bytea`.
+
 ### Return shapes
 
 * A `SETOF <table/view>` function (`search_beers`) or a `TABLE(...)`-returning
@@ -766,8 +827,10 @@ beer_id,name,avg_rating,check_in_count
 ```
 
 An unknown function name or an argument set that matches no overload is a
-404 with code `PGRST202`; any method other than `GET`/`HEAD`/`POST` on
-`/rpc/<fn>` is a 405 with code `PGRST101`.
+404 with code `PGRST202`; one that matches more than one overload is a 300
+with code `PGRST203`, naming the candidates, rather than a guess at which was
+meant. Any method other than `GET`/`HEAD`/`POST` on `/rpc/<fn>` is a 405 with
+code `PGRST101`.
 
 ## Content negotiation
 
@@ -778,7 +841,7 @@ own preference). No acceptable type is a 406 with code `PGRST107`.
 | Media type | Behavior |
 |---|---|
 | `application/json` (default) | A JSON array of row objects (or a bare value for scalars). |
-| `text/csv` | A header row plus data rows, `Content-Type: text/csv; charset=utf-8`. |
+| `text/csv` | A header row plus data rows, `Content-Type: text/csv; charset=utf-8`. The header names every column of the result — an embedded resource is one column, holding its JSON. |
 | `application/geo+json` | Rows aggregated into a GeoJSON `FeatureCollection`. Offered only when the `postgis` extension is installed database-wide — `brewery.sql` never runs `CREATE EXTENSION postgis;`, so against the tutorial database as shipped, `Accept: application/geo+json` on any relation (including `breweries`) fails 406 with code `PGRST107` (no acceptable media type), the same as any other unsupported `Accept`. If `postgis` *is* installed, the type becomes available for every relation, but rendering still needs an actual `geometry`/`geography` column — `breweries`' plain `numeric` `latitude`/`longitude` columns don't qualify, so requesting it there would then fail 400 with SQLSTATE `22023` ("geometry column is missing"). |
 | `application/vnd.pgrst.object+json` | Coerces the result to a single JSON object instead of a one-element array. Fails 406 `PGRST116` ("Cannot coerce the result to a single JSON object") when the result is not exactly one row. The `+json` suffix is optional. |
 | `application/vnd.pgrst.object+json;nulls=stripped` | As above, with every null-valued key omitted from the object. |
@@ -872,7 +935,7 @@ status, `Content-Type` or `Proxy-Status`.
 |---|---|---|
 | `PGRST100` | 400 | Malformed `select`/`order`/filter/logic-tree query parameter, or a `select` or logic tree nested deeper than 32 levels. |
 | `PGRST101` | 405 | Unsupported HTTP method on `/rpc/<fn>`. |
-| `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or ragged CSV. |
+| `PGRST102` | 400 | Empty/invalid JSON body, non-uniform bulk-insert keys, or a CSV body that is ragged or not well-formed. |
 | `PGRST103` | 416 | Requested range not satisfiable (negative `limit`, offside `Range`, out-of-bounds `offset`). |
 | `PGRST105` | 405 | `PUT` filter is not exactly the primary key columns with `eq`, or the table has no primary key. |
 | `PGRST106` | 406 | Invalid `Accept-Profile`/`Content-Profile` schema. |
@@ -889,6 +952,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST200` | 400 | No relationship found for an embed (unknown/wrong hint). |
 | `PGRST201` | 300 | Ambiguous embed — more than one relationship matched. |
 | `PGRST202` | 404 | Unknown RPC function or no overload matches the supplied arguments. |
+| `PGRST203` | 300 | More than one overload of an RPC function matches the supplied arguments. |
 | `PGRST204` | 400 | `?columns=`/payload references a column absent from the relation. |
 | `PGRST205` | 404 | Unknown table/view. |
 | `PGRST300` | 500 | No `jwt_secret` is configured but a JWT was presented — a server misconfiguration, not a bad token. |
@@ -902,3 +966,24 @@ violations (`23505`) and foreign-key violations (`23503`) both return 409;
 `insufficient_privilege` (`42501`) returns 401 for the anonymous role or 403
 for an authenticated one; calling a `VOLATILE` function via `GET`/`HEAD`
 (`25006`, read-only transaction) returns 405.
+
+A function can pick the status itself by raising with a SQLSTATE of the form
+`PT<nnn>` (`RAISE sqlstate 'PT402' USING message = …`), or by setting
+`response.status` for a response that is not an error, and can set response
+headers through the `response.headers` setting
+(`set_config('response.headers', '[{"Cache-Control": "no-store"}]', true)`).
+Both apply to every kind of call — a scalar, a set of rows, a set of a table's
+rows, a custom media handler — and to a write, where a trigger sets them. A
+header set this way replaces the response's own of the same name,
+`Content-Type` included: a function returning the `*/*` domain serves HTML by
+setting `Content-Type: text/html`, and is `application/octet-stream` when it
+sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
+standard HTTP codes has no reason phrase for the server to send, so register
+it in the host application first — `config :plug, :statuses, %{498 => "Token
+Expired"}`. Otherwise a `response.status` naming it fails the request with a
+500 `PGRST112` before its transaction commits, and a raise naming it is
+answered as a 500 that keeps the raise's own code, message, details and
+hint. A `response.headers` value
+that is not a JSON array of single-key objects, or that holds a header name or
+value that cannot go on the wire (a space in a name, a line break in a value),
+is a 500 `PGRST111` raised before the request's transaction commits.

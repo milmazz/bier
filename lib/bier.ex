@@ -79,7 +79,23 @@ defmodule Bier do
             doc: """
             Either `:https` or `:http`. Defaults to `:http`, matching
             PostgREST, which does not terminate TLS itself either — the
-            expectation is a reverse proxy in front.
+            expectation is a reverse proxy in front. `:https` needs both
+            `keyfile` and `certfile`; the admin listener, when one is
+            configured, is then served over TLS with the same pair.
+            """
+          ],
+          keyfile: [
+            type: :string,
+            doc: """
+            Absolute path of the PEM file holding the private key served with
+            `scheme: :https`. Ignored for `:http`.
+            """
+          ],
+          certfile: [
+            type: :string,
+            doc: """
+            Absolute path of the PEM file holding the certificate (and any
+            chain) served with `scheme: :https`. Ignored for `:http`.
             """
           ]
         ]
@@ -110,11 +126,20 @@ defmodule Bier do
         doc: "Postgres password."
       ],
       ssl: [
-        type: :boolean,
+        type: {:or, [:boolean, :keyword_list]},
         default: env(:ssl, false),
         doc: """
-        Whether the Postgrex pool connects over TLS (what PostgREST's `db-uri`
-        selects via `sslmode=require`/`verify-*`). Defaults to `false`.
+        Whether, and how, Bier's database connections use TLS (what PostgREST's
+        `db-uri` selects via `sslmode`). `false` (the default) is plain TCP.
+        `true` verifies the server's certificate against the operating
+        system's trust store and checks its host name. A keyword list is
+        handed to Postgrex as its `:ssl` options — Erlang `:ssl` client
+        options such as `cacertfile:` for a private CA, or
+        `verify: :verify_none` to encrypt without verifying — merged over
+        certificate verification and the host-name check, but not over the
+        operating system's trust store, so a list must name a CA or turn
+        verification off. It applies to the pool, the LISTEN connections and the
+        replication connection alike.
         """
       ],
       pool_size: [
@@ -328,7 +353,12 @@ defmodule Bier do
       jwt_secret: [
         type: {:or, [:string, nil]},
         default: env(:jwt_secret, nil),
-        doc: "Secret used to verify JWTs."
+        doc: """
+        Secret used to verify JWTs (PostgREST jwt-secret): the text of an HMAC
+        secret of at least 32 bytes, or — as JSON — a JWK or a JWK Set, every
+        key of which is tried. A PEM-encoded key is refused at boot; convert it
+        to a JWK. See `Bier.JWT.Keys`.
+        """
       ],
       jwt_aud: [
         type: {:or, [:string, nil]},
@@ -565,7 +595,14 @@ defmodule Bier do
       events_buffer_size: [
         type: :pos_integer,
         default: env(:events_buffer_size, 1024),
-        doc: "Ring-buffer entries retained per table for `Last-Event-ID` resume."
+        doc: """
+        Ring-buffer entries retained per table for `Last-Event-ID` resume. A
+        resume cannot reach back across a transaction that put more events
+        than this on one table: only its last `events_buffer_size` events are
+        replayable, and an earlier cursor gets a `bier:reset`. Set it to at
+        least `events_max_tx_events` to resume across the largest transaction
+        the feed delivers.
+        """
       ],
       events_max_tx_events: [
         type: :pos_integer,
@@ -574,6 +611,9 @@ defmodule Bier do
         Per-transaction event cap: larger transactions are dropped from the feed
         and affected tables receive a `bier:reset` frame. A fixed, non-configurable
         64 MiB cap on a transaction's decoded column values applies alongside it.
+        A transaction is delivered to a subscriber in one burst, so this also
+        sets how many messages a subscriber may have waiting before it is
+        disconnected as too far behind: this many plus 1,000.
         """
       ]
     ]
@@ -607,6 +647,12 @@ defmodule Bier do
   # `Bier.Registry` — not on the module already being defined — because after a
   # stop/restart of the same named instance the module legitimately still
   # exists and the boot must succeed.
+  #
+  # The module may also belong to the HOST: `name: MyApp` in an application
+  # that defines its own `MyApp.Router` would have Bier replace that module
+  # with its generated one. A module of that name is therefore accepted only
+  # when Bier generated it (`Bier.RouterBuilder.generated?/1`) — which is what
+  # the restart case above leaves behind.
   defp check_router_module_collision!(name) do
     router = Module.concat(name, Router)
 
@@ -614,7 +660,7 @@ defmodule Bier do
     |> Enum.find(&(&1 != name and Module.concat(&1, Router) == router))
     |> case do
       nil ->
-        :ok
+        check_router_module_free!(name, router)
 
       other ->
         raise ArgumentError,
@@ -622,6 +668,17 @@ defmodule Bier do
                 "#{inspect(router)} collides with the one owned by the running instance " <>
                 "#{inspect(other)} — pass a distinct :name"
     end
+  end
+
+  defp check_router_module_free!(name, router) do
+    if Code.ensure_loaded?(router) and not Bier.RouterBuilder.generated?(router) do
+      raise ArgumentError,
+            "cannot start Bier instance #{inspect(name)}: its router would be generated as " <>
+              "#{inspect(router)}, a module that is already defined and that Bier did not " <>
+              "generate — pass a :name whose <name>.Router is not taken"
+    end
+
+    :ok
   end
 
   @spec child_spec(Keyword.t()) :: Supervisor.child_spec()
@@ -634,6 +691,7 @@ defmodule Bier do
   @impl Supervisor
   def init(%Bier.Config{name: name} = conf) do
     warn_deprecated_role_claim_key(conf)
+    warn_no_auth(conf)
 
     children =
       [
@@ -653,10 +711,8 @@ defmodule Bier do
         jwt_cache_children(conf) ++
         [
           # The DynamicSupervisor must start BEFORE HttpServerStarter: the latter's
-          # `handle_continue(:start_webserver, …)` starts Bandit *as a child of this
-          # DynamicSupervisor*, so it has to already be alive — otherwise that
-          # `start_child` call races the DynamicSupervisor's own startup and crashes
-          # (the supervisor then restarts HttpServerStarter, rebuilding the router).
+          # `init/1` starts Bandit *as a child of this DynamicSupervisor*, so it
+          # has to already be alive.
           {DynamicSupervisor,
            strategy: :one_for_one, name: Registry.via(conf.name, DynamicSupervisor)}
         ] ++
@@ -665,6 +721,13 @@ defmodule Bier do
         listener_children(conf) ++
         events_children(conf) ++ admin_children(conf)
 
+    # `:one_for_one` restarts the DynamicSupervisor and HttpServerStarter
+    # independently, although the listener the latter starts lives under the
+    # former. HttpServerStarter closes that gap itself rather than through a
+    # wider strategy here, which would also bounce the listener — and every
+    # open connection — whenever an unrelated child (the pool monitor, a
+    # cache) restarted: it monitors the DynamicSupervisor and re-starts the
+    # listener when that supervisor is replaced. See its moduledoc.
     Supervisor.init(children, strategy: :one_for_one)
   end
 
@@ -676,6 +739,27 @@ defmodule Bier do
       lines -> Logger.warning(Enum.join(lines, "\n"))
     end
   end
+
+  # With neither a JWT secret nor an anonymous role — the defaults — no auth
+  # context is applied at all (`Bier.Auth.applicable?/1`). That mode is
+  # deliberate and has its uses (a trusted network, the role being the whole
+  # policy), but it is also what a forgotten setting looks like, and nothing a
+  # request returns gives it away: a token is accepted because it is never
+  # looked at. So it is said once, at boot.
+  defp warn_no_auth(%Bier.Config{} = conf) do
+    if not Bier.Auth.applicable?(conf) do
+      Logger.warning(
+        "Bier instance #{inspect(conf.name)} has no authentication configured: neither " <>
+          "jwt_secret nor db_anon_role is set. Every request runs as the connecting role" <>
+          "#{connecting_role(conf)}, a presented token is ignored rather than verified, and " <>
+          "db_pre_request does not run. Set jwt_secret and/or db_anon_role to have requests " <>
+          "switch roles."
+      )
+    end
+  end
+
+  defp connecting_role(%Bier.Config{username: nil}), do: ""
+  defp connecting_role(%Bier.Config{username: username}), do: " (#{inspect(username)})"
 
   # When `db_channel_enabled` (the default, matching PostgREST), run the
   # LISTEN/NOTIFY schema-cache listener. Started after HttpServerStarter so
@@ -713,7 +797,7 @@ defmodule Bier do
   # two orderings:
   #
   # * It starts BEFORE HttpServerStarter, so the Buffer is registered before
-  #   Bandit serves: `HttpServerStarter`'s `handle_continue` starts Bandit,
+  #   Bandit serves: `HttpServerStarter`'s `init/1` starts Bandit,
   #   which can accept a `GET /events?table=…` carrying `Last-Event-ID`
   #   immediately — and that path calls `Bier.Wal.Buffer.generation/1`. A
   #   not-yet-registered Buffer would exit `:noproc`; the replay path now
@@ -752,12 +836,16 @@ defmodule Bier do
         {
           Bandit,
           # The admin listener is TCP-only (as in PostgREST) but honors the
-          # shared server-host bind address.
-          scheme: conf.router[:scheme],
-          plug: {Bier.Plugs.AdminRouter, name: name},
-          ip: Bier.Config.host_address(conf.server_host),
-          port: port,
-          http_options: [compress: false]
+          # shared server-host bind address. It shares the router's scheme
+          # too, so under `:https` it is served with the same key and
+          # certificate.
+          [
+            scheme: conf.router[:scheme],
+            plug: {Bier.Plugs.AdminRouter, name: name},
+            ip: Bier.Config.host_address(conf.server_host),
+            port: port,
+            http_options: [compress: false]
+          ] ++ Bier.Config.tls_opts(conf)
         },
         id: {name, :admin_server}
       )
@@ -798,8 +886,22 @@ defmodule Bier do
   #     the connection default free of the exposed schemas leaves boot
   #     introspection — whose `format_type` output is search_path-sensitive —
   #     reading exactly as it did before.
+  #
+  # And one a request never changes:
+  #
+  #   * standard_conforming_strings — the values Bier writes into SQL as string
+  #     literals (`Bier.QueryExecutor.pg_literal/1`) are quoted by doubling
+  #     single quotes and nothing else, which is a correct literal only while
+  #     this is `on`: with it `off`, a backslash inside `'…'` starts an escape
+  #     sequence. `on` is PostgreSQL's default, but a role or a database can
+  #     carry another one (`ALTER ROLE … SET`), and a startup-packet value
+  #     outranks both.
   defp connection_parameters(%Bier.Config{} = conf) do
-    [timezone: "UTC", search_path: Bier.Config.search_path(conf.db_extra_search_path)]
+    [
+      timezone: "UTC",
+      search_path: Bier.Config.search_path(conf.db_extra_search_path),
+      standard_conforming_strings: "on"
+    ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end
 

@@ -73,6 +73,12 @@ defmodule Bier.Fuzzy do
   """
   @spec best_match(String.t(), [String.t()], float()) :: String.t() | nil
   def best_match(term, candidates, min_score) do
+    # A name that is not UTF-8 (a path segment like `/caf%E9`) has no
+    # characters to compare, and no relation could be called that: no hint.
+    if String.valid?(term), do: best_valid_match(term, candidates, min_score)
+  end
+
+  defp best_valid_match(term, candidates, min_score) do
     normalized = normalize(term)
     term_length = length(normalized)
 

@@ -57,6 +57,12 @@ defmodule Bier.Events.Listener do
   # An EXIT from a connection already replaced after an earlier failure.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
+  # Anything else is not this process's business. It is a direct child of the
+  # instance supervisor, so crashing on a message it does not know would drop
+  # the LISTEN connection (and every notification until it is back) and spend
+  # the instance's restart budget on nothing.
+  def handle_info(_message, state), do: {:noreply, state}
+
   # The LISTEN connection cannot go through the request pool; run a dedicated
   # Postgrex.Notifications connection built from the instance options.
   defp connect(%{conf: conf} = state) do

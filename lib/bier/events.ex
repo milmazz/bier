@@ -45,17 +45,29 @@ defmodule Bier.Events do
 
   # A subscriber that stops reading (a slow client, or a dead TCP peer the
   # OS hasn't noticed yet) lets WAL frames pile up in this process's own
-  # mailbox — unlike NOTIFY, which is fire-and-forget and never backs up.
-  # Past this mark the connection is closed instead of growing our heap
-  # unbounded; the client reconnects with `Last-Event-ID` and replays from
-  # `Bier.Wal.Buffer`'s ring instead.
-  @max_queue 1_000
+  # mailbox. Past a high-water mark the connection is closed instead of
+  # growing our heap unbounded; the client reconnects with `Last-Event-ID`
+  # and replays from `Bier.Wal.Buffer`'s ring instead.
+  #
+  # The mark cannot be a fixed number. `Bier.Wal.Consumer` delivers a
+  # committed transaction's events in one burst, so a subscriber that is
+  # perfectly caught up holds the whole transaction in its mailbox the moment
+  # it commits — up to `events_max_tx_events` messages, by the consumer's own
+  # cap. A mark below that cap (it used to be 1,000, against a default cap of
+  # 10,000) disconnects every subscriber of a table on any transaction
+  # between the two sizes, however fast they read. So the mark is the cap
+  # plus this much headroom for what arrives while the burst is drained.
+  @queue_slack 1_000
 
   @doc false
-  @spec queue_overloaded?() :: boolean()
-  def queue_overloaded? do
+  @spec high_water_mark(Bier.Config.t()) :: pos_integer()
+  def high_water_mark(%{events_max_tx_events: max_tx_events}), do: max_tx_events + @queue_slack
+
+  @doc false
+  @spec queue_overloaded?(non_neg_integer()) :: boolean()
+  def queue_overloaded?(mark) do
     {:message_queue_len, len} = Process.info(self(), :message_queue_len)
-    len > @max_queue
+    len > mark
   end
 
   @doc """
@@ -82,10 +94,9 @@ defmodule Bier.Events do
   @spec handle(Plug.Conn.t(), Bier.Config.t()) :: Plug.Conn.t() | {:error, term()}
   def handle(%Plug.Conn{method: "GET"} = conn, config) do
     with {:ok, conn} <- ActionController.maybe_auth(bearer_fallback(conn), config),
-         :ok <- pre_request(conn, config),
+         {:ok, role} <- enter_auth_context(conn, config),
          {:ok, channels, tables} <- parse_subscriptions(conn, config),
          :ok <- authorize(channels, config),
-         role = resolve_role(conn),
          {:ok, columns} <- authorize_tables(conn, tables, config, role),
          :ok <- feed_available(tables, config),
          :ok <- negotiate(conn) do
@@ -95,26 +106,47 @@ defmodule Bier.Events do
 
   def handle(_conn, _config), do: {:error, :method_not_allowed}
 
-  # `db-pre-request` gates this endpoint like every other one. It is where an
-  # operator refuses a revoked token, checks an API key or downgrades a role,
-  # and a subscription is a long-lived read of the same data — so the hook runs
-  # once, when the subscription is requested, inside the auth context an API
-  # request gets (the role switch and the `request.*` GUCs). What it raises is
-  # the response, exactly as on a read. Nothing else on this endpoint opens the
-  # request's transaction, which is why this has to be explicit; an instance
-  # with no hook pays no round trip for it.
-  defp pre_request(_conn, %{db_pre_request: nil}), do: :ok
-
-  defp pre_request(conn, config) do
+  # A subscription is a long-lived read, and it is admitted the way a read is:
+  # by entering the request's auth context — the role switch, the `request.*`
+  # GUCs and, when one is configured, `db-pre-request` — once, when the
+  # subscription is requested. What that raises is the response, exactly as on
+  # `GET /<relation>`. Nothing else on this endpoint opens the request's
+  # transaction, which is why it has to be explicit.
+  #
+  # Two things are decided there and nowhere else here:
+  #
+  #   * whether the connecting role may become the token's role at all. A
+  #     verified signature says who issued the token, not that this database
+  #     lets the authenticator assume the role it names; a role that does not
+  #     exist, or one the authenticator was never granted, fails the switch
+  #     (`22023`, `42501`). `table=` subscriptions check membership in
+  #     `Bier.Wal.Authorize`, but a `channel=` subscription touches the
+  #     database nowhere else, so without this such a token was handed a
+  #     stream;
+  #   * whatever the operator's `db-pre-request` hook enforces: a revoked
+  #     token, an API key, a downgraded role.
+  #
+  # The role it returns is the one the context ends in — the token's, or the
+  # one the hook switched to (`SET LOCAL ROLE`). Every read runs as that role,
+  # so it is the role a `table=` subscription is authorized as, now and on
+  # every later recheck: judged by the token's role instead, a request the
+  # hook had downgraded was refused `GET /orders` and still handed the table's
+  # row images here.
+  #
+  # It costs one short transaction per subscription request on an instance with auth
+  # configured. An instance with none (`Bier.Auth.applicable?/1`) has no
+  # context to enter and pays nothing; its `nil` role is the connection's own.
+  defp enter_auth_context(conn, config) do
     case ActionController.auth_setup(conn, config) do
       nil ->
-        :ok
+        {:ok, nil}
 
       auth ->
         pool = Bier.Registry.via(config.name, Postgrex)
 
-        with {:ok, _result} <- Bier.QueryExecutor.query_in_context(pool, "SELECT 1", [], auth),
-             do: :ok
+        with {:ok, %Postgrex.Result{rows: [[role]]}} <-
+               Bier.QueryExecutor.query_in_context(pool, "SELECT current_user::text", [], auth),
+             do: {:ok, role}
     end
   end
 
@@ -161,18 +193,13 @@ defmodule Bier.Events do
     end
   end
 
-  defp resolve_role(conn) do
-    case conn.assigns[:bier_auth] do
-      %{role: role} -> role
-      nil -> nil
-    end
-  end
-
   defp authorize_tables(_conn, [], _config, _role), do: {:ok, %{}}
 
   # The refusals below are byte-identical, but they are not all equally
   # EXPENSIVE: the exposure/reserved-name gate and the `events_publication:
-  # nil` gate answer with no database round trip, while the
+  # nil` gate answer with no database round trip of their own (the request
+  # has made one already, in `enter_auth_context/2`, when auth is
+  # configured), while the
   # publication/RLS/privilege gate costs one short transaction. A determined
   # observer can time the difference and learn which gate fired — that leaks
   # configuration (whether a schema is exposed, whether the feature is on),
@@ -183,7 +210,8 @@ defmodule Bier.Events do
   #
   # `table=` may only reference schemas this instance actually exposes
   # (`db_schemas`) — a request naming an unexposed schema is refused before
-  # anything else (no DB round trip, no publication check), through the
+  # any table is looked at (no further DB round trip, no publication check),
+  # through the
   # SAME uniform shape as every other refusal below: the first offending
   # table in request order, so a qualified name still can't be used to
   # probe which schemas are configured.
@@ -200,9 +228,13 @@ defmodule Bier.Events do
   # control frames (`event: bier:reset`, `event: bier:closed`).
   # `events_channels` is held to the same reservation in `Bier.Config`; this
   # is the half of it that cannot be checked at boot, because the name comes
-  # from the database.
-  defp refused_outright?({schema, table}, config),
-    do: schema not in config.db_schemas or String.starts_with?(table, "bier:")
+  # from the database. A name holding a line break is refused for the same
+  # reason: it is written as the frame's `event:` field, where a line break
+  # starts a field of its own (`"orders\nevent: bier:closed"`).
+  defp refused_outright?({schema, table}, config) do
+    schema not in config.db_schemas or String.starts_with?(table, "bier:") or
+      String.contains?(schema <> table, ["\r", "\n"])
+  end
 
   # WAL table subscriptions require `events_publication`. `tables` is
   # guaranteed non-empty here (the `[]` clause on `authorize_tables/4`
@@ -305,10 +337,15 @@ defmodule Bier.Events do
         Enum.each(channels, &Bier.Events.Registry.register(config.name, &1))
         Enum.each(tables, &Bier.Events.Registry.register_table(config.name, &1, role))
 
+        # The epoch is read AFTER registering. A stream restart sets the
+        # Buffer's epoch before it announces itself to the registered
+        # subscribers, so this process either reads the new one here or is
+        # told to read it again (`deliver_reset/7`).
         sub = %{
           columns: columns,
           tables: tables,
-          names: table_names(tables, config)
+          names: table_names(tables, config),
+          epoch: wal_epoch(config.name, tables)
         }
 
         # Registration happens BEFORE replay, so an event landing while
@@ -392,12 +429,23 @@ defmodule Bier.Events do
         {:live, conn, 0}
 
       raw ->
-        case Cursor.parse(raw) do
+        case Cursor.parse_with_epoch(raw) do
           # A malformed id is not a protocol error; start at the live head.
           :error -> {:live, conn, 0}
-          {:ok, cursor} -> replay(conn, config, sub, cursor)
+          {:ok, cursor, epoch} -> replay(conn, config, sub, {cursor, epoch})
         end
     end
+  end
+
+  # The epoch the WAL feed is on (cluster and timeline), rendered into every `id:` this
+  # subscriber is sent (`Bier.Wal.Cursor`). `nil` — an `id:` without one —
+  # for a subscription with no tables, and when the Buffer cannot say.
+  defp wal_epoch(_name, []), do: nil
+
+  defp wal_epoch(name, _tables) do
+    Buffer.epoch(name)
+  catch
+    :exit, _reason -> nil
   end
 
   # Nothing to replay for a channel-only subscription: skip the Buffer
@@ -407,8 +455,8 @@ defmodule Bier.Events do
   # since `authorize_tables/4` already refuses table subscriptions there.
   defp replay(conn, _config, %{tables: []}, _cursor), do: {:live, conn, 0}
 
-  defp replay(conn, config, sub, cursor) do
-    case replay_from_buffer(config.name, sub.tables, cursor) do
+  defp replay(conn, config, sub, {cursor, epoch}) do
+    case replay_from_buffer(config.name, sub.tables, cursor, epoch) do
       # The Buffer says WHY it cannot resume, and that reason is passed
       # through verbatim: a client told `history_evicted` after a restart
       # would recover as if only its own subscription fell behind, when in
@@ -427,7 +475,8 @@ defmodule Bier.Events do
           allowed = Map.fetch!(sub.columns, table_key)
           json = Render.data(event, event.commit_at, allowed)
           name = Map.fetch!(sub.names, table_key)
-          frame = SSE.frame(name, Bier.json_library().encode!(json), Cursor.encode(c))
+          id = Cursor.encode(c, sub.epoch)
+          frame = SSE.frame(name, Bier.json_library().encode!(json), id)
 
           case chunk_or_halt(conn, frame) do
             {:live, conn} -> {:cont, {:live, conn, delivered + 1}}
@@ -442,8 +491,11 @@ defmodule Bier.Events do
   # same treatment, so a Buffer between crash and restart (or gone for good
   # with a WAL supervisor that gave up) costs the client a `bier:reset`,
   # never a request that crashes after its 200 was sent.
-  defp replay_from_buffer(name, tables, cursor) do
-    Buffer.replay_after(name, tables, cursor, Buffer.generation(name))
+  #
+  # The cursor's epoch goes with it: a cursor issued in another epoch is a
+  # position in another history, whatever the position (`Bier.Wal.Buffer`).
+  defp replay_from_buffer(name, tables, cursor, epoch) do
+    Buffer.replay_after(name, tables, cursor, Buffer.generation(name), epoch)
   catch
     :exit, _reason -> {:reset, "stream_restarted"}
   end
@@ -491,11 +543,15 @@ defmodule Bier.Events do
   # `exp`, has no deadline — the same semantics the request path gives them.
   @token_skew_seconds 30
 
+  # Where the expiry timer's reference is kept, so `release/1` can cancel it.
+  @token_timer {__MODULE__, :token_timer}
+
   defp schedule_token_expiry(conn) do
     with %{claims_json: claims_json} <- conn.assigns[:bier_auth],
          {:ok, %{"exp" => exp}} when is_number(exp) <- decode_claims(claims_json) do
       deadline = trunc((exp + @token_skew_seconds) * 1000) - System.system_time(:millisecond)
-      Process.send_after(self(), :bier_token_expired, max(deadline, 0))
+      timer = Process.send_after(self(), :bier_token_expired, max(deadline, 0))
+      Process.put(@token_timer, timer)
     end
 
     :ok
@@ -510,42 +566,40 @@ defmodule Bier.Events do
     _error -> :error
   end
 
-  # Runs in the Bandit connection process. Registry entries die with it, so
-  # there is no explicit unsubscribe. A failed write (client gone) ends the
+  # Runs in the Bandit connection process, which can outlive the stream (see
+  # `release/1`, which every exit from this loop goes through by way of
+  # `finish/4`). A failed write (client gone) ends the
   # loop; detection of a silent disconnect is bounded by the heartbeat.
-  # `sub` (`%{columns, tables, names, role}`) is the per-subscriber WAL
+  # `sub` (`%{columns, tables, names, epoch}`) is the per-subscriber WAL
   # state: the column allowlist per table, the subscribed table keys, their
-  # rendered `event:` names, and the role authorization was last checked
-  # against (remembered so a later `{:bier_wal_recheck}` can re-run the
-  # exact same check).
+  # rendered `event:` names, and the epoch its cursors are stamped with. The
+  # role authorization was checked against is not here: it is the value of
+  # the subscriber's Registry entry, where a recheck reads it.
   defp loop(conn, config, sub, delivered, start, metadata) do
     receive do
+      # Only what THIS subscription asked for is written. The connection process
+      # can serve one subscription after another (`release/1`), and a broadcast
+      # that was already on its way when the previous one unregistered may still
+      # be in the mailbox when the next one starts reading it: an event for a
+      # channel or table this subscriber never named is dropped, not delivered
+      # to whoever holds the socket now.
       {:bier_event, channel, payload} ->
-        case chunk(conn, SSE.frame(channel, payload)) do
-          {:ok, conn} ->
-            loop(conn, config, sub, delivered + 1, start, metadata)
-
-          {:error, reason} ->
-            finish(conn, delivered, start, Map.put(metadata, :reason, reason))
+        if channel in metadata.channels do
+          deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload})
+        else
+          loop(conn, config, sub, delivered, start, metadata)
         end
 
       {:bier_wal_event, table_key, cursor, event} ->
-        wal_event = {table_key, cursor, event}
-        deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event)
+        if is_map_key(sub.columns, table_key) do
+          wal_event = {table_key, cursor, event}
+          deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event)
+        else
+          loop(conn, config, sub, delivered, start, metadata)
+        end
 
       {:bier_wal_reset, reset_reason} ->
-        payload = Bier.json_library().encode!(%{"reason" => reset_reason})
-
-        # `bier:reset` carries no `id:` — there is nothing to resume from a
-        # reset — and the loop keeps running: the client stays subscribed
-        # across the consumer's reconnect.
-        case chunk(conn, SSE.frame("bier:reset", payload)) do
-          {:ok, conn} ->
-            loop(conn, config, sub, delivered, start, metadata)
-
-          {:error, reason} ->
-            finish(conn, delivered, start, Map.put(metadata, :reason, reason))
-        end
+        deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason)
 
       {:bier_wal_recheck, verdict} ->
         recheck(conn, config, sub, delivered, start, metadata, verdict)
@@ -572,23 +626,68 @@ defmodule Bier.Events do
     end
   end
 
+  # `bier:reset` carries no `id:` — there is nothing to resume from a reset —
+  # and the loop keeps running: the client stays subscribed across the
+  # consumer's reconnect.
+  #
+  # A restarted stream may be a stream from another server (a failover, a
+  # cutover), in another epoch. The consumer sends this message after the Buffer's new
+  # generation, and before any event of it, so this is the moment to read the
+  # epoch the following `id:`s are issued in.
+  defp deliver_reset(conn, config, sub, delivered, start, metadata, reset_reason) do
+    payload = Bier.json_library().encode!(%{"reason" => reset_reason})
+
+    sub =
+      if reset_reason == "stream_restarted",
+        do: %{sub | epoch: wal_epoch(config.name, sub.tables)},
+        else: sub
+
+    case chunk(conn, SSE.frame("bier:reset", payload)) do
+      {:ok, conn} ->
+        loop(conn, config, sub, delivered, start, metadata)
+
+      {:error, reason} ->
+        finish(conn, delivered, start, Map.put(metadata, :reason, reason))
+    end
+  end
+
+  # A NOTIFY for a subscribed channel. The same mailbox guard as WAL delivery
+  # below: every message this process is sent counts toward one mailbox, and
+  # a `channel=` subscriber that reads slower than notifications arrive would
+  # otherwise queue them without limit. There is nothing to resume from — a
+  # notification is at-most-once by contract — so the client simply
+  # reconnects and carries on from the live head, as after any disconnect.
+  defp deliver_notification(conn, config, sub, delivered, start, metadata, {channel, payload}) do
+    if queue_overloaded?(high_water_mark(config)) do
+      finish(conn, delivered, start, Map.put(metadata, :reason, :overloaded))
+    else
+      case chunk(conn, SSE.frame(channel, payload)) do
+        {:ok, conn} ->
+          loop(conn, config, sub, delivered + 1, start, metadata)
+
+        {:error, reason} ->
+          finish(conn, delivered, start, Map.put(metadata, :reason, reason))
+      end
+    end
+  end
+
   # Split out of `loop/6`'s `{:bier_wal_event, ...}` clause to keep it
   # under credo's complexity threshold. A subscriber whose mailbox has
-  # backed up past `queue_overloaded?/0`'s high-water mark is cut loose
+  # backed up past the high-water mark (`high_water_mark/1`) is cut loose
   # here, before rendering or writing anything: the client reconnects and
   # resumes via `Last-Event-ID` instead of this process growing its heap
   # forever behind a slow (or dead) peer.
   defp deliver_wal_event(conn, config, sub, delivered, start, metadata, wal_event) do
     {table_key, cursor, event} = wal_event
 
-    if queue_overloaded?() do
+    if queue_overloaded?(high_water_mark(config)) do
       finish(conn, delivered, start, Map.put(metadata, :reason, :overloaded))
     else
       allowed = Map.fetch!(sub.columns, table_key)
       json = Render.data(event, event.commit_at, allowed)
       payload = Bier.json_library().encode!(json)
       name = Map.fetch!(sub.names, table_key)
-      frame = SSE.frame(name, payload, Cursor.encode(cursor))
+      frame = SSE.frame(name, payload, Cursor.encode(cursor, sub.epoch))
 
       case chunk(conn, frame) do
         {:ok, conn} ->
@@ -639,7 +738,7 @@ defmodule Bier.Events do
   # A bare close is indistinguishable, from the client's side, from a
   # network drop, and `EventSource` answers a drop by reconnecting on its
   # own. Each of these reconnects is doomed: re-authorization fails (`404
-  # BIER003`, or `400 42704` for a dropped role), the expired token is
+  # BIER003`, or `401 22023` for a dropped role), the expired token is
   # resent (`401`), or the feed is gone (`503 BIER004`) — and `EventSource`
   # treats any response other than `200 text/event-stream` as fatal and
   # stops retrying FOR GOOD: a silently dead subscription that nothing short
@@ -665,7 +764,49 @@ defmodule Bier.Events do
   end
 
   defp finish(conn, delivered, start, metadata) do
+    release(metadata)
     Bier.Telemetry.events_subscribe_stop(start, delivered, metadata)
     conn
+  end
+
+  # Take the subscription out of the process that carried it. "The process
+  # dies and its registry entries with it" is true of an HTTP/2 stream and of
+  # a connection that was closed, but not of an HTTP/1.1 connection whose
+  # stream ended cleanly: a `channel=`-only response sends no `Connection:
+  # close`, so after a `bier:closed` Bandit keeps the connection — this very
+  # process — for the next request. Left registered, it would go on receiving
+  # every event of the old subscription; the client that reopens on the same
+  # socket (as the guide tells it to after `token_expired`) would register a
+  # second time and get each NOTIFY twice, and behind a proxy's connection
+  # pool the next client on the socket would be sent channels it never asked
+  # for.
+  #
+  # So: unregister, cancel the expiry timer, and drop what is already in the
+  # mailbox for the subscription that just ended. A broadcast that looked the
+  # entries up a moment before they were removed can still land afterwards;
+  # between requests Bandit discards a message it does not know.
+  defp release(%{instance: name, channels: channels, tables: tables}) do
+    Enum.each(channels, &Bier.Events.Registry.unregister(name, &1))
+    Enum.each(tables, &Bier.Events.Registry.unregister_table(name, &1))
+
+    case Process.delete(@token_timer) do
+      nil -> :ok
+      timer -> Process.cancel_timer(timer)
+    end
+
+    drain()
+  end
+
+  defp drain do
+    receive do
+      {:bier_event, _channel, _payload} -> drain()
+      {:bier_wal_event, _table_key, _cursor, _event} -> drain()
+      {:bier_wal_reset, _reason} -> drain()
+      {:bier_wal_recheck, _verdict} -> drain()
+      :bier_token_expired -> drain()
+      :bier_wal_feed_stopped -> drain()
+    after
+      0 -> :ok
+    end
   end
 end
