@@ -4,7 +4,7 @@
 
 **Goal:** Close what the review of #194 left open in the realtime feature: a subscriber that can lose the epoch of its cursors, a slot-retry message that is not tied to the timer that sent it, restart damping that stops at five seconds, an acknowledged LSN one byte past the server's, and four test gaps.
 
-**Architecture:** No new process and no new client-visible frame. The consumer puts the epoch into every reset it sends and the Buffer publishes it as the value of its own `Bier.Registry` entry, so a subscriber never makes a call to learn it. The slot retry carries a token. Damping becomes a minimum interval between stream starts instead of a delay that a five-second lifetime switches off. The acknowledged LSN changes only if a manual check against a real server reproduces the shutdown hang.
+**Architecture:** No new process and no new client-visible frame. The consumer puts the epoch into every reset it sends and the Buffer publishes it as the value of its own `Bier.Registry` entry, so a subscriber never makes a call to learn it. The slot retry carries a token. Damping becomes a minimum interval between stream starts instead of a delay that a five-second lifetime switches off. The acknowledged LSN changes only if a test on a live slot shows that the server records a flushed position other than the one it sent; a manual fast shutdown of a throwaway server decides only what the changelog says about shutdown.
 
 **Tech Stack:** Elixir 1.20 / OTP 29, Postgrex 0.23.0 (`Postgrex.ReplicationConnection`), Bandit, ExUnit against PostgreSQL 15–18 with `wal_level=logical`.
 
@@ -40,8 +40,10 @@ Conditions the issues imply but do not name. Each has its test in the task that 
 
 - Branch `fix/realtime-followups` from `main`. `ssh-add -l` lists the signing key. `git submodule update --init` has run.
 - Line numbers are as of `main` at `c7df69d`. Dependencies were read at the locked versions (`deps/postgrex` 0.23.0).
-- Every `mix test …` command reloads the fixture database first (the `mix test` alias), so run one at a time. On the maintainer's machine the server is the Docker container `bier-test-pg`: `PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres mix test <path>`.
-- No file is shared with the other four plans except `CHANGELOG.md`. Task 1 adds one bullet under `### Fixed` of `## Unreleased`, `- **Realtime, the follow-ups** (#197). …`; Tasks 3 and 4 append their sentence to it. Task 3 also adds a bullet to "Upgrading from 0.4".
+- Every `mix test …` command reloads the fixture database first (the `mix test` alias), so run one at a time, against a PostgreSQL with `wal_level=logical`. The suite finds it through the `PG*` variables `Bier.ConformanceServer.base_opts/0` reads (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`): `PGHOST=… PGPORT=… PGUSER=… PGPASSWORD=… mix test <path>`.
+- Run `mix format` before every commit. Several snippets below are wider than the formatter's line limit once they sit inside a module, and `format --check-formatted` is a gate of `mix precommit`: left to the end, it fails after the per-task commits are made.
+- **What a task's brief must carry.** A task is executed from its own text, the Global Constraints and this section. Where it leans on another section of this plan, the line "Brief" under its heading names it: hand those sections to the executor too.
+- No file is shared with the other four plans except `CHANGELOG.md`. Task 1 adds one bullet under `### Fixed` of `## Unreleased`, `- **Realtime, the follow-ups** (#197). …`; Tasks 3 and 4 append their sentence to it. Task 1 also adds a bullet under `### Added`. Task 3 also adds a bullet to "Upgrading from 0.4" and edits one sentence of the existing `- **Realtime** (#185).` bullet under `### Fixed`.
 - **PostgreSQL versions.** CI runs 15, 16, 17 and 18. Existing tests that need one version ask the server while the module compiles and tag the test, so it reports as skipped and never as green with nothing asserted: a `Postgrex.start_link/1` probe, `SELECT current_setting('server_version_num')::int`, then `@tag skip: <reason string or false>` (`test/bier/wal/stream_failure_backoff_test.exs:84-97`, `test/bier/wal/authorize_lock_free_test.exs`). **No test in this plan needs that**: Task 3's integration test kills the walsender, which ends a stream on every version, and Task 5's test makes no write after the publication is dropped, so the stream does not fail on any version. The existing drop-the-publication test stays as it is, skipped on 18+.
 - `test/support/sse_test_client.ex` and `test/support/wal_test_helpers.ex` are frozen: use `recv_until/4`, `wait_until/2`, `streaming_slots/2`, `wait_wal_streaming/2`, do not change them.
 
@@ -50,7 +52,7 @@ Conditions the issues imply but do not name. Each has its test in the task that 
 1. **`{:bier_wal_reset, …}` has one sender and one receiver.** `Bier.Wal.Consumer` sends it from three places (`consumer.ex:283-284` `"stream_restarted"`, `:462-468` `"transaction_too_large"`, `:514-520` `"history_evicted"`); `Bier.Events` receives it in `loop/6` (`events.ex:601`) and `drain/0` (`:804`). `Bier.Wal.Buffer` sends no message; the reset a *resuming* client gets is the return value of `Buffer.replay_after/5`, not this message. The epoch is read in two places, both through `wal_epoch/2` (`events.ex:443-449`): at registration (`:348`) and on `stream_restarted` (`:640-643`).
 2. **The message never leaves the node.** `Bier.Events.Registry` is a local `Registry` and the consumer sends to the pids it returns. Sender and receivers therefore always run the same release, and a rolling deploy across nodes cannot mix shapes (what crosses nodes is the cursor, whose format this plan does not touch). The one way to mix them is a hot code upgrade inside a running node, which Bier does not ship (no appup): a subscriber still in the old `loop/6` would leave a new-shape reset unmatched in its mailbox. So no compatibility clause for the old shape is kept.
 3. **Postgrex and the retry timer.** A message Postgrex does not know reaches the consumer's `handle_info/2` (`replication_connection.ex:588-598`). A `{:query, …}` returned from it runs `Protocol.handle_simple(query, opts, s.protocol)` (`:734-735`); with the database down `s.protocol` is `nil` (`:544-547`, until the next successful `Protocol.connect/1`) and `handle_simple/3`'s head (`protocol.ex:1279`, `%{buffer: buffer} = s`) does not match: the process crashes. On a streaming connection the same return only logs `received query while stream is already in progress` (`:747-748`). **What could not be confirmed:** that a stale `:bier_wal_retry_slot` can exist. The socket is passive outside a stream (`protocol.ex:10`; `Protocol.checkin/1` is called only at `replication_connection.ex:633` and `:693`), so while a retry timer is pending nothing delivers a disconnect: a lost connection is found by the retry's own query, by which time `retry_timer` is already `nil`. Task 2 is therefore an invariant made explicit (the code comment at `consumer.ex:230-232` already claims it), not a reproduced outage, and its tests are at callback level.
-4. **The standby status update.** PostgreSQL's protocol documentation ("Streaming Replication Protocol", `protocol-replication.html`) defines the keepalive's position as "The current end of WAL on the server" and each of the reply's three positions as "The location of the last WAL byte + 1" (received / flushed / applied). Both are end pointers, so the value to send back is `wal_end` itself; `wal_end + 1` is one byte past it. `WalSndDone` (`src/backend/replication/walsender.c`, `REL_17_STABLE`) lets a walsender exit at shutdown only when `WalSndCaughtUp && sentPtr == replicatedPtr && !pq_is_send_pending()`, and `WalSndKeepalive` sends `sentPtr`. The `+ 1` comes from the example in Postgrex's own documentation (`replication_connection.ex:98`). Whether a fast shutdown really waits is still unverified: Task 4 starts with that check.
+4. **The standby status update.** PostgreSQL's protocol documentation ("Streaming Replication Protocol", `protocol-replication.html`) defines the keepalive's position as "The current end of WAL on the server" and each of the reply's three positions as "The location of the last WAL byte + 1" (received / flushed / applied). Both are end pointers, so the value to send back is `wal_end` itself; `wal_end + 1` is one byte past it. `WalSndDone` (`src/backend/replication/walsender.c`, `REL_17_STABLE`) lets a walsender exit at shutdown only when `WalSndCaughtUp && sentPtr == replicatedPtr && !pq_is_send_pending()`, and `WalSndKeepalive` sends `sentPtr`. The `+ 1` comes from the example in Postgrex's own documentation (`replication_connection.ex:98`). Nothing here was run. Two things are therefore still predictions, and Task 4 checks them in this order: that the server records a flushed position one byte past the one it sent (a test on a live slot, which decides the code change), and that a fast shutdown waits because of it (a manual check on a throwaway server, which decides one changelog sentence).
 5. **A dropped publication on PostgreSQL 18+.** `LoadPublications` (`src/backend/replication/pgoutput/pgoutput.c`, `REL_18_STABLE`) skips a missing publication with `WARNING: skipped loading publication "…"`. The walsender sends that to the client as a NoticeResponse, and Postgrex's copy loop discards every message it does not name (`protocol.ex:1384`), so the consumer cannot see it. The one detection that exists is the schema reload: `Bier.Wal.notify_recheck/1` re-runs `Bier.Wal.Authorize.columns/4`, which finds no publication and revokes. See Task 5 and "Not planned".
 6. **#197's suggested damping rule does not fix its own example.** "Clear the backoff only when the stream outlived `max(5s, 2 × current backoff)`": a feed that fails every six seconds never has a backoff to double, because a six-second stream already clears it. Task 3 uses a different rule.
 
@@ -59,6 +61,8 @@ Conditions the issues imply but do not name. Each has its test in the task that 
 ### Task 1: A reset names the epoch, and the epoch is read without a call
 
 Covers #197 "a subscriber silently loses the epoch if the Buffer call fails" and #199 "the live epoch re-read on `stream_restarted` has no test".
+
+**Brief:** Global Constraints, "Before the first task", "What reading settled" items 1 and 2, and the first three bullets of "Review Focus".
 
 Two decisions. (a) **Every** reset carries the epoch, not only `stream_restarted`: one shape, one `receive` clause, and a test that refutes "any reset" keeps meaning that. (b) At registration the subscriber still needs the epoch once, before any reset. It reads it from the Buffer's `Bier.Registry` entry, a lock-free lookup that cannot time out. The lookup finds nothing only while no Buffer is registered, and then either the feed was given up on (the subscriber is closed by the `feed_stopped?/1` check that follows, `events.ex:362`) or the Buffer is being restarted, the consumer with it (`:rest_for_one`), and the restart's reset brings the epoch before any event of the new stream. The cursor format is unchanged, so #185's question 5 is not touched.
 
@@ -111,15 +115,18 @@ test "with no Buffer registered the epoch reads as unknown" do
 end
 ```
 
-`test/bier/wal/cursor_epoch_http_test.exs`: return `name: name` from `setup`, and add the helper and three tests below. The helper waits for the setup's own (closed) subscriber to be gone first, so the pid it returns is the new connection's.
+`test/bier/wal/cursor_epoch_http_test.exs`: return `name: name` from `setup`, and add the helper and three tests below. The helper waits for the setup's own (closed) subscriber to be gone first, so the pid it returns is the new connection's. That subscriber only notices its socket is closed when a heartbeat write fails (two heartbeats of 50 ms, from reading), so the wait gets the 500 retries `wait_wal_streaming/2` uses, not `wait_until/1`'s one second.
 
 ```elixir
+# Table subscribers of the instance other than `others`.
+defp subscribers(name, others), do: Bier.Events.Registry.table_subscribers(name) -- others
+
 defp subscribe(port, name, others \\ []) do
-  SSETestClient.wait_until(fn -> Bier.Events.Registry.table_subscribers(name) -- others == [] end)
+  SSETestClient.wait_until(fn -> subscribers(name, others) == [] end, 500)
   sock = SSETestClient.connect_sse(port, "/events?table=orders")
   SSETestClient.recv_until(sock, ~r/: connected/)
-  SSETestClient.wait_until(fn -> Bier.Events.Registry.table_subscribers(name) -- others != [] end)
-  [subscriber] = Bier.Events.Registry.table_subscribers(name) -- others
+  SSETestClient.wait_until(fn -> subscribers(name, others) != [] end)
+  [subscriber] = subscribers(name, others)
   {sock, subscriber}
 end
 
@@ -151,7 +158,7 @@ end
 
 test "a subscriber that connects while the Buffer cannot answer still names the epoch", ctx do
   table = {@schema, "orders"}
-  SSETestClient.wait_until(fn -> Bier.Events.Registry.table_subscribers(ctx.name) == [] end)
+  SSETestClient.wait_until(fn -> subscribers(ctx.name, []) == [] end, 500)
   :ok = Bier.Events.Registry.register_table(ctx.name, table, nil)
   insert(ctx.db, "captured")
   assert_receive {:bier_wal_event, ^table, _cursor, %{kind: :insert}} = event, 5_000
@@ -230,7 +237,11 @@ Expected: PASS, including `Bier.Wal.EventsHttpTest` "a transaction beyond events
 
 Add under `### Fixed` of `## Unreleased`: `- **Realtime, the follow-ups** (#197). A table subscriber that connected while the ring buffer was slow to answer issued `id:`s without the cluster and timeline until the next restart; the epoch now travels with every reset and is read without a call.`
 
+`Bier.Registry` is a documented module and Step 3 gives both new functions a `@doc`, so they are public API. Add under `### Added` of `## Unreleased`: `- `Bier.Registry.fetch_value/2` and `Bier.Registry.put_value/3` read and replace the value stored with an instance-scoped process's registry entry (#197).` (If the maintainer would rather keep them internal, they get `@doc false` in Step 3 and this bullet is left out; say which in the pull request description.)
+
 - [ ] **Step 10: Commit**
+
+Run `mix format` first.
 
 ```bash
 git add lib/bier/registry.ex lib/bier/wal/buffer.ex lib/bier/wal/consumer.ex lib/bier/events.ex test/bier/wal CHANGELOG.md
@@ -242,6 +253,8 @@ git commit -m "fix(events): carry the epoch in every reset and read it without a
 ### Task 2: A slot retry is honored only by the timer that sent it
 
 Covers #197 "a retry timer that has already fired survives the disconnect" and the same observation in #193. See "What reading settled", item 3, for what is and is not established.
+
+**Brief:** Global Constraints, "Before the first task", "What reading settled" item 3, and the fourth bullet of "Review Focus".
 
 **Files:**
 - Modify: `lib/bier/wal/consumer.ex` — `init/1` (101), `schedule_slot_retry/2` (233-236), `cancel_slot_retry/1` (238-239), `handle_info/2` (333-334), comment (230-232)
@@ -322,6 +335,8 @@ Expected: PASS.
 
 - [ ] **Step 6: Commit** (no `CHANGELOG.md` entry: nothing a client or operator can observe changes)
 
+Run `mix format` first.
+
 ```bash
 git add lib/bier/wal/consumer.ex test/bier/wal/consumer_slot_retry_test.exs test/bier/wal/consumer_stream_retry_test.exs
 git commit -m "fix(wal): honor a slot retry only from the timer that is pending"
@@ -332,6 +347,8 @@ git commit -m "fix(wal): honor a slot retry only from the timer that is pending"
 ### Task 3: Streams are kept apart by an interval, not delayed below five seconds
 
 Covers #197 "restart damping is all-or-nothing at five seconds" and #199 "restart damping has no integration test on PostgreSQL 18+".
+
+**Brief:** Global Constraints, "Before the first task", "What reading settled" item 6, the last bullet of "Review Focus", and the "Interfaces" blocks of Tasks 1 and 2 (the reset's shape, the `retry_timer` field, and `fire_retry/1`, which Task 2 added to `consumer_stream_retry_test.exs`).
 
 **The rule.** `stream_backoff` becomes the minimum interval between the start of one stream and the start of the next.
 
@@ -367,9 +384,11 @@ So a slower failure never restarts more often than a faster one. The interval af
 
 Each stream that starts still announces itself once. Whether that should be one reset per outage instead is #185's question 1 and is not decided here; if it is answered the other way, the announcement in `handle_result/2` changes and this rule stands. While a feed waits, `GET /ready/wal` keeps answering 200, as the guide already says; #185 lists that under "Reported only" and this task does not change it.
 
+What a crash forgets: `stream_backoff` and `stream_not_before` are fields of the consumer's state. Postgrex keeps that state across a reconnect (`reconnect_or_stop/4`, `replication_connection.ex:763-781`), which is what the rule rests on. A crash of the consumer, or of the Buffer (`:rest_for_one` restarts the consumer with it), starts a process that knows neither, and its first stream starts at once. That path is bounded only by `Bier.Wal.Supervisor`'s budget (five restarts in thirty seconds, `lib/bier/wal/supervisor.ex:48-49`): a feed that crashes less often than that is restarted, with a reset for every subscriber, on every crash. That is so today and this task does not change it.
+
 **Files:**
 - Modify: `lib/bier/wal/consumer.ex` — `@stable_stream_ms` and its comment (46-51), `init/1` (96-101), `identified/1` (138-151), the comment above `handle_disconnect/1` (200-205), `handle_disconnect/1` (207-218), `stream_backoff/1` (220-228)
-- Modify: `docs/guides/realtime_events.md:244-256`, `CHANGELOG.md`
+- Modify: `docs/guides/realtime_events.md:244-255`, `CHANGELOG.md`
 - Test: `test/bier/wal/consumer_stream_retry_test.exs`, `test/bier/wal/stream_failure_backoff_test.exs`
 
 **Interfaces:**
@@ -437,10 +456,67 @@ Expected on unmodified code: "outlived the interval" fails with `nil == 500`; "e
 
 - [ ] **Step 3: Implement the rule in `lib/bier/wal/consumer.ex`**
 
-- `@stable_stream_ms 60_000`; `init/1` adds `stream_not_before: nil`.
-- `handle_disconnect/1` sets `stream_backoff` and `stream_not_before` by rule 1 or 2 (replace `stream_backoff/1` with one private function returning both).
-- `identified/1` applies rule 3. Its warning names the wait: `"… the replication stream did not last; starting the next one in #{wait}ms (streams are being kept #{backoff}ms apart)"`.
-- Rewrite the comments at 46-51 and 200-205 to state the rule.
+`@stable_stream_ms` becomes `60_000`, and `init/1` adds `stream_not_before: nil` beside `stream_backoff: nil`.
+
+`handle_disconnect/1` and the function that replaces `stream_backoff/1` (rules 1 and 2). The lifetime is read from `stream_started_at` before that field is cleared, and `next_backoff/1` is the existing function, unchanged:
+
+```elixir
+@impl true
+def handle_disconnect(state) do
+  cancel_slot_retry(state)
+  {backoff, not_before} = stream_interval(state)
+
+  {:noreply,
+   %{
+     state
+     | tx: nil,
+       retry_timer: nil,
+       stream_started_at: nil,
+       stream_backoff: backoff,
+       stream_not_before: not_before
+   }}
+end
+
+# No stream was running (the connection was lost while waiting for, or
+# creating, a slot): nothing new was learned, the interval and the time the
+# next stream may start both stand.
+defp stream_interval(%{stream_started_at: nil} = state),
+  do: {state.stream_backoff, state.stream_not_before}
+
+# A stream ended. One that ran for `@stable_stream_ms` ends the escalation;
+# any other raises the interval, counted from that stream's START.
+defp stream_interval(%{stream_started_at: started_at, stream_backoff: backoff}) do
+  if System.monotonic_time(:millisecond) - started_at >= @stable_stream_ms do
+    {nil, nil}
+  else
+    backoff = next_backoff(backoff)
+    {backoff, started_at + backoff}
+  end
+end
+```
+
+`identified/1` (rule 3). `schedule_slot_retry/2` is the function Task 2 left, which cancels a pending retry and stores the new timer with its token:
+
+```elixir
+defp identified(%{stream_not_before: nil} = state), do: create_slot(state)
+
+defp identified(%{stream_not_before: not_before, stream_backoff: backoff} = state) do
+  wait = not_before - System.monotonic_time(:millisecond)
+
+  if wait <= 0 do
+    create_slot(state)
+  else
+    Logger.warning(
+      "Bier WAL consumer for #{inspect(state.conf.name)}: the replication stream did not " <>
+        "last; starting the next one in #{wait}ms (streams are being kept #{backoff}ms apart)"
+    )
+
+    {:noreply, schedule_slot_retry(state, wait)}
+  end
+end
+```
+
+Rewrite the comments at 46-51, 96-98, 134-137 and 200-205 to state the rule, including what a crash forgets (above).
 
 - [ ] **Step 4: Run the callback tests**
 
@@ -492,24 +568,28 @@ test "streams killed as they start are restarted further and further apart", %{d
   t3 = reset_at()
 
   # The second failure in a row keeps starts 800–999 ms apart, the third
-  # 1,280–1,997 ms; 100 and 180 ms are allowed for when this process ran.
-  assert t2 - t1 >= 700
-  assert t3 - t2 >= 1_100
+  # 1,280–1,997 ms. Only lower bounds, and half of each interval is allowed
+  # for when this process got to read its clock: undamped, a restart takes
+  # tens of milliseconds. The second bound is still more than the 500 ms a
+  # delay that never grew would give. The exact intervals are pinned through
+  # the callbacks (`Bier.Wal.ConsumerStreamRetryTest`).
+  assert t2 - t1 >= 400
+  assert t3 - t2 >= 800
 
   wait_until_delivered(db, table)
 end
 ```
 
-`t1` is not asserted on: the first stream had already outlived its 500 ms, so its successor starts at once.
+`t1` is not asserted on. How long the first stream had lived when it was killed depends on how fast `setup` and the first poll ran, so its successor starts anywhere between at once and 500 ms after the first stream's start. The interval after that first failure is 500 ms either way, which is why the next two are the second and third in a row.
 
 - [ ] **Step 6: Run it, then check that it bites**
 
 Run: `mix test test/bier/wal/stream_failure_backoff_test.exs`
 Expected: PASS (one skipped on PostgreSQL 18+: the existing publication test).
 
-This test closes a gap, so it also passes before Step 3. Prove it can fail: temporarily make `identified/1` call `create_slot(state)` unconditionally, run it, and see `t2 - t1 >= 700` fail with a difference of tens of milliseconds. Restore the function.
+This test closes a gap, so it also passes before Step 3. Prove it can fail: temporarily make `identified/1` call `create_slot(state)` unconditionally, run it, and see `t2 - t1 >= 400` fail. The difference is predicted to be tens of milliseconds (the comment above `handle_disconnect/1` records 37 restarts a second observed on PostgreSQL 17 before any damping); if it comes out near the bound instead, the bounds do not discriminate on this server: say so in the pull request description rather than moving them. Restore the function; `git diff lib/` shows only Step 3's change.
 
-- [ ] **Step 7: Rewrite the guide's paragraph** (`docs/guides/realtime_events.md:244-256`, from "A stream that fails *after* it started" through "many times a second.")
+- [ ] **Step 7: Rewrite the guide's paragraph** (`docs/guides/realtime_events.md:244-255`, from "A stream that fails *after* it started" through "many times a second.", which ends in the middle of line 255)
 
 > A stream that fails *after* it started is restarted too, but streams are kept apart. Each stream that ends before it has run for a minute raises the interval between one stream's start and the next: 500ms, then doubling to a 30s ceiling. Only the part of that interval the stream did not live through is waited. A stream that dies at once is restarted after the whole interval; a feed that fails every six seconds ends up restarted every 24 to 30 seconds; a stream that had already outlived the interval is restarted at once, like any dropped connection. A stream that runs for a minute clears the interval. Each wait is logged as a warning. What ends a stream early is, for example, a `START_REPLICATION` the server refuses, a connection something between Bier and PostgreSQL cuts on a schedule, or, before PostgreSQL 18, a publication dropped under a running feed, which then fails on every change it decodes. Every stream that does start is announced with `stream_restarted`, because whatever changed between two streams is gone; the interval is what keeps a feed that cannot stay up from turning that into a reset, and a re-bootstrapping `GET` from every subscriber, every few seconds.
 
@@ -517,11 +597,16 @@ The sentences that follow ("Such a feed is not given up on…") stay.
 
 - [ ] **Step 8: `CHANGELOG.md`**
 
-Append to the "Realtime, the follow-ups" bullet: `A replication stream that kept failing after more than five seconds was restarted at once every time, with a reset for every subscriber; stream starts are now kept an interval apart (500 ms doubling to 30 s) until a stream has run for a minute.`
+The damping is already in `## Unreleased`, and its five-second threshold was never released: the `- **Realtime** (#185).` bullet under `### Fixed` holds the sentence `A replication stream that keeps failing right after it starts is restarted on a backoff instead of dozens of times a second.` (`CHANGELOG.md:158-159`; the bullet starts at 148). State the rule once:
 
-Add under "Upgrading from 0.4": `- **A replication stream that ends less than a minute after it started is no longer always restarted at once.** While that keeps happening, stream starts are kept 500 ms apart, doubling to 30 s; table subscribers receive nothing during a wait and a `stream_restarted` reset when the stream is back. A connection to PostgreSQL that something cuts on a schedule shorter than a minute shows up as such waits: see the warning in the log.`
+- In that #185 bullet, replace the sentence with: `A replication stream that keeps failing is restarted on a backoff instead of dozens of times a second (the rule is in the "Realtime, the follow-ups" entry).`
+- Append to the "Realtime, the follow-ups" bullet: `Starts of the replication stream are kept an interval apart (500 ms doubling to 30 s) until a stream has run for a minute, and only the part of the interval a stream did not live through is waited. As first written for #185, and never released, the damping stopped at five seconds: a stream that kept failing after more than that was restarted at once every time, with a reset for every subscriber.`
+
+Add under "Upgrading from 0.4": `- **A replication stream that ends less than a minute after it started is no longer always restarted at once.** While that keeps happening, stream starts are kept 500 ms apart, doubling to 30 s; table subscribers receive nothing during a wait and a `stream_restarted` reset when the stream is back. A connection to PostgreSQL that something cuts on a schedule shorter than about 30 seconds shows up as such waits: see the warning in the log. (Cut between 30 seconds and a minute after it started, a stream is restarted at once and nothing is logged.)`
 
 - [ ] **Step 9: Commit**
+
+Run `mix format` first.
 
 ```bash
 git add lib/bier/wal/consumer.ex test/bier/wal/consumer_stream_retry_test.exs test/bier/wal/stream_failure_backoff_test.exs docs/guides/realtime_events.md CHANGELOG.md
@@ -532,24 +617,114 @@ git commit -m "fix(wal): keep stream starts an interval apart until a stream las
 
 ### Task 4: The acknowledged LSN (unverified in #197)
 
-`ack_lsn/2` (`lib/bier/wal/consumer.ex:593`) answers a keepalive with `wal_end + 1`. By the protocol documentation the correct value is `wal_end` ("What reading settled", item 4). The claimed harm is that a fast shutdown waits on Bier's replication connection. That has not been observed, so the first step is the observation, on a throwaway server: never on the server the suite uses. The code changes only if it reproduces. This task adds no status update on a timer (#185, "Not done").
+`ack_lsn/2` (`lib/bier/wal/consumer.ex:593`) answers a keepalive with `wal_end + 1`. By the protocol documentation the correct value is `wal_end` ("What reading settled", item 4). Nothing about it has been observed, so the task starts with two observations, and they decide different things:
+
+- **A test on a live slot decides the code change.** PostgreSQL shows what it holds for a replication connection in `pg_stat_replication` (documented in `monitoring-stats.html`): `sent_lsn`, the position it has sent, and `flush_lsn`, the flushed position the client last reported. From reading, not run: the consumer answers every keepalive with one byte more than the position in it (`consumer.ex:370-373`), so the server holds a flushed position one byte past the one it sent, and the two are never equal. That those are the two values a walsender compares before it exits at shutdown (item 4) is the reason the check is worth making; `pg_stat_get_wal_senders` in `src/backend/replication/walsender.c` is where to read which variables the view shows. If the test passes on unmodified code, the item does not reproduce and the task is dropped, as the Global Constraints say.
+- **A manual fast shutdown decides one changelog sentence.** The harm #197 names is that `pg_ctl stop -m fast` waits on Bier's replication connection. That needs a server that can be stopped: a throwaway container, never the server the suite uses. It is evidence for what the changelog says about shutdown and nothing else. A session that cannot run it (no Docker, or one that may not leave its worktree) still does the rest of the task.
+
+This task adds no status update on a timer (#185, "Not done").
+
+**Brief:** Global Constraints, "Before the first task", and "What reading settled" item 4.
 
 **Files:**
+- Test: `test/bier/wal/standby_status_test.exs` (one test, two helpers)
 - Modify (only if Step 2 reproduces): `lib/bier/wal/consumer.ex:563-594`, `test/bier/wal/consumer_status_test.exs:35,41`, `CHANGELOG.md`
 
-- [ ] **Step 1: Attach a consumer to a throwaway server**
+- [ ] **Step 1: Write the reproduction** in `test/bier/wal/standby_status_test.exs`
+
+Add below `assert_catches_up/2` (the helpers use `@within_ms`, which is defined above it). The poll is bounded and sleeps only between samples, as the file's own `wait_until_confirmed/4` does; the join and the slot-name prefix are the ones `Bier.WalTestHelpers.streaming_slots/2` uses.
+
+```elixir
+# The server's record of the instance's replication connection: the position
+# it has sent, and how many bytes past it the flushed position the consumer
+# last reported is (`nil` before the first report).
+defp sent_and_flushed_ahead(db, name) do
+  %{rows: rows} =
+    Postgrex.query!(
+      db,
+      """
+      SELECT sr.sent_lsn::text, (sr.flush_lsn - sr.sent_lsn)::bigint
+      FROM pg_stat_replication sr
+      JOIN pg_replication_slots rs ON rs.active_pid = sr.pid
+      WHERE rs.slot_name LIKE $1
+      """,
+      ["bier_#{:erlang.phash2(name)}_%"]
+    )
+
+  rows
+end
+
+defp wait_until_flushed_is_sent(db, name, deadline) do
+  seen = sent_and_flushed_ahead(db, name)
+
+  cond do
+    match?([[_sent, 0]], seen) ->
+      :ok
+
+    System.monotonic_time(:millisecond) > deadline ->
+      flunk(
+        "the server never held a flushed position equal to the one it sent in " <>
+          "#{div(@within_ms, 1000)} seconds; last [sent_lsn, flush_lsn - sent_lsn]: " <>
+          inspect(seen)
+      )
+
+    true ->
+      Process.sleep(250)
+      wait_until_flushed_is_sent(db, name, deadline)
+  end
+end
+
+# The position a keepalive carries and the flushed position a status update
+# reports are both end pointers (PostgreSQL's "Streaming Replication
+# Protocol"): reported back unchanged, the server holds one value for both.
+@tag timeout: 60_000
+test "the flushed position the server holds is the one it sent", %{db: db} do
+  name = boot(db)
+
+  # WAL the feed skips, as in `assert_catches_up/2`: the server reports its
+  # new position in a keepalive, and the answer to it is what is under test.
+  Postgrex.query!(
+    db,
+    "INSERT INTO #{@schema}.unpublished SELECT FROM generate_series(1, 100)",
+    []
+  )
+
+  wait_until_flushed_is_sent(db, name, System.monotonic_time(:millisecond) + @within_ms)
+end
+```
+
+- [ ] **Step 2: Run it and read the outcome**
+
+Run: `mix test test/bier/wal/standby_status_test.exs`
+
+None of the rows below has been seen; the first is the prediction.
+
+| What you see | What it means |
+|---|---|
+| The new test fails after 20 seconds and its message ends in `[["<lsn>", 1]]`: the flushed position is one byte past the sent one. The two existing tests pass. | Reproduces. Go on to Step 3. |
+| The new test fails and the message ends in a negative number. | The last sample was taken while new WAL was on its way. Run it again; a second negative number is the fourth row. |
+| The new test passes on unmodified code. | The item does not reproduce. Delete the test, comment on #197 (the PostgreSQL version, and that the server held `flush_lsn = sent_lsn`), make no commit and skip the remaining steps. |
+| The new test fails with `[]`, with `nil` in place of the number, or with a negative number twice. | The reproduction is wrong, not necessarily the item: the server did not report its position to an idle feed the way this test assumes. Delete the test, leave `ack_lsn/2` as it is, put the message in the pull request description, post nothing on #197, and skip the remaining steps. |
+
+- [ ] **Step 3: See what a fast shutdown does, on a throwaway server** (evidence for the changelog only; unmodified `ack_lsn/2`)
+
+If the session cannot run Docker, may not download an image, or may not run a command outside its worktree, do none of this step: it is the last row of the table at its end.
 
 ```bash
 docker run -d --platform linux/amd64 --name bier-ack-check -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgis/postgis:17-3.5 -c wal_level=logical
 ```
 
-The image starts a temporary server to initialise the cluster and then restarts. When `docker logs bier-ack-check` shows `PostgreSQL init process complete; ready for start up.` followed by `database system is ready to accept connections`:
+`docker run` pulls the image if the machine does not have it (it is the one CI uses, `.github/workflows/elixir.yml`). The image starts a temporary server to initialise the cluster and then restarts. When `docker logs bier-ack-check` shows `PostgreSQL init process complete; ready for start up.` followed by `database system is ready to accept connections`:
 
 ```bash
-docker exec bier-ack-check psql -U postgres -c "CREATE TABLE public.ack_check (id serial PRIMARY KEY)" -c "CREATE PUBLICATION ack_check_pub FOR TABLE public.ack_check"
+docker exec bier-ack-check psql -U postgres -c "CREATE SCHEMA ack_check" -c "CREATE TABLE ack_check.t (id serial PRIMARY KEY)" -c "CREATE PUBLICATION ack_check_pub FOR TABLE ack_check.t"
 ```
 
-Write this script outside the repository (the session's scratch directory) and run it in the background with `mix run <path>/ack_check.exs`:
+A schema of its own, not `public`: the image may have PostGIS installed there, and the introspection reads only the exposed schemas (`WHERE pn.nspname = ANY($1)`, `lib/bier/introspection.ex:265`), so this keeps whatever `public` holds out of the check.
+
+The script below listens on port 4999. `lsof -nP -iTCP:4999 -sTCP:LISTEN` must print nothing before it starts; if something holds the port, use another free one in the script and in the checks of Step 4.
+
+Write this script outside the repository (the session's scratch directory) and start `mix run <path>/ack_check.exs` from the repository as a background command. **Keep what stops it**: the background task's handle, or the pid (`mix run <path>/ack_check.exs & echo $!`). Step 4 needs it.
 
 ```elixir
 {:ok, _pid} =
@@ -560,7 +735,7 @@ Write this script outside the repository (the session's scratch directory) and r
     database: "postgres",
     username: "postgres",
     password: "postgres",
-    db_schemas: ["public"],
+    db_schemas: ["ack_check"],
     db_channel_enabled: false,
     events_publication: "ack_check_pub",
     router: [port: 4999, scheme: :http]
@@ -571,25 +746,35 @@ Process.sleep(:infinity)
 
 Confirm the consumer is attached: `docker exec bier-ack-check psql -U postgres -Atc "SELECT slot_name, active FROM pg_replication_slots"` prints one line `bier_<number>_<hex>|t`.
 
-- [ ] **Step 2: Stop the server the fast way and read the outcome**
+Stop the server the fast way, and note whether `pg_ctl` returns within seconds or prints `server does not shut down` after 60:
 
 ```bash
 docker exec -u postgres bier-ack-check pg_ctl stop -m fast -t 60 -D /var/lib/postgresql/data
+```
+
+(The `docker exec` may itself end with status 137: its container went away under it.)
+
+- [ ] **Step 4: Stop the consumer, read the outcome, remove the container**
+
+Stop the `mix run` process first, with what Step 3 kept (stop the background task, or `kill <pid>`), and confirm it is gone: `lsof -nP -iTCP:4999 -sTCP:LISTEN` prints nothing. If it still prints a line, the PID in that line holds the port: `kill` it and check again. A process left running reattaches, with the code it was compiled from, to whatever next listens on port 55432.
+
+Then:
+
+```bash
 docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' bier-ack-check
 docker logs --tail 20 bier-ack-check
 ```
 
 | What you see | What it means |
 |---|---|
-| Within a few seconds the container is `exited 0` and the log goes from `received fast shutdown request` to `database system is shut down`. (The `docker exec` may itself end with status 137: its container went away under it.) | Does not reproduce. Go to Step 3a. |
-| `pg_ctl` prints `server does not shut down` after 60 seconds, the container is still `running`, the log stops after `received fast shutdown request`; stopping the `mix run` process then lets the server finish within seconds. | Reproduces: the walsender was waiting for a flush position equal to the one it sent. Go to Step 3b. |
-| `pg_ctl` times out and the server still does not stop after the `mix run` process is gone. | Something else holds the shutdown. Not this item: record what the log shows on #197 and stop. |
+| `pg_ctl` returned within a few seconds; the container is `exited 0` and the log goes from `received fast shutdown request` to `database system is shut down`. | A fast shutdown did not wait. The code change stands on Step 2. Leave the shutdown sentence out of the changelog (Step 8), comment on #197 with the PostgreSQL version and the commands' output, and skip Step 7. |
+| `pg_ctl` printed `server does not shut down` after 60 seconds and the log stopped after `received fast shutdown request`; once the `mix run` process was stopped, the container became `exited 0` within seconds. | The shutdown waited on Bier's connection. Step 7 repeats this on the fixed code. |
+| `pg_ctl` timed out and the container is still `running` a minute after the `mix run` process is gone. | Something else holds the shutdown. Leave the shutdown sentence out, record what the log shows on #197, and skip Step 7. |
+| Step 3 could not be run (no Docker, no download, or a session that may not leave its worktree). | Go on with Steps 5 and 6: the code change does not depend on this check. Leave the shutdown sentence out, say in the pull request description that the fast shutdown was not tried, post nothing on #197, and skip Step 7. |
 
-- [ ] **Step 3a (does not reproduce): record it and drop the task**
+Last, if the container exists: `docker rm -f bier-ack-check`.
 
-Comment on #197: the PostgreSQL version, the three commands' output, and that `ack_lsn/2` and `consumer_status_test.exs` are left as they are. Remove the container (`docker rm -f bier-ack-check`). No commit. Skip the remaining steps.
-
-- [ ] **Step 3b (reproduces): pin the value** in `test/bier/wal/consumer_status_test.exs`
+- [ ] **Step 5: Pin the value** in `test/bier/wal/consumer_status_test.exs`
 
 Lines 35 and 41 become:
 
@@ -600,33 +785,42 @@ assert %{written: 1_000, flushed: 1_000, applied: 1_000} = decode(status)
 Run: `mix test test/bier/wal/consumer_status_test.exs`
 Expected: two failures, the right-hand side showing `written: 1001, flushed: 1001, applied: 1001`.
 
-- [ ] **Step 4: Acknowledge `wal_end`**
+- [ ] **Step 6: Acknowledge `wal_end`**
 
-`ack_lsn(%{tx: nil}, wal_end)` returns `wal_end`. Add to the comment above it: the reply's positions are end pointers ("the last WAL byte + 1"), the keepalive's `wal_end` already is one, and a walsender exits at shutdown only when the flushed position equals what it sent (`WalSndDone`).
+`ack_lsn(%{tx: nil}, wal_end)` returns `wal_end`. Add to the comment above it: the reply's positions are end pointers ("the last WAL byte + 1"), the keepalive's `wal_end` already is one, and reported back unchanged the server holds the same value for what it sent and what was flushed (`pg_stat_replication`), which is what Step 1's test pins. Name `WalSndDone` there only if Step 4's second row was seen.
 
 Run: `mix test test/bier/wal/consumer_status_test.exs test/bier/wal/standby_status_test.exs`
-Expected: PASS (`standby_status_test.exs` compares `confirmed_flush_lsn >=` the flush position, which the exact value still satisfies).
+Expected: PASS, the test from Step 1 included (from reading; not run). The two older tests of `standby_status_test.exs` compare `confirmed_flush_lsn >=` the flush position, which the exact value still satisfies.
 
-- [ ] **Step 5: Repeat Steps 1 and 2 on the fixed code**
+If the test from Step 1 still fails, do not loosen it. Its message says how far the flushed position is from the sent one: the keepalive then carries a position other than the one the view shows as sent, and the reproduction was not what it claimed to be. Revert Steps 5 and 6, delete the test, put the message in the pull request description, post nothing on #197, and stop.
 
-`docker rm -f bier-ack-check`, then Steps 1 and 2 again. Expected: the first row of the table. If it is still the second row, the cause is not the extra byte: revert Step 4 and Step 3b, record the result on #197, and stop.
+- [ ] **Step 7: Repeat the fast shutdown on the fixed code** (only after the second row of Step 4's table)
 
-- [ ] **Step 6: `CHANGELOG.md` and commit**
+Steps 3 and 4 again, in full: a new container, `lsof` showing port 4999 free before the second `mix run` (which compiles the fixed code), the process stopped and the port confirmed free again before the outcome is read, and the container removed at the end.
 
-Append to the "Realtime, the follow-ups" bullet: `The WAL consumer acknowledged one byte past the server's end of WAL, which made a fast shutdown of PostgreSQL wait for Bier to disconnect.`
+Expected: the first row of the table. If it is the second row again, the wait has a cause other than the extra byte. The code change stays, because Step 2 is its reason; leave the shutdown sentence out and record the result on #197.
+
+- [ ] **Step 8: `CHANGELOG.md` and commit**
+
+Append to the "Realtime, the follow-ups" bullet, by what was seen:
+
+- Step 4 showed the wait and Step 7 showed it gone: `The WAL consumer acknowledged one byte past the server's end of WAL, which made a fast shutdown of PostgreSQL wait for Bier to disconnect.`
+- Every other case: `The WAL consumer acknowledged one byte past the server's end of WAL; it now reports the position the server sent.`
+
+Before committing, where Step 3 was run: no `mix run` process from this task is alive (`lsof -nP -iTCP:4999 -sTCP:LISTEN` prints nothing) and `docker ps -a --filter name=bier-ack-check` lists no container. Run `mix format`.
 
 ```bash
-git add lib/bier/wal/consumer.ex test/bier/wal/consumer_status_test.exs CHANGELOG.md
+git add lib/bier/wal/consumer.ex test/bier/wal/consumer_status_test.exs test/bier/wal/standby_status_test.exs CHANGELOG.md
 git commit -m "fix(wal): acknowledge the server's end of WAL, not one byte past it"
 ```
-
-Remove the container.
 
 ---
 
 ### Task 5: Pin and document what a dropped publication does
 
 #197's last item is not fixed here (see "Not planned"). What exists already is not tested and not written down: on every PostgreSQL version, the schema reload after the drop closes the table subscribers, and that is the operator's remedy on 18+, where nothing else happens.
+
+**Brief:** Global Constraints, "Before the first task", "What reading settled" item 5, the first row of "Not planned", and Step 7 of Task 3 (the guide paragraph this task's paragraph follows).
 
 **Files:**
 - Modify: `docs/guides/realtime_events.md` (one paragraph after the one Task 3 rewrote)
@@ -660,6 +854,8 @@ Expected: PASS. It pins present behavior. Comment out the `DROP PUBLICATION` lin
 
 - [ ] **Step 4: Commit**
 
+Run `mix format` first.
+
 ```bash
 git add test/bier/wal/stream_failure_backoff_test.exs docs/guides/realtime_events.md
 git commit -m "test: a dropped publication closes subscribers on the next schema reload"
@@ -670,6 +866,8 @@ git commit -m "test: a dropped publication closes subscribers on the next schema
 ### Task 6: Test the in-flight broadcast filter, and take the edge off the expiring token
 
 Covers two items of #199. Tests only.
+
+**Brief:** Global Constraints and "Before the first task". It leans on no other section.
 
 **Files:**
 - Test: `test/bier/events/keepalive_reuse_test.exs`
@@ -723,6 +921,8 @@ and in `subscribe_until_token_expires/3` (line 78): `ended = recv_until(sock, "0
 Run: `mix test test/bier/events/keepalive_reuse_test.exs`
 Expected: PASS, about six seconds longer than before.
 
+Run `mix format` first.
+
 ```bash
 git add test/bier/events/keepalive_reuse_test.exs
 git commit -m "test: the in-flight broadcast filter, and a wider window for the expiring token"
@@ -735,7 +935,7 @@ git commit -m "test: the in-flight broadcast filter, and a wider window for the 
 - [ ] Run `mix test test/conformance/conformance_test.exs`. Expected: 0 failures, 5 excluded (855 passed).
 - [ ] Run `mix precommit`. Expected: every gate passes.
 - [ ] `grep -rnE "bier_wal_reset, [^,}]+\}" lib test` prints only prose (`{:bier_wal_reset, ...}` in two moduledocs), and `grep -rnE "[^{]:bier_wal_retry_slot" lib test` prints nothing: no two-element reset and no bare retry atom is left in a pattern or a send.
-- [ ] In the pull request description: whether Task 4 reproduced (and on which PostgreSQL version); the decisions a maintainer may overrule (every reset carries the epoch, not only `stream_restarted`; the epoch is read from the Buffer's registry entry; the interval rule and its one-minute threshold; no automatic detection of a dropped publication); and that Task 2 fixes an invariant no execution was found to break.
+- [ ] In the pull request description: for Task 4, which row of each of its two tables was seen and on which PostgreSQL version (whether the flushed position was one byte past the sent one, and whether the fast shutdown was tried, waited, and stopped waiting after the fix); whether `Bier.Registry.fetch_value/2` and `put_value/3` are public or `@doc false`; the decisions a maintainer may overrule (every reset carries the epoch, not only `stream_restarted`; the epoch is read from the Buffer's registry entry; the interval rule and its one-minute threshold; no automatic detection of a dropped publication); and that Task 2 fixes an invariant no execution was found to break.
 
 ## Not planned
 

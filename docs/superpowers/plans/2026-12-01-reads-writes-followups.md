@@ -22,7 +22,9 @@
 - `mix precommit` passes before the PR is opened (unused deps, format, `hex.audit`, `compile --warnings-as-errors`, `credo --strict`, `docs --warnings-as-errors`, test). It needs a reachable PostgreSQL with `wal_level=logical`; suite runs are serial, one at a time per database server.
 - A client-visible change gets an entry under `## Unreleased` in `CHANGELOG.md`, and a bullet under "Upgrading from 0.4" when a working client or deployment could see a difference.
 - Commits are conventional (`fix(embed): …`, `test: …`, `docs: …`), one per task, and signed (the SSH signing key must be loaded in the agent).
+- Run `mix format` before every commit (each commit step starts with it). Several snippets below are wider than the formatter's line limit once they sit inside a module (the long `test "…", %{…} do` heads and one-line `assert`s of Tasks 1, 5 and 9, for instance), and `format --check-formatted` is a gate of `mix precommit`: left to Task 10, it fails after the per-task commits are made.
 - One branch and one pull request per plan.
+- A task handed to a fresh agent is briefed with this section plus the sections its **Brief** line names. Line numbers are as of `c7df69d`; where the two plans executed before this one have moved the code, the task names the function, test or sentence to find.
 
 ## Review Focus
 
@@ -38,12 +40,22 @@ Inputs the issues imply but none of their tests exercise, most likely first. Eac
 
 The JSON body fidelity plan (#192) is executed before this one and this branch is rebased on it. Tasks 7, 8 and 9 touch `lib/bier/mutation.ex`; they name functions and behavior, and every line number for that file is "as of `main` at `c7df69d`": locate the function by name after the rebase. This plan changes nothing about how written values are carried or cast. All other line numbers are also as of `c7df69d`.
 
-The calls plan is executed before this one too, and three of its tasks change code Task 1 and Task 3 are written against. Read these before starting:
+The fidelity plan also moves two things later tasks point at:
+
+- **`test/bier/review/mutation_adversary_test.exs`.** It adds tests to this file (inside `describe "PUT"` and `"missing=default with columns="` among others), so the `@tag skip: "milmazz/bier#193"` lines Tasks 5, 8 and 9 remove are no longer at the line numbers given. Each task names the test the tag sits above: find it by that name.
+- **`docs/injection_safety.md`, the `Bier.Mutation` paragraph.** The fidelity plan rewrites it. Task 8 adds to what it says about the column DEFAULT: find the paragraph by topic, not by the sentence quoted from `c7df69d`.
+
+The calls plan is executed before this one too, and its tasks change code Tasks 1, 3, 4 and 8 are written against. Read these before starting:
 
 - **The 416.** The calls plan's Task 6 already turns `Response.out_of_bounds/3` into `out_of_bounds/4`, which applies `Bier.Guc.put_headers/2` and `Bier.Guc.status(guc, 416)`. Task 1 here does not write that again: it only passes `guc:` from `handle_get/4`, and its "they are on a 416 too" test covers the read.
-- **The final `SELECT` of a read.** The calls plan's Task 5 moves the last two assignments of `build_simple/3` and `build_advanced/3` into `paged_statement/4`, which has a window-count branch and a CTE branch (calls only). Task 1 adds the two GUC columns in the window-count branch of `paged_statement/4`, when `response_gucs?` is set. The CTE branch is never taken with that flag.
+- **The final `SELECT` of a read.** The calls plan's Task 5 moves the last two assignments of `build_simple/3` and `build_advanced/3` (`paged`, `sql`) into `paged_statement/4`. That function has two branches: the CTE branch, taken only with `full_count?: true` and `count_source: :cte` (a counted call), and the other one, which renders exactly what the two functions render at `c7df69d` in every other case, whatever `full_count?` is. Task 1 adds the two GUC columns in that second, non-CTE branch when `response_gucs?` is set: a read with no `Prefer: count` goes through it too and needs them. Only `build/5` sets the flag and it never sets `count_source: :cte`, so the CTE branch is never taken with it.
 - **`Bier.Guc`.** The calls plan rewrites the private `parse_status/1` (its Task 4) and adds `sendable_header?/2` (its Task 7). The split of `read/2` into the query and `parse/2` keeps both as they are.
+- **`lib/bier/custom_media.ex`.** The calls plan's Tasks 8 and 9 edit it before Task 1 here does: `maybe_rpc/4` changes, `media_domain?/1` is removed and `handler_mime/1` is added (its Task 8); `run_media_fn/3` becomes `run_media_fn/5`, `any_or_matches?/2` gives way to `function_handler?/3` and `served_by/3`, and three `media_fn_*` helpers are added (its Task 9, if it was not dropped). They do not touch the three functions Task 1 edits or reads (`run_relation_aggregate/4`, `aggregate_sql/2`, `send_aggregate/4`), but every line number for the file has moved: find them by name.
+- **`lib/bier/query_executor.ex` and `lib/bier/introspection.ex`.** The calls plan adds a field to `State` and `paged_statement/4` to the first, and edits `functions/2` in the second (its Task 3 changes which routines the query returns; its Task 9 adds a column, `ret_base_type`, and the matching field in `build_function/1`), so the line numbers Tasks 3 and 4 give for `resolve_count/8`, `build_count_query/3`, `@introspected_type` and `@request_cast`, and the ones Task 8 gives for `query_columns/2`, have moved. Find each by name.
 - **`test/bier/query_executor_count_test.exs`** is edited by the calls plan's Task 5 and by Tasks 1 and 3 here. Line numbers for it are as of `c7df69d`.
+- **`docs/guides/api.md`.** The calls plan edits the paragraph on `response.status` / `response.headers` (around line 968 at `c7df69d`) in four of its tasks. Task 1 here replaces one sentence of that paragraph, quoted in its Step 7: find it by its text.
+
+Within this plan: Task 2 adds a `describe` to `test/bier/embed_followups_test.exs` before Task 3 works in the same file, Task 6 adds to the test file Task 5 creates, and Task 6 removes a line of `test/bier/review/request_errors_adversary_test.exs` above the one Task 7 removes. The tasks name what to find.
 
 Branch: `fix/reads-writes-followups`, cut from `main` after the fidelity plan and the calls plan merge.
 
@@ -52,7 +64,7 @@ Files touched, by responsibility:
 | File | Tasks | What changes |
 | --- | --- | --- |
 | `lib/bier/query_executor.ex` | 1, 3, 4 | read statement columns; `resolve_count`; `@introspected_type` |
-| `lib/bier/guc.ex`, `lib/bier/response.ex`, `lib/bier/custom_media.ex`, `lib/bier/plugs/action_controller.ex` | 1 | parse and apply the two GUC columns |
+| `lib/bier/guc.ex`, `lib/bier/custom_media.ex`, `lib/bier/plugs/action_controller.ex` | 1 | parse and apply the two GUC columns (`lib/bier/response.ex` is read, not changed: the calls plan already applies them on a 416) |
 | `lib/bier/embed.ex` | 2, 9 | `rekey`; `source_join_columns/3` |
 | `lib/bier/query_parser.ex.exs` (+ generated `.ex`) | 5, 6 | name grammar; `decode_query/1` |
 | `lib/bier/mutation.ex` | 7, 9 | scalar body; `representation_columns` |
@@ -64,17 +76,19 @@ Files touched, by responsibility:
 
 Upstream: `mainRead` (`Query/Statements.hs`) selects `responseHeadersF AS response_headers, responseStatusF AS response_status` in the one statement, where `currentSettingF s = "nullif(current_setting('" <> s <> "', true), '')"` (`Query/SqlFragment.hs`); `actionResponse` for `WrappedReadPlan` passes them through `overrideStatusHeaders` after the 200/206/416 status is chosen (`Response.hs`).
 
-What exists: `QueryExecutor.build/5` (`lib/bier/query_executor.ex:765-792`) picks `build_simple/3` (843-871) or `build_advanced/3` (938-1021); both end in `SELECT <aggregate> AS body, <count> AS full_count FROM (…) _postgrest_t`. The same two builders also serve `build_function/7` (calls, which read the GUCs with `Bier.Guc.read/2`) and `build_representation/5` (writes, which select only `body`), so the columns are opt-in per caller. `read_result/7` (121-128) matches exactly `[[body, exact]]`. On the call path the parsed map reaches `Bier.Response.render/7` as `guc:` (`lib/bier/rpc.ex:687`, `:832`); reuse that option. With no auth configured there is no transaction and `db-pre-request` does not run at all; the read is one autocommitted statement, so only a function the statement itself calls can set the GUCs, and only columns of that same statement can see them.
+**Brief:** Global Constraints; "Order and rebase" (all of the calls-plan list: this task edits code that plan moved); the first bullet of "Review Focus".
+
+What exists: `QueryExecutor.build/5` (`lib/bier/query_executor.ex:765-792`) picks `build_simple/3` (843-871) or `build_advanced/3` (938-1021); at `c7df69d` both end in `SELECT <aggregate> AS body, <count> AS full_count FROM (…) _postgrest_t`, and once the calls plan has landed both get that tail from `paged_statement/4` (see "Order and rebase"). The same two builders also serve `build_function/7` (calls, which read the GUCs with `Bier.Guc.read/2`) and `build_representation/5` (writes, which select only `body`), so the columns are opt-in per caller. `read_result/7` (121-128) matches exactly `[[body, exact]]`. On the call path the parsed map reaches `Bier.Response.render/7` as `guc:` (`lib/bier/rpc.ex:687`, `:832` at `c7df69d`); reuse that option. With no auth configured there is no transaction and `db-pre-request` does not run at all; the read is one autocommitted statement, so only a function the statement itself calls can set the GUCs, and only columns of that same statement can see them.
 
 **Files:**
-- Modify: `lib/bier/query_executor.ex` (`State`, `build/5`, `build_simple/3`, `build_advanced/3`, `read_result/7`, moduledoc statement shape, `run/5` doc and spec)
-- Modify: `lib/bier/guc.ex:28-39`
+- Modify: `lib/bier/query_executor.ex` (`State`, `build/5`, `paged_statement/4`, `read_result/7`, moduledoc statement shape, `run/5` doc and spec). `paged_statement/4` is the calls plan's; at `c7df69d` its body is the last two assignments of `build_simple/3` and `build_advanced/3`.
+- Modify: `lib/bier/guc.ex` (`read/2`, lines 28-39 at `c7df69d`)
 - Modify: `lib/bier/plugs/action_controller.ex:629-656` (`handle_get/4`)
-- Modify: `lib/bier/response.ex:25-79` (`render/7`, `out_of_bounds/3`)
-- Modify: `lib/bier/custom_media.ex:92-108`, `:160-163` (`run_relation_aggregate/4`, `aggregate_sql/2`)
+- Read, do not change: `lib/bier/response.ex` (`render/7` and the calls plan's `out_of_bounds/4`)
+- Modify: `lib/bier/custom_media.ex` (`run_relation_aggregate/4` and `aggregate_sql/2`, both call sites of the latter; lines 92-108 and 160-163 at `c7df69d`). `send_aggregate/4` is not changed.
 - Create: `test/bier/read_response_gucs_test.exs`
 - Modify: `test/bier/query_executor_count_test.exs`, and the two-column matches listed in Step 5
-- Modify: `docs/injection_safety.md`, `CHANGELOG.md`
+- Modify: `docs/injection_safety.md`, `docs/guides/api.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Produces: `Bier.Guc.parse(headers_raw :: String.t() | nil, status_raw :: String.t() | nil) :: {:ok, %{headers: [{String.t(), String.t()}], status: integer() | nil}} | {:error, :bad_response_headers_guc | :bad_response_status_guc}`. `Bier.Guc.read/2` becomes the query plus `parse/2`. (The calls plan changes how a status text is read; that lands in the private `parse_status/1` and is unaffected by this split.)
@@ -211,12 +225,12 @@ test "a call's and a write's statements do not carry them", %{projects: projects
 end
 ```
 
-Run: `mix test test/bier/query_executor_count_test.exs` — Expected: FAIL, `response_guc_columns/0` is undefined.
+Run: `mix test test/bier/query_executor_count_test.exs` — Expected: the first test FAILS (`response_guc_columns/0` is undefined). The second passes before and after the change: it is a guard on the two statements that must not gain the columns, and it bites only if Step 4 sets the flag in the wrong place.
 
 - [ ] **Step 4: Implement**
 
 - `Bier.Guc.parse/2` in `lib/bier/guc.ex` (signature above); `read/2` keeps its query and calls it.
-- `Bier.QueryExecutor`: add `response_gucs?: false` to `State`; `build/5` sets it `true` (nothing else does); `response_guc_columns/0`; `build_simple/3` and `build_advanced/3` append `", " <> response_guc_columns()` after `full_count_col(state)` when the flag is set. Resulting shape:
+- `Bier.QueryExecutor`: add `response_gucs?: false` to `State`; `build/5` sets it `true` (nothing else does); `response_guc_columns/0`. In `paged_statement/4` (the calls plan's Task 5; it holds what were the last two assignments of `build_simple/3` and `build_advanced/3`), in the branch that is not the CTE one, append `", " <> response_guc_columns()` after `full_count_col(state)` when the flag is set. Do it whatever `full_count?` is: the tests of Step 1 send no `Prefer: count`, so they reach that branch with `full_count?: false`. Leave the CTE branch (`full_count?: true` with `count_source: :cte`) alone; `build/5` never sets `count_source: :cte`. If `paged_statement/4` does not exist, the calls plan has not merged: stop and report, this plan is ordered after it. Resulting shape:
 
   ```sql
   SELECT <aggregate> AS body, <count> AS full_count,
@@ -227,8 +241,22 @@ Run: `mix test test/bier/query_executor_count_test.exs` — Expected: FAIL, `res
 
 - `read_result/7` matches `[[body, exact, headers_raw, status_raw]]`, runs `Bier.Guc.parse/2` before `resolve_count/8` (an error is returned as `{:error, reason}`, which rolls the read-only transaction back and reaches the existing `PGRST111`/`PGRST112` clauses), and puts `:guc` in the result map.
 - `ActionController.handle_get/4` passes `guc: read[:guc]` to `Response.render/7`.
-- `Response.render/7` hands `opts[:guc]` to `out_of_bounds/4`, which applies `Bier.Guc.put_headers/2` and `Bier.Guc.status(guc, 416)`. The calls plan has already done this (see "Order and rebase"); confirm it and change nothing.
-- `CustomMedia`: `aggregate_sql/3` takes the extra select-list text (`""` on the call path, `", " <> QE.response_guc_columns()` in `run_relation_aggregate/4`); `run_relation_aggregate/4` matches `[[value, _rows, headers_raw, status_raw]]`, parses with `Bier.Guc.parse/2`, and sends with that `guc` instead of `nil`. Delete the comment "A relation read does not carry the response GUCs."
+- `Response.render/7` hands `opts[:guc]` to `out_of_bounds/4`, which applies `Bier.Guc.put_headers/2` and `Bier.Guc.status(guc, 416)`. The calls plan has already done this (see "Order and rebase"); confirm it and change nothing in `lib/bier/response.ex`.
+- `CustomMedia`: `aggregate_sql/2` becomes `aggregate_sql/3`, taking the extra select-list text and appending it after `count(*)`. It has two callers: `run_rpc_aggregate/3` passes `""` (a call reads its GUCs with `Bier.Guc.read/2`, and its statement must not change), `run_relation_aggregate/4` passes `", " <> QE.response_guc_columns()`. `send_aggregate/4` keeps matching a two-column row (`[[value, _rows]]`), which is what the call path still hands it, so `run_relation_aggregate/4` takes the two extra columns off before calling it. Its `case` becomes (traced against `run_relation_aggregate/4` and `send_aggregate/4` at `c7df69d`; not compiled):
+
+  ```elixir
+  |> case do
+    {:ok, %Postgrex.Result{rows: [[value, rows, headers_raw, status_raw]]} = result} ->
+      with {:ok, guc} <- Bier.Guc.parse(headers_raw, status_raw) do
+        send_aggregate({:ok, %{result | rows: [[value, rows]]}, guc}, conn, handler, & &1)
+      end
+
+    {:error, _} = err ->
+      err
+  end
+  ```
+
+  An aggregate with no `GROUP BY` always returns one row, so the single-row match is total. A value that does not parse leaves `run_relation_aggregate/4` as `{:error, reason}` like its other errors, after the read's transaction has ended (it is read-only under an auth context, `query_in_context/5`, so there is nothing to undo). Delete the comment "A relation read does not carry the response GUCs."
 
 - [ ] **Step 5: Widen the tests that match the read statement's row as two columns**
 
@@ -246,12 +274,14 @@ Run: `mix test test/conformance/conformance_test.exs` — Expected: 0 failures (
 - [ ] **Step 7: Docs and changelog**
 
 - `docs/injection_safety.md`, "Site-by-site": one sentence that the read statement's `response_headers` / `response_status` columns are fixed text with no request input.
+- `docs/guides/api.md`, the paragraph on `response.status` and `response.headers` (line 980 at `c7df69d`; the calls plan edits the same paragraph, so find the sentence by its text). It says "They are not read on a plain relation `GET`.", which this task makes false. Replace that sentence with: "They are read on a relation `GET` and `HEAD` too, a 416 included: the read's one statement returns both settings, so what a `db_pre_request` hook sets, or a function the read itself calls (a computed column), is applied to the response." If the calls plan has reworded the sentence, replace whatever now says a relation read does not apply them.
 - `CHANGELOG.md`, `## Unreleased` → `### Fixed`: a relation `GET`/`HEAD` applies `response.headers` and `response.status`, so a `db_pre_request` hook can set headers on reads (#190). "Upgrading from 0.4" bullet: a hook or a function a read calls that already sets `response.headers`/`response.status` now changes read responses, including their status.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add lib/bier/query_executor.ex lib/bier/guc.ex lib/bier/response.ex lib/bier/custom_media.ex lib/bier/plugs/action_controller.ex test/bier docs/injection_safety.md CHANGELOG.md
+mix format
+git add lib/bier/query_executor.ex lib/bier/guc.ex lib/bier/custom_media.ex lib/bier/plugs/action_controller.ex test/bier docs/injection_safety.md docs/guides/api.md CHANGELOG.md
 git commit -m "fix(read): apply response.headers and response.status to relation reads (#190)"
 ```
 
@@ -264,6 +294,10 @@ git commit -m "fix(read): apply response.headers and response.status to relation
 Upstream: `addFilters` folds every `(path, filter)` through `updateNode`, whose legacy `matchTarget` is `relName == target || relAlias == Just target` (`Plan.hs`), so both spellings land on one node and both filters are ANDed. `Bier.Embed.rekey/2` (`lib/bier/embed.ex:115-117`) is `Map.new` over rewritten paths, so one list overwrites the other.
 
 For `order`, `limit` and `offset` there is nothing to concatenate. Upstream applies the first `order` in request order (`foldr addOrderToNode`) and has no defined rule for two spellings of a range (`HM.toList iRange`); the parsed plan is a map and no longer knows request order. Decision: on a collision the value given under the **canonical** name (the alias) wins. Today it is whichever key sorts last.
+
+With nested embeds a collision can be between two paths neither of which is the canonical one. `resolve_level/3` rewrites each segment on its own, so for `select=id,a:orders(id,b:items(id))` the paths `a.items` and `orders.b` both become `["a", "b"]` while `a.b` is in the request nowhere. The rule is therefore stated per segment and is bier's own (upstream has none to follow): of the colliding paths, the one that uses the canonical name at the first segment where they differ wins. A path that is canonical throughout wins under that rule too, so it is the only rule.
+
+**Brief:** Global Constraints only. Neither earlier plan edits `lib/bier/embed.ex` or this test file.
 
 **Files:**
 - Modify: `lib/bier/embed.ex:92-117` (`resolve_target_names/2`, `rekey`)
@@ -295,6 +329,18 @@ describe "an embed named by its alias and by its relation name in one request" d
 
     assert ok!(get!(base, path)) == [%{"id" => 1, "an_orders" => [%{"id" => 1}, %{"id" => 2}]}]
   end
+
+  # No request is sent: the rule is in `resolve_target_names/2`, which needs
+  # only the parsed plan. Neither path is the canonical `a.b`.
+  test "two spellings that are each half legacy: the one canonical at the outer level wins" do
+    {:ok, plan} =
+      Bier.QueryParser.parse_request(
+        "select=id,a:orders(id,b:items(id))&a.items.limit=2&orders.b.limit=1"
+      )
+
+    {:ok, plan} = Bier.Embed.resolve_target_names(plan)
+    assert plan.embed_limits == %{["a", "b"] => 2}
+  end
 end
 ```
 
@@ -303,9 +349,37 @@ end
 Run: `mix test test/bier/embed_followups_test.exs --only describe:"an embed named by its alias and by its relation name in one request"`
 Expected: FAIL. The first returns `[2, 3]` (only the alias's filter survives); the second returns one order (`["orders"]` sorts after `["an_orders"]`, so the legacy name's limit wins). If both pass on unmodified code, comment on #198 and drop this task.
 
+The third is predicted from reading, not run: it fails with `%{["a", "b"] => 1}`, because `Map.new/2` keeps the last key it enumerates and `["orders", "b"]` sorts after `["a", "items"]`. If it passes on unmodified code while the first two fail, the prediction about the plan's shape is wrong, not the rule: print `plan.embed_limits` before and after `resolve_target_names/1`, fix the test's expectation of the shape, and keep it.
+
 - [ ] **Step 3: Implement `rekey/3` in `lib/bier/embed.ex`**
 
-`:concat` joins the two lists; `:canonical_wins` keeps the value whose original path equals its rewritten path. Update the `resolve_target_names/2` doc with the collision rule and the note about request order above.
+`:concat` joins the lists of every spelling; `:canonical_wins` keeps the value of the path that agrees with the rewritten path at the first segment where the colliding paths differ (the rule above; a path equal to its rewritten path always wins). Traced against `rekey/2` and the parser's maps at `c7df69d` (an `:embed_filters` value is a list of nodes; the other three hold one value per path); not compiled:
+
+```elixir
+defp rekey(map, rewrites, on_collision) do
+  map
+  |> Enum.group_by(fn {path, _value} -> Map.get(rewrites, path, path) end)
+  |> Map.new(fn
+    {canonical, [{_path, value}]} -> {canonical, value}
+    {canonical, spellings} -> {canonical, merge_spellings(spellings, canonical, on_collision)}
+  end)
+end
+
+defp merge_spellings(spellings, _canonical, :concat),
+  do: Enum.flat_map(spellings, fn {_path, value} -> value end)
+
+# `[true, false] > [false, true]`: lists compare element by element and
+# `false < true`, so the maximum is the path that is canonical at the first
+# segment where two of them differ.
+defp merge_spellings(spellings, canonical, :canonical_wins) do
+  {_path, value} =
+    Enum.max_by(spellings, fn {path, _value} -> Enum.zip_with(path, canonical, &(&1 == &2)) end)
+
+  value
+end
+```
+
+Update the `resolve_target_names/2` doc with the collision rule (both halves: filters are ANDed, the rest goes to the more canonical spelling) and the note about request order above.
 
 - [ ] **Step 4: Run to verify they pass**
 
@@ -314,9 +388,10 @@ Expected: PASS.
 
 - [ ] **Step 5: Changelog and commit**
 
-`CHANGELOG.md` → `### Fixed`: both filters apply when an embed is addressed by alias and by relation name (#198). "Upgrading from 0.4" bullet: such a request now returns fewer embedded rows.
+`CHANGELOG.md` → `### Fixed`: both filters apply when an embed is addressed by alias and by relation name (#198); when its `order`, `limit` or `offset` is given under both names, the one given under the alias is used (it was whichever name sorted last). "Upgrading from 0.4" bullet: such a request now returns fewer embedded rows, and one that gives a `limit`, `offset` or `order` under both names can return a different page of them.
 
 ```bash
+mix format
 git add lib/bier/embed.ex test/bier/embed_followups_test.exs CHANGELOG.md
 git commit -m "fix(embed): keep the filters of an embed named by alias and by relation (#198)"
 ```
@@ -331,9 +406,11 @@ git commit -m "fix(embed): keep the filters of an embed named by alias and by re
 
 The #199 item is a test gap, not a bug: the planned count is asserted only by `status in [200, 206]` (`test/bier/embed_followups_test.exs:403-410`, `test/bier/review/embed_adversary_test.exs:343-357`).
 
+**Brief:** Global Constraints; "Order and rebase" (the calls plan moves `lib/bier/query_executor.ex` and edits `test/bier/query_executor_count_test.exs`; Task 2 adds a `describe` to `test/bier/embed_followups_test.exs`).
+
 **Files:**
-- Modify: `lib/bier/query_executor.ex:309-353`
-- Test: `test/bier/embed_followups_test.exs` (`describe "the exact count of a page with no rows"`, line 363), `test/bier/query_executor_count_test.exs`
+- Modify: `lib/bier/query_executor.ex` (`resolve_count/8`, lines 309-353 at `c7df69d`)
+- Test: `test/bier/embed_followups_test.exs` (`describe "the exact count of a page with no rows"`, line 363 at `c7df69d`), `test/bier/query_executor_count_test.exs`
 - Modify: `CHANGELOG.md`
 
 **Interfaces:**
@@ -349,7 +426,7 @@ In `test/bier/embed_followups_test.exs`, add a relation with a geometry column t
 "INSERT INTO #{@schema}.places VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=4326;POINT(3 4)')",
 ```
 
-Then, inside the `describe` at line 363 (it has `@count` and `total/1`; `users` holds 3 rows):
+Then, inside `describe "the exact count of a page with no rows"` (it has `@count` and `total/1`; `users` holds 3 rows):
 
 ```elixir
 test "is taken for a GeoJSON page", %{base: base} do
@@ -369,12 +446,23 @@ test "is taken when the count is estimated and the estimate is not used", %{base
   assert total(get!(base, "/users?id=gt.1&limit=0", estimated)) == "2"
   assert total(get!(base, "/users?select=id,orders!inner(id)&limit=0", estimated)) == "2"
 end
+
+# `total/1` refuses a 416, so this one reads the response itself.
+test "an offset past the end of a GeoJSON read names the real total", %{base: base} do
+  resp = get!(base, "/places?offset=5", [{"accept", "application/geo+json"} | @count])
+
+  assert resp.status == 416, "got #{resp.status}: #{resp.body}"
+  assert resp.headers["content-range"] == ["*/2"]
+  assert json(resp)["details"] == "An offset of 5 was requested, but there are only 2 rows."
+end
 ```
 
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `mix test test/bier/embed_followups_test.exs --only describe:"the exact count of a page with no rows"`
-Expected: FAIL, both new tests with `"0"` on the left of a `limit=0` assertion (the unpaged `/places` total already holds). If they pass on unmodified code, comment on #198 and drop Steps 3-4.
+Expected: FAIL, the first two new tests with `"0"` on the left of a `limit=0` assertion (the unpaged `/places` total already holds). If they pass on unmodified code, comment on #198 and drop Steps 3-4.
+
+The third is predicted from reading, not run: status 416 already (`Bier.Pagination.out_of_bounds?/3` is true for an offset of 5, no rows and a total of 0), failing on `content-range`, which is `*/0`. If it is not a 416 today, report what it is before going on: the "Upgrading from 0.4" bullet of Step 6 describes this response.
 
 - [ ] **Step 3: Implement the `resolve_count/8` change described under Interfaces**
 
@@ -407,13 +495,14 @@ test "the query a count is taken over keeps what drops a row", %{projects: proje
 end
 ```
 
-This passes on unmodified code. Prove it bites: in `build_count_query/3` (`lib/bier/query_executor.ex:411-428`) temporarily pass `""` instead of `inner_where` to `combine_where/2`, run `mix test test/bier/query_executor_count_test.exs`, see the first assertion FAIL, and restore the line.
+This passes on unmodified code. Prove it bites: in `build_count_query/3` (`lib/bier/query_executor.ex:411-428` at `c7df69d`) temporarily pass `""` instead of `inner_where` to `combine_where/2`, run `mix test test/bier/query_executor_count_test.exs`, see the first assertion FAIL, and restore the line.
 
 - [ ] **Step 6: Changelog and commit**
 
-`CHANGELOG.md` → `### Fixed`: the total of an empty page is counted for `application/geo+json` and under `Prefer: count=estimated` (#198); it was `*/0`.
+`CHANGELOG.md` → `### Fixed`: the total of an empty page is counted for `application/geo+json` and under `Prefer: count=estimated` (#198); it was `*/0`. "Upgrading from 0.4" bullet: a page with no rows of a GeoJSON read under `Prefer: count=exact`, and of any read under `count=estimated`, now carries the real total in `Content-Range` (`*/N`, it was `*/0`); when that page is empty because the offset is past the end, the 416's `Content-Range` and its `details` name that total too ("there are only N rows", it was 0). A client that read `*/0` as "the relation is empty" sees a different number. (The 416 half is what Step 1's third test pins.)
 
 ```bash
+mix format
 git add lib/bier/query_executor.ex test/bier/embed_followups_test.exs test/bier/query_executor_count_test.exs CHANGELOG.md
 git commit -m "fix(count): count an empty GeoJSON or estimated page; pin the planned count query (#198, #199)"
 ```
@@ -424,9 +513,11 @@ git commit -m "fix(count): count an empty GeoJSON or estimated page; pin the pla
 
 `@introspected_type` (`lib/bier/query_executor.ex:1765`) is `~r/^(?:…)+$/u`; `$` also matches before a final line break, so `"text\n"` passes. `@request_cast` (line 1720) already uses `\A…\z`. Catalog text only: hardening, not client-visible, no changelog entry.
 
+**Brief:** Global Constraints; "Order and rebase" (both earlier plans have moved the lines of the two files below: find the attribute and the quoted regex by name).
+
 **Files:**
-- Modify: `lib/bier/query_executor.ex:1765`
-- Modify: `docs/injection_safety.md:106` (the quoted regex)
+- Modify: `lib/bier/query_executor.ex` (`@introspected_type`, line 1765 at `c7df69d`)
+- Modify: `docs/injection_safety.md` (the copy of that regex it quotes, line 106 at `c7df69d`)
 - Test: `test/bier/quote_type_test.exs`
 
 **Interfaces:** `quote_type/1` unchanged in signature.
@@ -466,6 +557,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
+mix format
 git add lib/bier/query_executor.ex docs/injection_safety.md test/bier/quote_type_test.exs
 git commit -m "fix(security): anchor the introspected type check at the ends of the string (#198)"
 ```
@@ -478,17 +570,20 @@ Upstream (`ApiRequest/QueryParams.hs`): `pFieldName = pQuotedValue <|> sepByDash
 
 What exists (`lib/bier/query_parser.ex.exs`): `identifier` (lines 47-53) is `[A-Za-z_][A-Za-z0-9_ -]*`, ASCII only, and backs `valid_identifier?/1` (1109-1118), which gates every unquoted column in `parse_field_ref/1` (1419-1432) and `parse_related_order_term/3` (1646-1657). `name_token` (60-63), `embed_head` (165-172) and `related_head` (216-222) start with `[A-Za-z_]`. The file's standing convention (`@word_or_space_char`, line 38) accepts every codepoint from `0x80` up as a letter; keep it rather than adding a Unicode-property check. That is looser than `isAlpha` (a non-letter such as `—` is accepted and then fails as an unknown column, `42703`, instead of `PGRST100`), which is safe because every name is rendered through `quote_ident/1`.
 
+**Brief:** Global Constraints; "Order and rebase" (the fidelity plan's note on `test/bier/review/mutation_adversary_test.exs`); the second bullet of "Review Focus". Neither earlier plan edits `lib/bier/query_parser.ex.exs`, so its line numbers hold.
+
 **Files:**
-- Modify: `lib/bier/query_parser.ex.exs:34-63`, `:165-172`, `:216-222`, `:1109-1118`
+- Modify: `lib/bier/query_parser.ex.exs:34-63`, `:165-172`, `:216-222`, `:1109-1118`, and the comment above `word_or_space?/1` (`:1160-1164`)
 - Regenerate: `lib/bier/query_parser.ex`
 - Create: `test/bier/query_parser_followups_test.exs`
-- Modify: `test/bier/review/mutation_adversary_test.exs:679`, `:687`, `:709`, `:717` (remove four `@tag skip: "milmazz/bier#193"`)
+- Modify: `test/bier/review/mutation_adversary_test.exs` (remove the four `@tag skip: "milmazz/bier#193"` above the tests Step 2 names; lines 679, 687, 709 and 717 at `c7df69d`, moved since by the fidelity plan)
 - Modify: `test/bier/request_parsing_cost_test.exs`, `CHANGELOG.md`
 
 **Interfaces:**
 - Produces (template attributes): `@name_start_char [?A..?Z, ?a..?z, ?0..?9, ?_, ?$, 0x80..0x10FFFF]`; `@word_or_space_char` gains `?$`.
 - `identifier` = `utf8_char(@name_start_char)` then `repeat(utf8_char(@name_start_char ++ [?\s, ?-]))`. `name_token`, `embed_head`, `related_head` start with `utf8_char(@name_start_char)`.
 - `valid_identifier?/1` keeps its signature; its `@doc` states the new class.
+- Unchanged: `word_or_space?/1` (line 1165), the hand-written test of a JSON path key. It is not a name, the issue does not name it, and it does not gain `$`. Its comment says it matches "the combinator-level char class `@word_or_space_char`", which stops being true when that class gains `?$`: reword the comment to say the function takes the same letters, digits, `_`, space and codepoints above ASCII as the name class, and not its `$`.
 
 - [ ] **Step 1: Write the failing unit tests**
 
@@ -548,7 +643,7 @@ Remove the `@tag skip` lines above "a column named 1, unquoted, in a write's sel
 Run: `mix test test/bier/query_parser_followups_test.exs test/bier/review/mutation_adversary_test.exs`
 Expected: FAIL. The first and third unit tests get `{:error, …}`; the four un-skipped tests get status 400 (`PGRST100`). "the quoted form" and "a name may still not start with a dash" pass before and after.
 
-- [ ] **Step 4: Change the grammar in `lib/bier/query_parser.ex.exs` as under Interfaces, then regenerate**
+- [ ] **Step 4: Change the grammar in `lib/bier/query_parser.ex.exs` as under Interfaces (the `word_or_space?/1` comment included), then regenerate**
 
 Run: `mix gen.parsers` then `mix compile --warnings-as-errors`
 Expected: `lib/bier/query_parser.ex` changes; no warnings.
@@ -579,6 +674,7 @@ Run: `mix test test/conformance/conformance_test.exs` — Expected: 0 failures (
 `CHANGELOG.md` → `### Fixed`: a column, alias or embedded relation whose name starts with a digit, or holds a non-ASCII letter or `$`, can be named without quotes in `select`, `order` and filters (#193).
 
 ```bash
+mix format
 git add lib/bier/query_parser.ex.exs lib/bier/query_parser.ex test/bier/query_parser_followups_test.exs test/bier/request_parsing_cost_test.exs test/bier/review/mutation_adversary_test.exs CHANGELOG.md
 git commit -m "fix(parser): accept digit-leading, non-ASCII and \$ names unquoted (#193)"
 ```
@@ -591,17 +687,20 @@ Upstream (`QueryParams.parse`): `nonemptyParams = mapMaybe (\(k, v) -> (k,) <$> 
 
 What exists: `decode_query/1` (`lib/bier/query_parser.ex.exs:403-426`) records a valueless pair as `""` (`Map.put_new(acc, key, [""])`), which `pg_filters/1` then fails to parse as a filter: 400. `Content-Location` needs no change: `canonical_query/1` (`lib/bier/plugs/action_controller.ex:583-591`) builds it from `URI.query_decoder/1` and already emits `flag=`.
 
+**Brief:** Global Constraints; the third bullet of "Review Focus". Neither earlier plan edits the parser template or `test/bier/review/request_errors_adversary_test.exs`. This task adds to `test/bier/query_parser_followups_test.exs`, which Task 5 creates: if Task 5 was dropped or has not run, create the file with the header Task 5 Step 1 gives (`use ExUnit.Case, async: true`, `alias Bier.QueryParser`).
+
 **Files:**
 - Modify: `lib/bier/query_parser.ex.exs:400-426` (`decode_query/1` and its comment)
 - Regenerate: `lib/bier/query_parser.ex`
 - Modify: `test/bier/query_parser_followups_test.exs` (created in Task 5)
-- Modify: `test/bier/review/request_errors_adversary_test.exs:254` (remove the `@tag skip`)
+- Modify: `test/bier/review/request_errors_adversary_test.exs` (remove the `@tag skip` above "is not a filter, and is in the canonical query with an empty value", line 254)
 - Modify: `CHANGELOG.md`
 
 **Interfaces:**
 - `decode_query/1` keeps its return shape (key → value, or list of values in request order). New rule: a pair with no `=` is recorded as `nil` while reducing; in the closing pass over keys, `select`, `columns` and `on_conflict` keep only their first occurrence and the key is dropped when that is `nil`; every other key drops its `nil`s and is dropped when none is left. One pass over the pairs and one over the keys, as today.
 - Consequence for callers: `plan.has_limit` / `plan.has_offset` (`Map.has_key?(params, …)`) are false for a valueless `limit` / `offset`, as upstream's ranges are.
-- Not changed here: `Bier.Rpc.parse_plan/3` and `reserved_query/1` re-encode the query string with `URI.encode_query/1`, which turns `flag` into `flag=` before `parse_request/1` sees it; a valueless parameter on `/rpc/…` therefore keeps its present behavior (calls plan).
+- Consequence for an empty segment: `String.split(qs, "&")` yields `""` for a trailing `&` and for the middle of `&&`, and `String.split("", "=", parts: 2)` is `[""]`, so an empty segment is a pair with no `=` whose key is `""`. Under the new rule it is dropped like any other. Upstream drops it as well: `parseQueryReplacePlus` (`http-types`, `Network/HTTP/Types/URI.hs`, read at that library's default branch, not at the version v16.6 builds against) yields no pair for what follows a trailing `&` and `("", Nothing)` for the middle of `&&`, which `nonemptyParams` discards. Step 1 has the test; what such a request does today is a prediction there.
+- Not changed here, and in no plan: a valueless parameter on `/rpc/…`. `Bier.Rpc.parse_plan/3` and `reserved_query/1` re-encode the query string with `URI.encode_query/1`, which turns `flag` into `flag=` before `parse_request/1` sees it, so on a call it keeps its present behavior (it is read as a parameter with an empty value). Upstream drops it there too (`nonemptyParams` is the same code for a call). The difference is recorded in the plans' index under "Found while planning, in no issue".
 
 - [ ] **Step 1: Write the failing unit tests**
 
@@ -634,17 +733,28 @@ describe "a parameter with no = sign" do
     assert {:error, :unprocessable_filter} = QueryParser.parse_request("flag=")
     assert {:error, :blank_columns} = QueryParser.parse_request("columns=")
   end
+
+  # An empty segment is a pair with no `=` and an empty key.
+  test "an empty segment, from a trailing or a doubled &, is no parameter either" do
+    assert {:ok, %{select: [%{column: "id"}], filters: []}} =
+             QueryParser.parse_request("select=id&")
+
+    assert {:ok, %{filters: [%{column: "id", op: "eq", value: "1"}], order: [%{column: "id"}]}} =
+             QueryParser.parse_request("id=eq.1&&order=id")
+  end
 end
 ```
 
 - [ ] **Step 2: Un-skip the integration test**
 
-Remove `@tag skip: "milmazz/bier#193"` at `test/bier/review/request_errors_adversary_test.exs:254` ("is not a filter, and is in the canonical query with an empty value": `GET /items?select=id&order=id&flag` → ids `[1, 2, 3]`, `Content-Location: /items?flag=&order=id&select=id`).
+Remove the `@tag skip: "milmazz/bier#193"` above "is not a filter, and is in the canonical query with an empty value" in `test/bier/review/request_errors_adversary_test.exs` (line 254; `GET /items?select=id&order=id&flag` → ids `[1, 2, 3]`, `Content-Location: /items?flag=&order=id&select=id`).
 
 - [ ] **Step 3: Run to verify they fail**
 
 Run: `mix test test/bier/query_parser_followups_test.exs test/bier/review/request_errors_adversary_test.exs`
 Expected: FAIL. The first two unit tests return `{:error, :unprocessable_filter}`; `columns&columns=a` returns `{:error, :blank_columns}` (the `select` and `on_conflict` lines of that test already hold, a blank value being read as absent for those two); the integration test gets 400. "is not the same as an empty value" passes before and after.
+
+"an empty segment, …" is predicted from reading, not run: both lines return `{:error, :unprocessable_filter}` today, by the same path as `flag` (the empty key is recorded with the value `""` and `parse_filter_expr("", "")` is `:error`). Note what it does, because Step 6's changelog entry depends on it: if it fails as predicted, a trailing or doubled `&` is a 400 today and this task makes it accepted; if it passes on unmodified code, such a request is already accepted and the changelog clause about it is left out.
 
 - [ ] **Step 4: Implement the `decode_query/1` rule under Interfaces, then `mix gen.parsers`**
 
@@ -657,9 +767,10 @@ Expected: PASS.
 
 - [ ] **Step 6: Changelog and commit**
 
-`CHANGELOG.md` → `### Fixed`: a query parameter with no `=` (`?select=id&flag`) is ignored instead of refused as a filter, and `Content-Location` lists it as `flag=` (#193).
+`CHANGELOG.md` → `### Fixed`: a query parameter with no `=` (`?select=id&flag`) is ignored instead of refused as a filter, and `Content-Location` lists it as `flag=` (#193). Only if Step 3 showed the empty-segment test failing on unmodified code, add: "The same goes for an empty one: a query string that ends in `&`, or holds `&&`, was a 400 and is now read without it." It is a 400 turned into a success, so it needs no "Upgrading from 0.4" bullet.
 
 ```bash
+mix format
 git add lib/bier/query_parser.ex.exs lib/bier/query_parser.ex test/bier/query_parser_followups_test.exs test/bier/review/request_errors_adversary_test.exs CHANGELOG.md
 git commit -m "fix(parser): ignore a query parameter that has no value (#193)"
 ```
@@ -672,13 +783,16 @@ git commit -m "fix(parser): ignore a query parameter that has no value (#193)"
 
 Upstream (`ApiRequest/Payload.hs`, `payloadAttributes`): an array, an object, and `_ -> Just emptyPJArray` ("truncate everything else to an empty array"). That applies when `?columns=` is absent; with `?columns=` the body is `RawJSON` and is not classified at all. What PostgreSQL makes of a raw scalar there belongs to the fidelity plan: leave that branch exactly as that plan leaves it.
 
+**Brief:** Global Constraints; "Order and rebase" (the fidelity plan's paragraph: this task edits what that plan leaves in `lib/bier/mutation.ex`); the fourth bullet of "Review Focus".
+
 **Files:**
 - Modify: `lib/bier/mutation.ex` (the JSON body classification; `parse_json_body/2` today)
-- Modify: `test/bier/review/request_errors_adversary_test.exs:584` (remove the `@tag skip`; add one test)
+- Modify: `test/bier/review/request_errors_adversary_test.exs` (remove the `@tag skip` above "a scalar is no rows at all", line 584 at `c7df69d` and one line up once Task 6 has removed its own tag; add two tests)
 - Modify: `CHANGELOG.md`
 
 **Interfaces:**
 - Behavior: without `?columns=`, a body that decodes to `null`, a number, a string or a boolean is the empty list of rows. After the fidelity plan that value is `%Bier.Mutation.Body{rows: [], raw: "[]", shape: :array}`: `raw` must be the text `[]`, not the request's own text, because the statement reads `raw` with `json_array_elements`, which refuses a scalar. An empty body and a body that is not JSON remain `{:error, :invalid_json}` (PGRST102). An array of non-objects remains `{:error, :non_uniform}`.
+- This is the JSON branch only. A CSV or form body is not classified here, and nothing in this task depends on when the fidelity plan fills in their `raw` (in `parse_body/2`, or later, after the column check): for a JSON body `raw` is set where the body is classified, and wherever that is after the rebase, a `null` or scalar body's `raw` is the text `[]` from the moment its `%Body{}` exists.
 - Consumes: nothing from other tasks. Downstream is the existing empty-payload path: `POST` runs the insert over no rows (201), `PATCH` has no columns (`respond_empty_update/2`, 204), `PUT` matches no row (`:put_pk_mismatch`).
 
 - [ ] **Step 1: Un-skip and extend**
@@ -728,6 +842,7 @@ Expected: PASS.
 `CHANGELOG.md` → `### Fixed`: a write whose JSON body is `null` or a scalar writes no rows (201 on `POST`, 204 on `PATCH`) instead of answering 400 (#193).
 
 ```bash
+mix format
 git add lib/bier/mutation.ex test/bier/review/request_errors_adversary_test.exs CHANGELOG.md
 git commit -m "fix(mutation): read a null or scalar JSON body as no rows (#193)"
 ```
@@ -751,10 +866,12 @@ with `LEFT JOIN pg_depend seq ON seq.refobjid = a.attrelid and seq.refobjsubid =
 
 What exists: `Bier.Introspection.query_columns/2` (`lib/bier/introspection.ex:555`) computes `default` as `COALESCE(pg_get_expr(ad.adbin, ad.adrelid), <domain default>)` (lines 573-579); an identity column has no `pg_attrdef` row, so it is `nil`, and the write statement falls back to `NULL` (`column_default/2` and `column_value_expr/4` in `lib/bier/mutation.ex` on `c7df69d`). The fix is in introspection only. **Follows the fidelity plan** in one respect: it must survive the rebase as long as the `missing=default` branch still splices the column's introspected `default`; if that plan moved the default elsewhere, apply the identity rule where the default is now read.
 
+**Brief:** Global Constraints; "Order and rebase" (the fidelity plan's two notes, and the calls plan's on `lib/bier/introspection.ex`).
+
 **Files:**
-- Modify: `lib/bier/introspection.ex:573-579`
-- Modify: `test/bier/review/mutation_adversary_test.exs:581` (remove the `@tag skip`; add one test)
-- Modify: `docs/injection_safety.md` (the `Bier.Mutation` paragraph), `CHANGELOG.md`
+- Modify: `lib/bier/introspection.ex` (`query_columns/2`, the `default` expression; lines 573-579 at `c7df69d`, moved since by the calls plan's edit of `functions/2`)
+- Modify: `test/bier/review/mutation_adversary_test.exs` (remove the `@tag skip` above "an identity column's default is its sequence", line 581 at `c7df69d`, moved since by the fidelity plan; add two tests)
+- Modify: `docs/injection_safety.md` (the `Bier.Mutation` paragraph), `docs/guides/api.md` (the `Prefer: missing=default` paragraph), `CHANGELOG.md`
 
 **Interfaces:**
 - The column map's `default` for a `GENERATED BY DEFAULT AS IDENTITY` column becomes `nextval('<sequence regclass>')`. SQL shape of the new, last `COALESCE` argument (a correlated subquery, so it can never duplicate a column row the way a join could):
@@ -793,10 +910,37 @@ end
 
 The `2` holds for the statement the fidelity plan leaves (`jsonb_build_object('id', nextval(…)) || elem`, upstream's shape; checked on PostgreSQL 17 with a scratch sequence). If this task is ever run on code that reads the default lazily, the value is `1`.
 
+A third test, for what the same statement asks of the request's role. `nextval` written in a statement checks the sequence privilege (`USAGE` or `UPDATE`), which an identity column's own default does not, and the defaults object calls it for every element. Predicted from that rule, not run:
+
+```elixir
+test "the request's role needs USAGE on the identity sequence", %{anon: anon, db: db} do
+  Postgrex.query!(db, "GRANT INSERT, SELECT ON #{@schema}.autos TO #{@role}", [])
+
+  post = fn ->
+    write!(:post, anon, "/autos?columns=id,name,kind", [%{id: 60, name: "d"}],
+      prefer: "missing=default, return=representation"
+    )
+  end
+
+  try do
+    # The row names its id; the sequence is read all the same.
+    assert json(status!(post.(), 401))["code"] == "42501"
+
+    Postgrex.query!(db, "GRANT USAGE ON SEQUENCE #{@schema}.autos_id_seq TO #{@role}", [])
+    assert json(status!(post.(), 201)) == [%{"id" => 60, "name" => "d", "kind" => "std"}]
+  after
+    Postgrex.query!(db, "REVOKE ALL ON #{@schema}.autos FROM #{@role}", [])
+    Postgrex.query!(db, "REVOKE ALL ON SEQUENCE #{@schema}.autos_id_seq FROM #{@role}", [])
+  end
+end
+```
+
+`autos_id_seq` is the name PostgreSQL gives the sequence of `autos.id`; if the `GRANT` says it does not exist, read the name with `SELECT pg_get_serial_sequence('adv_mut.autos', 'id')`.
+
 - [ ] **Step 2: Run to verify it fails**
 
 Run: `mix test test/bier/review/mutation_adversary_test.exs`
-Expected: FAIL in both with status 400, code `23502` (null value in column "id").
+Expected: FAIL in the first two with status 400, code `23502` (null value in column "id"). The third fails on its first assertion with 201: with no default for the column, nothing reads the sequence.
 
 - [ ] **Step 3: Add the identity branch to the `default` expression in `query_columns/2`**
 
@@ -805,13 +949,17 @@ Expected: FAIL in both with status 400, code `23502` (null value in column "id")
 Run: `mix test test/bier/review/mutation_adversary_test.exs test/bier/introspection_test.exs test/bier/openapi_test.exs test/bier/openapi_v3_test.exs`
 Expected: PASS.
 
+If only the third test of Step 1 fails, and it fails with 201 where it expects 401, the prediction about the sequence privilege is wrong for this statement: change the test to assert the 201, and leave every mention of `USAGE` out of Step 5's guide sentence and changelog bullet. Any other failure of it is a failure of the fix.
+
 - [ ] **Step 5: Docs, changelog, commit**
 
-- `docs/injection_safety.md`: in the sentence "The only verbatim interpolation is the column DEFAULT used by `missing=default`", add that for an identity column the text is `nextval('<sequence>')`, built in the catalog query by `format('%L')` over the sequence's `regclass`.
-- `CHANGELOG.md` → `### Fixed`: `Prefer: missing=default` with `?columns=` gives an omitted `GENERATED BY DEFAULT AS IDENTITY` column its next sequence value instead of NULL (#193).
+- `docs/injection_safety.md`, the `Bier.Mutation` paragraph: where it says that the column DEFAULT `missing=default` uses is catalog text interpolated into the statement, add that for an identity column the text is `nextval('<sequence>')`, built in the catalog query by `format('%L')` over the sequence's `regclass`. At `c7df69d` that is the sentence "The only verbatim interpolation is the column DEFAULT used by `missing=default`"; the fidelity plan has rewritten the paragraph since, so find the statement by its topic and do not expect those words.
+- `docs/guides/api.md`, the paragraph that starts "`Prefer: missing=default` (with `?columns=`) fills a payload row's omitted column with its table DEFAULT" (line 602 at `c7df69d`): add that for a `GENERATED BY DEFAULT AS IDENTITY` column the default is the next value of its sequence, and that the request's role then needs `USAGE` on that sequence (what Step 1's third test pins; see Step 4 if it did not hold). Upstream's column default is the same `nextval(…)` text (`SchemaCache.hs`, above), so the requirement is expected of it as well; that was not run against a PostgREST.
+- `CHANGELOG.md` → `### Fixed`: `Prefer: missing=default` with `?columns=` gives an omitted `GENERATED BY DEFAULT AS IDENTITY` column its next sequence value instead of NULL (#193). "Upgrading from 0.4" bullet: when `?columns=` names an identity column under `Prefer: missing=default`, a value is taken from its sequence for every element of the body, the ones that give the column their own value included, so such a request leaves gaps in the sequence (Step 1's second test: the row after an explicit `50` gets `2`), and the request's role needs `USAGE` on the sequence even when every row names its id (this clause only if Step 1's third test held). Both follow from the statement the fidelity plan leaves, which builds the defaults object for every element; that plan's own bullet says the same of a `serial` column's `nextval` default.
 
 ```bash
-git add lib/bier/introspection.ex test/bier/review/mutation_adversary_test.exs docs/injection_safety.md CHANGELOG.md
+mix format
+git add lib/bier/introspection.ex test/bier/review/mutation_adversary_test.exs docs/injection_safety.md docs/guides/api.md CHANGELOG.md
 git commit -m "fix(mutation): missing=default takes an identity column's sequence (#193)"
 ```
 
@@ -823,11 +971,13 @@ Upstream (`Plan.hs`, `inferColsEmbedNeeds readReq pkCols`): `*` when `*` is sele
 
 What exists (`lib/bier/mutation.ex` on `c7df69d`): `returning_sql/1` (288-296) asks `representation_columns/3` (315-330), which answers `:all` for any select node that is not a plain field, so any embed means `RETURNING <rel>.*` and the role needs `SELECT` on every column. The relationship of an embed is resolved by the private `Bier.Embed.resolve_relationship/3` (`lib/bier/embed.ex:1190`), whose result carries `join_cond`: `{:direct, [{child_col, source_col}]}`, `{:via, [{junction_col, source_col}], target_pairs}` or `:computed`. **Follows the fidelity plan** only by proximity: these two functions are not payload handling, but line numbers will have moved.
 
+**Brief:** Global Constraints; "Order and rebase" (the fidelity plan's paragraph and its note on `test/bier/review/mutation_adversary_test.exs`); the fifth bullet of "Review Focus". Task 2 edits `lib/bier/embed.ex` too (`rekey`), in another part of the file.
+
 **Files:**
 - Modify: `lib/bier/embed.ex` (new public function beside `resolve_target_names/2`)
 - Modify: `lib/bier/mutation.ex` (`returning_sql/1`, `representation_columns`, its comment block)
-- Modify: `test/bier/review/mutation_adversary_test.exs:774` (remove the `@tag skip`; add tests)
-- Modify: `CHANGELOG.md`
+- Modify: `test/bier/review/mutation_adversary_test.exs` (remove the `@tag skip` above "can embed through a readable foreign key", line 774 at `c7df69d`, moved since by the fidelity plan; add tests)
+- Modify: `docs/guides/api.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Produces: `Bier.Embed.source_join_columns(embed :: map(), source :: Bier.Introspection.Relation.t(), relations :: map()) :: {:ok, [String.t()]} | :all`. `{:ok, cols}` are the source relation's columns the embed joins on; `:all` for a computed relationship, and for an embed that does not resolve or is ambiguous (it never throws: `QueryExecutor.build_representation/5` reports that error before any statement is sent).
@@ -877,18 +1027,23 @@ Expected: PASS.
 
 Run: `mix test test/conformance/conformance_test.exs` — Expected: 0 failures (855 passed, 5 excluded).
 
-- [ ] **Step 6: Changelog and commit**
+- [ ] **Step 6: Docs, changelog and commit**
+
+`docs/guides/api.md`, the paragraph on `Prefer: return=representation` under the insert example (lines 560-564 at `c7df69d`; the calls plan edits other paragraphs of the guide, so find the sentence by its text). It says the representation "needs `SELECT` on what it returns: the columns `?select=` names (and the key) when those are plain columns, every column otherwise." The "otherwise" is no longer true of an embed. Replace that sentence with: "needs `SELECT` on what it returns: the columns `?select=` names and the key, and for each embedded resource the columns of the written table that its relationship joins on. It needs every column when `?select=` is absent or holds `*`, a computed field or an aggregate, when an embed goes through a computed relationship, and when the rows are ordered by a column of an embedded resource." Leave the rest of the paragraph as it is. The list is the `:all` cases of `representation_columns` after Step 4: check it against the code, not against this sentence.
 
 `CHANGELOG.md` → `### Fixed`: a write's representation that embeds needs `SELECT` only on the selected columns, the embeds' join columns and the key, not on every column (#193).
 
 ```bash
-git add lib/bier/embed.ex lib/bier/mutation.ex test/bier/review/mutation_adversary_test.exs CHANGELOG.md
+mix format
+git add lib/bier/embed.ex lib/bier/mutation.ex test/bier/review/mutation_adversary_test.exs docs/guides/api.md CHANGELOG.md
 git commit -m "fix(mutation): narrow RETURNING for a representation that embeds (#193)"
 ```
 
 ---
 
 ### Task 10: Gates
+
+**Brief:** Global Constraints only.
 
 **Files:** none new.
 
