@@ -152,16 +152,26 @@ octet-stream body binds `$n::<argtype>` (the driver sends the bytes as they
 are). Argument names are rendered with `"name" => …` keyword-call syntax
 through `QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
 
-**`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`set_clause`/`where_clause`) —
-payload *values* never appear in the SQL text at all: the whole JSON body is
-encoded and bound as one `$1::text::jsonb` parameter, and each target column
-is extracted per row by `extract_expr/4` as `(_e ->> '<col>')::<type>`
-(`->` without a cast for `json`/`jsonb` columns; the write-representation
-cast function for domains). The extraction key goes through `pg_literal/1`
-and the cast through `type_cast/1`. `where_clause/3` reuses
-`QueryExecutor.render_node/2`, so mutation filters follow the read-path rules
-above. The only verbatim interpolation is the column DEFAULT used by
-`missing=default` — taken from `pg_catalog`, not the request.
+**`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`body_source`/`set_clause`/
+`where_clause`) — payload *values* never appear in the SQL text at all. An
+INSERT, an upsert and a PUT bind the body once, as `$1`, the text the client
+sent (a CSV or form body: its rows encoded once as JSON), cast as
+`($1::text)::json` — or `($1::text)::jsonb` under `missing=default` — and read
+by `json_to_record`/`json_to_recordset` (`jsonb_to_record(set)` under
+`missing=default`) with a column definition list `AS _("<col>" <type>, …)`
+whose names go through `quote_ident/1` and whose types go through
+`type_cast/1` (a column with a write-representation cast is read as `json`
+and passed to that cast function). The only catalog text interpolated is the
+column DEFAULT used by `missing=default`, merged in through
+`jsonb_build_object('<col>', <default>, …)` with its key through
+`pg_literal/1` — taken from `pg_catalog`, not the request. A PUT's conditions
+are the URL's key filters, rendered against `pgrst_body` by
+`where_clause/4`, which reuses `QueryExecutor.render_node/2`, so they and every
+other mutation filter follow the read-path rules above. An UPDATE's
+`set_clause/4` still extracts each column from a re-encoded `jsonb` body with
+`extract_expr/4`, as `(_e ->> '<col>')::<type>` (`->` without a cast for
+`json`/`jsonb` columns), the key through `pg_literal/1` and the cast through
+`type_cast/1`.
 
 ## Where `pg_literal/1` remains
 
