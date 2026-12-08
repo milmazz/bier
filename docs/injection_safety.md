@@ -118,10 +118,16 @@ its modifier: `bind/3` passes it through `unmodified_type/1` first, so
 `character varying(3)` reaches the cast as `character varying` and a value too
 long for the column is refused by the column rather than cut by the cast.
 `Mutation`'s `type_cast/1` does the same for a write's target columns, and
-`Rpc`'s `call_arg/2` interpolates argument types verbatim from `pg_proc`.
+`Rpc`'s `call_arg/2` interpolates argument types verbatim from `pg_proc` in
+every clause but one: query-string and form arguments, and a whole body bound
+to a single unnamed parameter (octet-stream, `text/plain`, `text/xml`, JSON).
+The exception is an argument read from a key of a JSON body, whose type goes
+through `quote_type/1`.
 None of the three ever sees a request's text — and none may: these charsets
-admit `"`, and the suffix is open-ended. (The set-returning RPC path routes its
-arguments through `QueryExecutor.bind/3`.)
+admit `"`, and the suffix is open-ended. (A call returning `SETOF` a relation
+renders its arguments in `call_arg/2` like every other call, and hands them to
+`QueryExecutor.build_function/7` as `{:prebuilt, sql, params}` —
+`prebuilt_args/1` in `Rpc`, `build_function_args/2` in `QueryExecutor`.)
 
 ## Site-by-site
 
@@ -132,15 +138,19 @@ JSON-path arrow: `->>` is `:text`, `->` is `jsonb`), and `in` lists bind
 each element individually. Domain columns with a `text` data representation
 bind `$n` and parse it through the domain's cast function.
 
-**`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A named
-scalar binds `($n::text)::<argtype>` so Postgres coerces the raw string
-server-side; a variadic one binds its values as `($n::text[])::<argtype>`; a
-raw octet-stream body binds `$n::<argtype>` (the driver sends the bytes as
-they are); and a structured JSON value, or any value for a `json`/`jsonb`
-parameter, is bound as JSON text and converted by
-`json_to_record(($n::text)::json) AS _(pgrst_v <argtype>)`. Argument names are
-rendered with `"name" => …` keyword-call syntax through
-`QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
+**`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A JSON
+body is bound once, as `$1`, the text the client sent, and each argument taken
+from it is the scalar subquery
+`(SELECT "name" FROM json_to_record(($1::text)::json) AS _("name" <argtype>))`
+(for an array body, `json_to_record((($1::text)::json) -> 0)`, its first
+element), with the name through `QueryExecutor.quote_ident/1` and the type
+through `QueryExecutor.quote_type/1`; a `VARIADIC` parameter gets `VARIADIC `
+in front. From a query string or a form body, a named scalar binds
+`($n::text)::<argtype>` so Postgres coerces the raw string server-side, and a
+variadic one binds its values as `($n::text[])::<argtype>`; a raw
+octet-stream body binds `$n::<argtype>` (the driver sends the bytes as they
+are). Argument names are rendered with `"name" => …` keyword-call syntax
+through `QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
 
 **`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`set_clause`/`where_clause`) —
 payload *values* never appear in the SQL text at all: the whole JSON body is

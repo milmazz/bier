@@ -759,14 +759,19 @@ via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
 `GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
 
-In a JSON body a value keeps its structure on the way to the parameter, as it
-does through PostgREST's `json_to_record`: an array becomes a PostgreSQL array
+In a JSON body every value is read by PostgreSQL from the body as it was
+written, through `json_to_record` as PostgREST does: a number keeps every
+digit it was sent with, an array becomes a PostgreSQL array
 (`{"ids": [1, 2, 3]}` for `ids int[]`, nested arrays for more dimensions), an
 object becomes a composite, `null` is SQL `NULL`, and a `json`/`jsonb`
 parameter receives the value as JSON — so `{"data": "hello"}` hands a `jsonb`
-parameter the JSON string `"hello"`. A scalar for any other parameter type is
-cast from its text, so PostgreSQL's own literal syntax still works
-(`{"ids": "{1,2,3}"}`).
+parameter the JSON string `"hello"`, and a `json` parameter receives the
+client's own text, key order and spacing included. A string for any other
+parameter type is read by that type's input function, so PostgreSQL's own
+literal syntax still works (`{"ids": "{1,2,3}"}`). A `VARIADIC` parameter
+takes a JSON array (or a string that is an array literal), and `null` is SQL
+`NULL` (a NULL array); any other JSON value for it is PostgreSQL's 400. An
+array body is read from its first element.
 
 A function with a **single unnamed parameter** takes the whole request body
 instead, when the body's content type matches the parameter's type:

@@ -86,6 +86,12 @@ defmodule Bier.Adversary.RpcTest do
           "CREATE FUNCTION #{@schema}.big_text(n bigint) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT n::text $$",
           "CREATE FUNCTION #{@schema}.text_len(t text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT length(t) $$",
           "CREATE FUNCTION #{@schema}.text_echo(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT t $$",
+          "CREATE DOMAIN #{@schema}.jdoc AS jsonb",
+          """
+          CREATE FUNCTION #{@schema}.describe_jdoc(data #{@schema}.jdoc) RETURNS jsonb LANGUAGE sql IMMUTABLE AS
+          $$ SELECT jsonb_build_object('type', jsonb_typeof(data::jsonb), 'value', data::jsonb) $$
+          """,
+          "CREATE FUNCTION #{@schema}.poly_type(x anyelement) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT pg_typeof(x)::text $$",
           """
           CREATE FUNCTION #{@schema}.join_all(sep text DEFAULT '-', VARIADIC parts text[] DEFAULT '{}')
           RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT array_to_string(parts, sep, '∅') $$
@@ -290,7 +296,6 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "bag_desc", %{b: %{tags: ["x", "y"], n: 2}})) == "x,y:2"
     end
 
-    @tag skip: "milmazz/bier#192"
     test "for a parameter that is not an array is the JSON text", %{base: base} do
       # json_to_record: "the ordinary text representation of the JSON value is
       # fed to the input conversion function"
@@ -313,7 +318,6 @@ defmodule Bier.Adversary.RpcTest do
                %{"sql_null" => false, "type" => "object", "value" => %{"a" => nil, "b" => [nil]}}
     end
 
-    @tag skip: "milmazz/bier#192"
     test "of type json receives the value as it was written", %{base: base} do
       # "If the output column is of type json or jsonb, the JSON value is just
       # reproduced exactly" — and `json` stores text: key order, spacing and
@@ -326,10 +330,17 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call_raw!(base, "json_text", ~s({"data": {"k": 1, "k": 2}}))) ==
                ~s({"k": 1, "k": 2})
     end
+
+    test "whose type is a domain over jsonb receives a string as a JSON string", %{base: base} do
+      assert ok!(call!(base, "describe_jdoc", %{data: "hello"})) ==
+               %{"type" => "string", "value" => "hello"}
+
+      assert ok!(call!(base, "describe_jdoc", %{data: "123"})) ==
+               %{"type" => "string", "value" => "123"}
+    end
   end
 
   describe "a JSON number argument" do
-    @tag skip: "milmazz/bier#192"
     test "reaches a numeric parameter with every digit it was sent with", %{base: base} do
       raw = ~s({"n": 12345678901234567890.123456789})
       assert ok!(call_raw!(base, "num_text", raw)) == "12345678901234567890.123456789"
@@ -340,6 +351,21 @@ defmodule Bier.Adversary.RpcTest do
 
     test "reaches a bigint parameter exactly", %{base: base} do
       assert ok!(call_raw!(base, "big_text", ~s({"n": 9007199254740993}))) == "9007199254740993"
+    end
+
+    test "that no float can hold is still a JSON number", %{base: base} do
+      assert ok!(call_raw!(base, "text_echo", ~s({"t": 1e400}))) == "1e400"
+    end
+
+    test "in an array body is read from the first element, as written", %{base: base} do
+      assert ok!(call_raw!(base, "num_text", ~s([{"n": 0.10}, {"n": 2}]))) == "0.10"
+    end
+
+    test "for a parameter of a polymorphic type is PostgreSQL's error", %{base: base} do
+      # The argument is read through `json_to_record … AS _("x" anyelement)`,
+      # as upstream's `callPlanToQuery` reads it, and a column definition list
+      # takes no pseudo-type.
+      error!(call_raw!(base, "poly_type", ~s({"x": "a"})), 400, "42P16")
     end
   end
 
@@ -365,7 +391,20 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "plus_all", %{v: [1, nil, 3]})) == 4
     end
 
-    @tag skip: "milmazz/bier#192"
+    test "given a JSON value that is not an array is PostgreSQL's error", %{base: base} do
+      # `json_to_record … AS _(v integer[])`: "expected JSON array". A string is
+      # read by the array type's input function, so its own literal still works.
+      error!(call!(base, "plus_all", %{v: 5}), 400, "22P02")
+      assert ok!(call!(base, "must_have", %{parts: "{a,b}"})) == "a+b"
+      error!(call!(base, "must_have", %{parts: "a"}), 400, "22P02")
+    end
+
+    test "given JSON null is a NULL array", %{base: base} do
+      # json_to_record: "A JSON null value is converted to an SQL null in all
+      # cases" — the VARIADIC argument is a NULL array, not an array of one NULL.
+      assert ok!(call!(base, "join_all", %{sep: "-", parts: nil})) == nil
+    end
+
     test "of jsonb takes each element as the JSON value it is", %{base: base} do
       # `json_to_record … AS _(v jsonb[])`: array elements "converted … by
       # recursive application of these rules", and a jsonb element is

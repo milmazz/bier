@@ -76,6 +76,18 @@ sees:
   or `max-affected` no longer commits first; overloads a request does not tell
   apart are a 300 `PGRST203` instead of the first one found; a JSON array or
   object argument reaches the parameter as an array or a composite.
+- **A JSON value that is not an array for a `VARIADIC` parameter is a 400
+  `22P02`.** It was taken as a one-element list. JSON `null` for it is now a
+  NULL array, where it was an array of one NULL (`{"parts": null}` for
+  `join_all` answered `"∅"` and now answers `null`).
+- **A JSON string for a `VARIADIC` parameter is read as the array literal it
+  spells**: `{"parts": "{a,b}"}` was one element and is two, and a string
+  that is no array literal is a 400 `22P02`.
+- A `json` parameter receives the body's own text (key order, spacing, the
+  spelling of a number) where it received a re-serialized one.
+- A scalar for a parameter of a polymorphic type (`anyelement`) is refused
+  with 400 `42P16`, as in PostgREST: a column definition list takes no
+  pseudo-type. It used to be passed as `text`.
 - **A call's body is read by its `Content-Type`, as in PostgREST.** JSON sent
   as `text/plain` (a way to avoid a CORS preflight) is no longer parsed as
   JSON: the body is the value of a single unnamed `text` parameter, and a 404
@@ -182,6 +194,15 @@ sees:
   Overloads a request cannot tell apart answer 300 `PGRST203`; `text/plain`
   and `text/xml` bodies bind to a single unnamed parameter of that type; a
   routine's name is percent-decoded.
+- **A call reads its arguments from the JSON body as it was sent** (#192,
+  #196). The body was decoded in Elixir and re-encoded, which lost digits
+  (`12345678901234567890.123456789` reached a `numeric` parameter as
+  `12345678901234567000`, `0.10` as `0.1`), refused a number no float can hold
+  (`1e400` was a 400 `PGRST102`), re-serialized an array, an object or the
+  value for a `json` parameter (`[1, "two"]` reached a `text` parameter as
+  `[1,"two"]`), and handed a `jsonb[]` variadic or a domain over `jsonb` a bare
+  string where a JSON string was sent (a 400 `22P02`). The body is now bound
+  once and each argument read from it by `json_to_record`, as in PostgREST.
 - **Request values are cast to the column's type without its modifier**
   (#177). `code=eq.abcdef` on a `varchar(3)` column matched the rows whose
   code is `abc` — on `DELETE` and `PATCH` too, where it changed a row the
