@@ -19,7 +19,9 @@ defmodule Bier.CustomMedia do
   answers as `application/octet-stream`. A function returning a domain named
   after one media type serves that type only, and answers as it: `*/*`, or no
   `Accept`, is the built-in JSON. A request with a `select` other than `*` is
-  never answered by the function. The body is the value as PostgreSQL holds it: the
+  never answered by the function: the built-in producers render it, which for a
+  function returning the `application/octet-stream` domain still means its
+  bytes when that type is asked for. The body is the value as PostgreSQL holds it: the
   bytes of a `bytea`, the text of a `text`, `json` or `jsonb` (the last behind
   a `0x01` byte).
   """

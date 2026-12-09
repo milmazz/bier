@@ -161,7 +161,9 @@ defmodule Bier.PgError do
 
   # `getHeaders :: Map Text Text`: a value that is not a JSON string fails the
   # DETAIL parse, and so does a pair that cannot be sent (a Bier check, upstream
-  # has none). A missing or non-object `headers` is no headers.
+  # has none). A missing or non-object `headers` is no headers: Bier's leniency,
+  # kept from before, and not upstream's rule, which requires the key and a
+  # `Map Text Text` and answers a PGRST121 otherwise.
   defp pgrst_headers(det_json, raw_detail) do
     case det_json["headers"] do
       %{} = hs ->

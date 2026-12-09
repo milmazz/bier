@@ -14,7 +14,8 @@ defmodule Bier.QueryExecutor do
   The window count (`count(*) OVER()`) is emitted only for `Prefer: count=exact|estimated`,
   avoiding a WindowAgg materialization when not needed (`:none` and `:planned` modes).
 
-  A counted call (`/rpc/<fn>` with any `Prefer: count=`) is the exception: its
+  A call returning `SETOF <relation>` with `Prefer: count=exact` or
+  `count=estimated` is the exception: its
   projection is the CTE `_bier_cols`, the page and `(SELECT count(*) FROM
   _bier_cols)` both read it, and the routine runs once. The count of an empty
   page cannot come from a second statement there, as it does for a relation

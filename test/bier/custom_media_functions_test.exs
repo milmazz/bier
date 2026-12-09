@@ -70,6 +70,11 @@ defmodule Bier.CustomMediaFunctionsTest do
           """
           CREATE FUNCTION #{@schema}.doc() RETURNS #{@schema}."application/x-doc+json" LANGUAGE sql STABLE AS
           $$ SELECT '{"a": 1}'::#{@schema}."application/x-doc+json" $$
+          """,
+          ~s|CREATE DOMAIN #{@schema}."application/x-bin+json" AS jsonb|,
+          """
+          CREATE FUNCTION #{@schema}.bin() RETURNS #{@schema}."application/x-bin+json" LANGUAGE sql STABLE AS
+          $$ SELECT '{"a": 1}'::#{@schema}."application/x-bin+json" $$
           """
         ] do
       Postgrex.query!(db, sql, [])
@@ -220,6 +225,14 @@ defmodule Bier.CustomMediaFunctionsTest do
 
         assert {resp.status, resp.body, resp.headers["content-type"]} == {200, body, [type]}
       end
+    end
+
+    test "a jsonb domain answers its text behind a 0x01 byte", %{base: base} do
+      resp =
+        request!(:get, base <> "/rpc/bin", headers: [{"accept", "application/x-bin+json"}])
+
+      assert {resp.status, resp.body, resp.headers["content-type"]} ==
+               {200, <<1>> <> ~s({"a": 1}), ["application/x-bin+json"]}
     end
 
     test "a specific domain does not answer */*, which is the built-in JSON", %{base: base} do

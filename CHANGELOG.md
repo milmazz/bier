@@ -105,15 +105,16 @@ sees:
   `/rpc` and in the OpenAPI document**, and a call naming an argument that
   such a function shares with a same-named routine (`score(r items)` beside
   `score(r int)`, called with `{"r": 5}`) is a 300 `PGRST203`, where it used
-  to call the routine. A routine whose arguments are all unnamed and that
-  does not take the whole body (`f(int, int)`), which could never be called,
-  is gone from the document.
+  to call the routine. A routine none of whose arguments is named, other
+  than one taking the whole body (`f(int, int)`), is gone from `/rpc` and from
+  the document. It could be called only when every argument had a default, with
+  no arguments; name an argument to keep it.
 - **A `response.status` written with a plus sign (`'+202'`) is a 500
   `PGRST112`**, as in PostgREST, whether a routine sets it or a trigger does
   on a write. It used to be taken as that status; write the digits alone.
 - **`Prefer: count=exact` on a call returning `SETOF <table>` names the real
   total when the page is empty.** `limit=0` used to answer 200 with a total of
-  0 (`Content-Range: */0`), and an offset at or past the last row a 416 saying
+  0 (`Content-Range: */0`), and an offset at or past the total a 416 saying
   "there are only 0 rows", also with `*/0`; both now carry the real total. An
   offset equal to the total is still a 416: only its total changes. A counted
   `limit=0` call now runs the routine, once, where it used to return without
@@ -198,7 +199,9 @@ sees:
   `application/octet-stream`; that request is now the JSON rendering. Ask for
   the type by name, or return the `*/*` domain. A call with a `select` other
   than `*` is never answered by the function's own handler: it is rendered by
-  the built-in producers, whatever the function returns.
+  the built-in producers, whatever the function returns, which for a function
+  returning the `application/octet-stream` domain still means its bytes when
+  that type is asked for.
 
 ### Added
 
@@ -245,8 +248,8 @@ sees:
   produce itself, such as `text/html`, was a 406. A function returning a domain
   named after a media type answers a request for that type, as that type; that
   was a 406 too, unless Bier produces the type itself. The body is the value as
-  PostgreSQL holds it: the bytes of a `bytea`, the text of a `text`, `json` or
-  `jsonb`.
+  PostgreSQL holds it: the bytes of a `bytea`, the text of a `text` or `json`,
+  and a `jsonb` value's text behind a `0x01` byte, as PostgREST sends it.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an
