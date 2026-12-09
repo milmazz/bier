@@ -251,7 +251,6 @@ defmodule Bier.Adversary.RequestErrorsTest do
   end
 
   describe "a parameter with no = sign" do
-    @tag skip: "milmazz/bier#193"
     test "is not a filter, and is in the canonical query with an empty value", %{base: base} do
       # `nonemptyParams = mapMaybe (\(k, v) -> (k,) <$> v) qParams`: a key with
       # no value is not among the filters, the orders or the ranges. The
@@ -581,7 +580,6 @@ defmodule Bier.Adversary.RequestErrorsTest do
       assert count(db, "items", "true") == 3
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a scalar is no rows at all", %{base: base, db: db} do
       # `payloadAttributes` (`Payload.hs`): an array of objects, an object, and
       # `_ -> Just emptyPJArray` — "truncate everything else to an empty array".
@@ -598,6 +596,30 @@ defmodule Bier.Adversary.RequestErrorsTest do
       end
 
       assert count(db, "items", "true") == 3
+    end
+
+    test "and a PATCH of one changes nothing", %{base: base, db: db} do
+      resp =
+        request!(:patch, base <> "/items?id=eq.1",
+          body: "null",
+          headers: [{"content-type", "application/json"}]
+        )
+
+      assert resp.status == 204, "got #{resp.status}: #{resp.body}"
+      assert count(db, "items", "id = 1 AND name = 'one' AND qty = 10") == 1
+    end
+
+    test "an empty body and a body that is not JSON are still refused", %{base: base} do
+      for body <- ["", "nul", "{"] do
+        resp =
+          request!(:post, base <> "/items",
+            body: body,
+            headers: [{"content-type", "application/json"}]
+          )
+
+        assert resp.status == 400, "#{inspect(body)}: got #{resp.status}: #{resp.body}"
+        assert decode!(resp.body)["code"] == "PGRST102"
+      end
     end
   end
 

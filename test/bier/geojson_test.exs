@@ -22,7 +22,7 @@ defmodule Bier.GeojsonTest do
     assert {:ok, sql, params} = Bier.QueryExecutor.build(shops, plan, rels, :geojson)
     assert sql =~ "ST_AsGeoJSON"
 
-    %Postgrex.Result{rows: [[body, count]]} = Postgrex.query!(conn, sql, params)
+    %Postgrex.Result{rows: [[body, count | _response_gucs]]} = Postgrex.query!(conn, sql, params)
     assert count == 3
 
     decoded = Bier.json_library().decode!(body)
@@ -57,7 +57,7 @@ defmodule Bier.GeojsonTest do
       )
 
     assert {:ok, sql, params} = Bier.QueryExecutor.build(shops, plan, rels, :geojson)
-    %Postgrex.Result{rows: [[body, count]]} = Postgrex.query!(conn, sql, params)
+    %Postgrex.Result{rows: [[body, count | _response_gucs]]} = Postgrex.query!(conn, sql, params)
     assert count == 3
 
     decoded = Bier.json_library().decode!(body)

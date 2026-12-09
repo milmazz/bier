@@ -115,7 +115,9 @@ defmodule Bier.EmbedFollowupsTest do
             next_id int UNIQUE REFERENCES #{@schema}.chain(id)
           )
           """,
-          "INSERT INTO #{@schema}.chain VALUES (3, 'c', NULL), (2, 'b', 3), (1, 'a', 2)"
+          "INSERT INTO #{@schema}.chain VALUES (3, 'c', NULL), (2, 'b', 3), (1, 'a', 2)",
+          "CREATE TABLE #{@schema}.places (id int PRIMARY KEY, spot geometry(Point, 4326))",
+          "INSERT INTO #{@schema}.places VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=4326;POINT(3 4)')"
         ] do
       Postgrex.query!(db, sql, [])
     end
@@ -336,6 +338,41 @@ defmodule Bier.EmbedFollowupsTest do
     end
   end
 
+  describe "an embed named by its alias and by its relation name in one request" do
+    test "applies the filters given under both names", %{base: base} do
+      path =
+        "/users?select=id,the_orders:orders(id,note)&id=eq.1" <>
+          "&orders.id=gt.2&the_orders.note=in.(b,c)"
+
+      # id > 2 alone is [3, 4, 5]; note in (b, c) alone is [2, 3].
+      assert ok!(get!(base, path)) == [
+               %{"id" => 1, "the_orders" => [%{"id" => 3, "note" => "c"}]}
+             ]
+    end
+
+    test "takes the limit given under the alias", %{base: base} do
+      path =
+        "/users?select=id,an_orders:orders(id)&id=eq.1" <>
+          "&an_orders.order=id&an_orders.limit=2&orders.limit=1"
+
+      assert ok!(get!(base, path)) == [
+               %{"id" => 1, "an_orders" => [%{"id" => 1}, %{"id" => 2}]}
+             ]
+    end
+
+    # No request is sent: the rule is in `resolve_target_names/2`, which needs
+    # only the parsed plan. Neither path is the canonical `a.b`.
+    test "two spellings that are each half legacy: the one canonical at the outer level wins" do
+      {:ok, plan} =
+        Bier.QueryParser.parse_request(
+          "select=id,a:orders(id,b:items(id))&a.items.limit=2&orders.b.limit=1"
+        )
+
+      {:ok, plan} = Bier.Embed.resolve_target_names(plan)
+      assert plan.embed_limits == %{["a", "b"] => 2}
+    end
+  end
+
   describe "a root relation named like the alias of its own embed" do
     test "still joins to the embedded relation", %{base: base} do
       # The embed of `items` at depth 1 is aliased `items_1`: the root's name.
@@ -407,6 +444,33 @@ defmodule Bier.EmbedFollowupsTest do
         ])
 
       assert resp.status in [200, 206], "got #{resp.status}: #{resp.body}"
+    end
+
+    test "is taken for a GeoJSON page", %{base: base} do
+      geojson = [{"accept", "application/geo+json"} | @count]
+
+      assert total(get!(base, "/places", geojson)) == "2"
+
+      resp = get!(base, "/places?limit=0", geojson)
+      assert total(resp) == "2"
+      assert json(resp) == %{"type" => "FeatureCollection", "features" => []}
+    end
+
+    test "is taken when the count is estimated and the estimate is not used", %{base: base} do
+      estimated = [{"prefer", "count=estimated"}]
+
+      assert total(get!(base, "/users?limit=0", estimated)) == "3"
+      assert total(get!(base, "/users?id=gt.1&limit=0", estimated)) == "2"
+      assert total(get!(base, "/users?select=id,orders!inner(id)&limit=0", estimated)) == "2"
+    end
+
+    # `total/1` refuses a 416, so this one reads the response itself.
+    test "an offset past the end of a GeoJSON read names the real total", %{base: base} do
+      resp = get!(base, "/places?offset=5", [{"accept", "application/geo+json"} | @count])
+
+      assert resp.status == 416, "got #{resp.status}: #{resp.body}"
+      assert resp.headers["content-range"] == ["*/2"]
+      assert json(resp)["details"] == "An offset of 5 was requested, but there are only 2 rows."
     end
   end
 

@@ -678,18 +678,14 @@ defmodule Bier.QueryParserPropertyTest do
   # `limit` and `offset` count, and every occurrence of a filter or a logic
   # tree applies.
 
-  # "Ignored" has one exception, which the property below stays clear of: the
-  # nesting check reads every value of a repeated key, so a second `select`
-  # that is too deep refuses the request it would otherwise not affect. The
-  # property cannot produce one: its second value is `noise/0`, at most 30
-  # elements with at most one `(` each, under the limit of 32.
-  test "P7 a second select is ignored unless it is nested too deep" do
+  # "Ignored" has no exception: `decode_query/1` keeps only the first `select`
+  # (upstream's `lookupParam`), so a second one never reaches the nesting check
+  # or the parser, however deep it nests. It used to refuse the request.
+  test "P7 a second select is ignored, however deep it nests" do
     too_deep = String.duplicate("(", P.max_nesting() + 1)
 
     assert P.parse_request("select=a&select=((") == P.parse_request("select=a")
-
-    assert P.parse_request("select=a&select=" <> too_deep) ==
-             {:error, {:nesting_too_deep, "select"}}
+    assert P.parse_request("select=a&select=" <> too_deep) == P.parse_request("select=a")
   end
 
   property "P7 a second select, columns or on_conflict is ignored" do
@@ -775,16 +771,19 @@ defmodule Bier.QueryParserPropertyTest do
 
   # ---- P8: agreement with the documented regex -----------------------------
   #
-  # `valid_identifier?/1` documents its own regular expression; the generated
-  # parser must agree with it. `ident/0` and `noise/0` cannot tell the two apart
-  # where they could differ (hyphens, uppercase after the first character, a
-  # trailing newline), so this alphabet puts those in, and the third branch
-  # ends an otherwise valid name on one of them: from the alphabet alone a
-  # trailing newline after a valid name comes about twice in a thousand.
-  # `\A…\z`, not `^…$`: `$` would accept a trailing newline.
+  # `valid_identifier?/1` documents its character class (upstream's
+  # `pFieldName`: letters, any codepoint above ASCII counting as one, digits,
+  # `_`, `$`, space and dash, not starting with a space or a dash); the
+  # generated parser must agree with it. `ident/0` and `noise/0` cannot tell the
+  # two apart where they could differ (hyphens, uppercase after the first
+  # character, a leading digit or `$`, a trailing newline), so this alphabet
+  # puts those in, and the third branch ends an otherwise valid name on one of
+  # them: from the alphabet alone a trailing newline after a valid name comes
+  # about twice in a thousand. `\A…\z`, not `^…$`: `$` would accept a trailing
+  # newline.
 
-  property "P8 valid_identifier? agrees with its documented regex" do
-    alphabet = Enum.concat([?a..?z, ?A..?Z, ?0..?9, [?_, ?\s, ?-, ?\n, ?., ?", ?é]])
+  property "P8 valid_identifier? agrees with its documented class" do
+    alphabet = Enum.concat([?a..?z, ?A..?Z, ?0..?9, [?_, ?$, ?\s, ?-, ?\n, ?., ?", ?é]])
 
     valid_then_odd =
       gen all name <- ident(),
@@ -800,7 +799,11 @@ defmodule Bier.QueryParserPropertyTest do
                   valid_then_odd
                 ]),
               max_runs: 1000 do
-      assert P.valid_identifier?(s) == Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_ -]*\z/, s)
+      assert P.valid_identifier?(s) ==
+               Regex.match?(
+                 ~r/\A[A-Za-z0-9_$\x{80}-\x{10FFFF}][A-Za-z0-9_$ \x{80}-\x{10FFFF}-]*\z/u,
+                 s
+               )
     end
   end
 end

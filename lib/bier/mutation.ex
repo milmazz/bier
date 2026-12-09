@@ -25,7 +25,8 @@ defmodule Bier.Mutation do
   statement asks the database to return (`returning_sql/1`): nothing but a
   marker to count for `return=minimal` and for no preference — so a role that
   may write a table and not read it can still write it — and otherwise the
-  columns `?select=` names plus the key, or every column. What is then read
+  columns `?select=` names, the columns its embeds join on and the key, or
+  every column. What is then read
   back from that is `returning/3`: the rows, the key for a `Location`, or
   only the count.
   `Preference-Applied` echoes the honored tokens in PostgREST's canonical order.
@@ -285,7 +286,7 @@ defmodule Bier.Mutation do
   #
   # That is what is READ BACK. What the statement returns is `returning_sql/1`:
   # nothing for `return=minimal` and for no preference, and for the other two
-  # the columns `?select=` names plus the key — upstream's
+  # the columns `?select=` names, its embeds' join columns and the key — upstream's
   # `inferColsEmbedNeeds readReq pkCols`, which it uses for `headers-only` as
   # much as for a representation. So `?select=nope` under `headers-only` is
   # the database's 42703 and writes nothing, as it is upstream.
@@ -306,8 +307,10 @@ defmodule Bier.Mutation do
   defp returning_sql(%Write{pref: %{return: return}}) when return in [:minimal, :none],
     do: "RETURNING 1"
 
-  defp returning_sql(%Write{relation: relation, plan: plan, pref: pref}) do
-    case representation_columns(plan, relation, pref.return) do
+  defp returning_sql(%Write{relation: relation, plan: plan, pref: pref} = write) do
+    relations = Bier.SchemaCache.relations(write.config.name)
+
+    case representation_columns(plan, relation, pref.return, relations) do
       :all -> "RETURNING #{qrel(relation)}.*"
       columns -> "RETURNING " <> qualified_columns(relation, columns)
     end
@@ -316,35 +319,59 @@ defmodule Bier.Mutation do
   defp qualified_columns(relation, columns),
     do: Enum.map_join(columns, ", ", &"#{qrel(relation)}.#{q(&1)}")
 
-  # The columns a representation reads, when that can be told from the request
-  # alone: a select list of plain columns (a JSON path or a cast is still its
-  # column), ordered by plain columns. Then the role needs SELECT on those, the
-  # key (upstream's `inferColsEmbedNeeds` adds it for the Location) and no
-  # others.
+  # The columns a representation reads: upstream's `inferColsEmbedNeeds
+  # readReq pkCols` (`Plan.hs`). That is every column (`*`) when `*` is
+  # selected, and otherwise the selected fields (a JSON path or a cast is still
+  # its column), plus for each embed of the root — a spread is one too — the
+  # columns of this relation its relationship joins on
+  # (`Bier.Embed.source_join_columns/3`: the foreign key's source side, or the
+  # junction's `junColsSource`), plus the key (which upstream adds for the
+  # Location). Bier also adds the plain columns the rows are ordered by, which
+  # the representation's read sorts on. Then the role needs SELECT on those and
+  # no others.
   #
-  # Everything else returns the whole row, as before: `*`, a computed field (a
-  # function of the row), an aggregate, and any embed — the columns an embed
-  # joins on are known only once its relationship is resolved.
+  # Everything else returns the whole row: `*`, a computed field (a function of
+  # the row), an aggregate, an embed through a computed relationship (also a
+  # function of the row; upstream answers `*` too), and an order by a column of
+  # an embedded resource (`order=rel(col)`). So does an embed that resolves to
+  # no relationship or to several — the representation's read refuses it
+  # (PGRST200 / PGRST201) before the write is sent.
   #
   # A selected name that is no column and no computed field is kept as it is
   # under `headers-only`: nothing reads the rows back there, so RETURNING is
   # the only place the database can refuse it (42703), as upstream's does. A
   # representation is read back, and its read reports the column itself.
-  defp representation_columns(plan, relation, return) do
+  defp representation_columns(plan, relation, return, relations) do
     real = MapSet.new(relation.columns, & &1.name)
+    {embeds, fields} = split_embeds(plan.select)
 
     selectable =
       if return == :headers_only,
         do: fn name -> is_binary(name) and name not in relation.computed_columns end,
         else: &MapSet.member?(real, &1)
 
-    with {:ok, selected} <- plain_columns(plan.select, selectable, &selected_column/1),
+    with {:ok, selected} <- plain_columns(fields, selectable, &selected_column/1),
+         {:ok, joined} <- embed_columns(embeds, relation, relations),
          {:ok, ordered} <- ordered_columns(plan, real, return),
-         [_ | _] = columns <- Enum.uniq(selected ++ ordered ++ relation.primary_key) do
+         [_ | _] = columns <- Enum.uniq(selected ++ joined ++ ordered ++ relation.primary_key) do
       columns
     else
       _ -> :all
     end
+  end
+
+  defp split_embeds(nodes) when is_list(nodes),
+    do: Enum.split_with(nodes, &match?(%{kind: :embed}, &1))
+
+  defp split_embeds(nodes), do: {[], nodes}
+
+  defp embed_columns(embeds, relation, relations) do
+    Enum.reduce_while(embeds, {:ok, []}, fn embed, {:ok, acc} ->
+      case Bier.Embed.source_join_columns(embed, relation, relations) do
+        {:ok, columns} -> {:cont, {:ok, acc ++ columns}}
+        :all -> {:halt, :all}
+      end
+    end)
   end
 
   # The order shapes a body; with none to shape, it names no column to return.
@@ -1065,6 +1092,16 @@ defmodule Bier.Mutation do
         else
           {:error, :non_uniform}
         end
+
+      # `payloadAttributes` (`Payload.hs`): `_ -> Just emptyPJArray`, "truncate
+      # everything else to an empty array". `null`, a number, a string and a
+      # boolean hold no rows. `raw` is the text `[]`, not the request's own: the
+      # statement reads it with `json_array_elements`, which refuses a scalar.
+      # Without `?columns=` only; with it a scalar is still refused (400
+      # `PGRST102`), where upstream passes the raw JSON on — a divergence left
+      # as it was.
+      {:ok, _scalar} when not has_columns? ->
+        {:ok, %Body{rows: [], raw: "[]", shape: :array}}
 
       _ ->
         {:error, :invalid_json}

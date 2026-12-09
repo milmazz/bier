@@ -30,7 +30,7 @@ defmodule Bier.EmbedFilterTypeTest do
 
     assert {:ok, sql, params} = Bier.QueryExecutor.build(projects, plan, rels)
 
-    %Postgrex.Result{rows: [[body, _count]]} = Postgrex.query!(conn, sql, params)
+    %Postgrex.Result{rows: [[body, _count | _response_gucs]]} = Postgrex.query!(conn, sql, params)
 
     bodies = Bier.json_library().decode!(body)
 

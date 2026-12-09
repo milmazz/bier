@@ -33,6 +33,23 @@ defmodule Bier.Guc do
     %Postgrex.Result{rows: [[headers_raw, status_raw]]} =
       Postgrex.query!(tx, sql, [], Bier.StatementCache.opts(cache?, sql))
 
+    parse(headers_raw, status_raw)
+  end
+
+  @doc """
+  Parse the raw text of the two response GUCs, as `read/2` does once it has
+  queried them.
+
+  For a statement that selects both settings itself: a relation read carries
+  them as its last two columns (`response_headers` / `response_status`),
+  as upstream's `mainRead` does, because without a transaction a statement of
+  its own would not see what the read's functions set. `nil` and `""` are both
+  "not set".
+  """
+  @spec parse(String.t() | nil, String.t() | nil) ::
+          {:ok, %{headers: [{String.t(), String.t()}], status: integer() | nil}}
+          | {:error, :bad_response_headers_guc | :bad_response_status_guc}
+  def parse(headers_raw, status_raw) do
     with {:ok, headers} <- parse_headers(headers_raw),
          {:ok, status} <- parse_status(status_raw) do
       {:ok, %{headers: headers, status: status}}

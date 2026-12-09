@@ -17,10 +17,12 @@ defmodule Bier.Response do
 
   Options: `:columns` (CSV column order), `:status` (override status for
   mutations, e.g. 201), `:rows` (the number of rows in `body`, when the caller
-  already has it; otherwise the body is decoded to count them), `:guc` (what a
-  routine left in `response.headers` / `response.status`, `Bier.Guc.read/2`:
-  its status replaces the response's, and each of its headers the response's
-  own of that name — `overrideStatusHeaders`, `Response.hs`).
+  already has it; otherwise the body is decoded to count them), `:guc` (what
+  the request left in `response.headers` / `response.status`: a call's, read
+  with `Bier.Guc.read/2`, or a relation read's, `Bier.Guc.parse/2` over the
+  read statement's last two columns; its status replaces the response's, and
+  each of its headers the response's own of that name —
+  `overrideStatusHeaders`, `Response.hs`).
   """
   def render(conn, body, count, plan, count_mode, media, opts \\ []) do
     rows = opts[:rows] || row_count(body)
@@ -63,9 +65,10 @@ defmodule Bier.Response do
   # that header is assembled by `errorResponseFor`, which never runs here.)
   #
   # `actionResponse` runs `overrideStatusHeaders` on that status like on any
-  # other: a call's `response.headers` are added, and a `response.status` the
-  # routine set replaces the 416 (the body stays the range error). `guc` is
-  # `nil` on a relation read.
+  # other: the `response.headers` a call or a relation read left are added, and
+  # a `response.status` set replaces the 416 (the body stays the range error).
+  # On a relation read `guc` is `Bier.Guc.parse/2` over the read statement's
+  # last two columns, so a `db_pre_request` hook's headers are on its 416 too.
   defp out_of_bounds(conn, offset, total, guc) do
     body = %{
       message: "Requested range not satisfiable",

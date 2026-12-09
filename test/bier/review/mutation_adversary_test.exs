@@ -661,7 +661,6 @@ defmodule Bier.Adversary.MutationTest do
       assert count(db, "items", "id = 1 AND qty = 1") == 1
     end
 
-    @tag skip: "milmazz/bier#193"
     test "an identity column's default is its sequence", %{base: base} do
       # `SchemaCache.hs`, the `columns` CTE: `WHEN a.attidentity = 'd' THEN
       # format('nextval(%L)', seq.objid::regclass)` is the column's default, so
@@ -673,6 +672,41 @@ defmodule Bier.Adversary.MutationTest do
         )
 
       assert json(status!(resp, 201)) == [%{"id" => 1, "name" => "a", "kind" => "std"}]
+    end
+
+    test "a row that names the identity column keeps its value", %{base: base} do
+      resp =
+        write!(:post, base, "/autos?columns=id,name,kind", [%{id: 50, name: "b"}, %{name: "c"}],
+          prefer: "missing=default, return=representation"
+        )
+
+      # The defaults object is built for every element, so the row that names its
+      # id still takes a value from the sequence: the second row gets 2, not 1.
+      assert json(status!(resp, 201)) == [
+               %{"id" => 50, "name" => "b", "kind" => "std"},
+               %{"id" => 2, "name" => "c", "kind" => "std"}
+             ]
+    end
+
+    test "the request's role needs USAGE on the identity sequence", %{anon: anon, db: db} do
+      Postgrex.query!(db, "GRANT INSERT, SELECT ON #{@schema}.autos TO #{@role}", [])
+
+      post = fn ->
+        write!(:post, anon, "/autos?columns=id,name,kind", [%{id: 60, name: "d"}],
+          prefer: "missing=default, return=representation"
+        )
+      end
+
+      try do
+        # The row names its id; the sequence is read all the same.
+        assert json(status!(post.(), 401))["code"] == "42501"
+
+        Postgrex.query!(db, "GRANT USAGE ON SEQUENCE #{@schema}.autos_id_seq TO #{@role}", [])
+        assert json(status!(post.(), 201)) == [%{"id" => 60, "name" => "d", "kind" => "std"}]
+      after
+        Postgrex.query!(db, "REVOKE ALL ON #{@schema}.autos FROM #{@role}", [])
+        Postgrex.query!(db, "REVOKE ALL ON SEQUENCE #{@schema}.autos_id_seq FROM #{@role}", [])
+      end
     end
   end
 
@@ -759,7 +793,6 @@ defmodule Bier.Adversary.MutationTest do
     # (its doctest: `P.parse pFieldName "" "123"` is `Right "123"`), and
     # Parsec's `letter` is `isAlpha` — any Unicode letter. So columns called
     # `1` and `größe` are named in `select`, `order` and a filter as they are.
-    @tag skip: "milmazz/bier#193"
     test "a column named 1, unquoted, in a write's select", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
 
@@ -767,7 +800,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"1" => "one", "count" => 5}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a column named 1, unquoted, in a read's select, order and filter", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
       status!(write!(:post, base, @odd, row), 201)
@@ -789,7 +821,6 @@ defmodule Bier.Adversary.MutationTest do
              ]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a non-ASCII column name, unquoted, in a write's select", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
 
@@ -797,7 +828,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"größe" => "g"}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a non-ASCII column name, unquoted, in a read's select, order and filter", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
       status!(write!(:post, base, @odd, row), 201)
@@ -854,7 +884,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"t" => "a", "n" => "1"}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "can embed through a readable foreign key", %{anon: anon} do
       # `inferColsEmbedNeeds`: the selected fields, the embed's foreign key
       # columns and the primary key — `RETURNING id, item_id`, never `secret`.
@@ -864,6 +893,30 @@ defmodule Bier.Adversary.MutationTest do
         )
 
       assert json(status!(resp, 201)) == [%{"id" => 1, "items" => %{"name" => "one"}}]
+    end
+
+    test "can spread it, and embed on PATCH", %{anon: anon} do
+      resp =
+        write!(:post, anon, "/notes?select=title,...items(name)", %{title: "a", item_id: 2},
+          prefer: @rep
+        )
+
+      assert json(status!(resp, 201)) == [%{"title" => "a", "name" => "two"}]
+
+      resp =
+        write!(:patch, anon, "/notes?id=eq.1&select=title,items(name)", %{title: "b"},
+          prefer: @rep
+        )
+
+      assert json(status!(resp, 200)) == [%{"title" => "b", "items" => %{"name" => "two"}}]
+    end
+
+    test "an embed that does not exist is refused before anything is written",
+         %{anon: anon, db: db} do
+      resp = write!(:post, anon, "/notes?select=id,nope(x)", %{title: "a"}, prefer: @rep)
+
+      assert json(status!(resp, 400))["code"] == "PGRST200"
+      assert count(db, "notes") == 0
     end
 
     test "headers-only returns the selected columns and the key, on PATCH and DELETE too",

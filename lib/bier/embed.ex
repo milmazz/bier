@@ -74,6 +74,16 @@ defmodule Bier.Embed do
       node claims `tasks.` before the aliased node can (v16.0's "unexpected
       results when embedding and filtering the same table more than once" fix).
 
+  When one embed is addressed by both spellings (`a.id=gt.2&orders.note=eq.x`
+  for `a:orders(...)`), PostgREST's `addFilters` folds every filter into the
+  same node, so the filters are ANDed. The same happens here. For `order`,
+  `limit` and `offset` there is nothing to concatenate, and upstream has no
+  rule for two spellings of a range; the parsed plan is a map and no longer
+  knows request order. Bier's own rule: the value given under the canonical
+  name (the alias) wins. With nested embeds the rule is per segment: of the
+  colliding paths, the one that uses the canonical name at the first segment
+  where they differ wins.
+
   Every legacy match is recorded in the plan's `:legacy_target_names` as a
   `{relation_name, alias}` pair (`relIsLegacyTargetNameMatch`), which
   `Bier.Plugs.Warning` turns into the deprecation `Warning` header.
@@ -102,7 +112,7 @@ defmodule Bier.Embed do
       |> Enum.reduce(plan, fn key, acc ->
         case Map.get(acc, key) do
           nil -> acc
-          map -> Map.put(acc, key, rekey(map, rewrites))
+          map -> Map.put(acc, key, rekey(map, rewrites, collision_rule(key)))
         end
       end)
       |> Map.put(:legacy_target_names, Enum.uniq(legacy))
@@ -112,8 +122,56 @@ defmodule Bier.Embed do
     {:not_embedded, reason} -> {:error, reason}
   end
 
-  defp rekey(map, rewrites) do
-    Map.new(map, fn {path, value} -> {Map.get(rewrites, path, path), value} end)
+  @doc """
+  The columns of `source` that the embed `embed` (a `%{kind: :embed}` select
+  node) joins on, as `{:ok, columns}`: for a many-to-one, one-to-many or
+  one-to-one relationship the source side of its foreign key, for a
+  many-to-many one the columns the junction references in `source`
+  (`junColsSource`). Upstream's `inferColsEmbedNeeds` (`Plan.hs`) adds them to
+  a write's `RETURNING`, so the representation can join the written rows.
+
+  `:all` for a computed relationship — a function of the whole row — and for
+  an embed that resolves to no relationship or to several. It never throws:
+  the representation's read reports that error (PGRST200 / PGRST201) before
+  any statement is sent.
+  """
+  @spec source_join_columns(map(), Relation.t(), map()) :: {:ok, [String.t()]} | :all
+  def source_join_columns(embed, %Relation{} = source, relations) do
+    case resolve_relationship(embed, source, relations) do
+      %{join_cond: {:direct, pairs}} -> {:ok, Enum.map(pairs, fn {_other, col} -> col end)}
+      %{join_cond: {:via, jpairs, _tpairs}} -> {:ok, Enum.map(jpairs, fn {_jun, col} -> col end)}
+      %{join_cond: :computed} -> :all
+    end
+  catch
+    {:embed_error, _reason} -> :all
+    {:embed_error_raw, _reason} -> :all
+  end
+
+  defp collision_rule(:embed_filters), do: :concat
+  defp collision_rule(_key), do: :canonical_wins
+
+  defp rekey(map, rewrites, on_collision) do
+    map
+    |> Enum.group_by(fn {path, _value} -> Map.get(rewrites, path, path) end)
+    |> Map.new(fn
+      {canonical, [{_path, value}]} -> {canonical, value}
+      {canonical, spellings} -> {canonical, merge_spellings(spellings, canonical, on_collision)}
+    end)
+  end
+
+  defp merge_spellings(spellings, _canonical, :concat),
+    do: Enum.flat_map(spellings, fn {_path, value} -> value end)
+
+  # `[true, false] > [false, true]`: lists compare element by element and
+  # `false < true`, so the maximum is the path that is canonical at the first
+  # segment where two of them differ.
+  defp merge_spellings(spellings, canonical, :canonical_wins) do
+    {_path, value} =
+      Enum.max_by(spellings, fn {path, _value} ->
+        Enum.zip_with(path, canonical, &(&1 == &2))
+      end)
+
+    value
   end
 
   @doc """
