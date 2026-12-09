@@ -1,5 +1,5 @@
 # Generated from lib/bier/query_parser.ex.exs, do not edit.
-# Generated at 2026-12-09 05:59:02Z.
+# Generated at 2026-12-09 06:05:49Z.
 
 defmodule Bier.QueryParser do
   @moduledoc """
@@ -1954,6 +1954,13 @@ defmodule Bier.QueryParser do
   # Decode a query string into an ordered list-aware map. We keep duplicate keys
   # by collecting them; `and`/`or` may repeat. Values are URL-decoded with `+`
   # mapped to a space per application/x-www-form-urlencoded rules.
+  #
+  # A pair with no `=` (`flag`, and the empty segment of a trailing or doubled
+  # `&`) is recorded as `nil` while reducing. Upstream's `nonemptyParams` drops
+  # such a pair from every filter, logic tree, order and range, so the closing
+  # pass removes the `nil`s and a key left with none; `select`, `columns` and
+  # `on_conflict` are `L.lookup` (the FIRST occurrence decides), so a valueless
+  # first one leaves the parameter absent whatever follows it.
   defp decode_query(""), do: %{}
 
   defp decode_query(qs) do
@@ -1970,13 +1977,26 @@ defmodule Bier.QueryParser do
           Map.update(acc, url_decode(k), [value], &[value | &1])
 
         [k] ->
-          Map.put_new(acc, url_decode(k), [""])
+          Map.update(acc, url_decode(k), [nil], &[nil | &1])
       end
     end)
-    |> Map.new(fn
-      {k, [single]} -> {k, single}
-      {k, list} -> {k, Enum.reverse(list)}
+    |> Enum.flat_map(fn {k, newest_first} ->
+      values = Enum.reverse(newest_first)
+
+      if k in ["select", "columns", "on_conflict"] do
+        case hd(values) do
+          nil -> []
+          first -> [{k, first}]
+        end
+      else
+        case Enum.reject(values, &is_nil/1) do
+          [] -> []
+          [single] -> [{k, single}]
+          list -> [{k, list}]
+        end
+      end
     end)
+    |> Map.new()
   end
 
   defp url_decode(str) do

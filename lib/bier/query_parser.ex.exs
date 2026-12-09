@@ -31,10 +31,10 @@ defmodule Bier.QueryParser do
   # parsec:Bier.QueryParser
   import NimbleParsec
 
-  # A single `[\w ]` char (unicode `\w` ~ letters/digits/underscore, plus space).
-  # ASCII word chars + space are matched directly; any codepoint above ASCII is
-  # accepted as a unicode "letter" (faithful for all realistic identifier text —
-  # the only non-ASCII inputs in scope are unicode letters).
+  # A single name char: ASCII letters, digits, `_`, `$` and space, matched
+  # directly, plus any codepoint from 0x80 up, accepted as a unicode "letter"
+  # (faithful for all realistic identifier text — the only non-ASCII inputs in
+  # scope are unicode letters).
   @word_or_space_char [?A..?Z, ?a..?z, ?0..?9, ?_, ?$, ?\s, 0x80..0x10FFFF]
 
   # Upstream's `pIdentifierChar` (`letter <|> digit <|> oneOf "_ $"`) with no
@@ -401,6 +401,13 @@ defmodule Bier.QueryParser do
   # Decode a query string into an ordered list-aware map. We keep duplicate keys
   # by collecting them; `and`/`or` may repeat. Values are URL-decoded with `+`
   # mapped to a space per application/x-www-form-urlencoded rules.
+  #
+  # A pair with no `=` (`flag`, and the empty segment of a trailing or doubled
+  # `&`) is recorded as `nil` while reducing. Upstream's `nonemptyParams` drops
+  # such a pair from every filter, logic tree, order and range, so the closing
+  # pass removes the `nil`s and a key left with none; `select`, `columns` and
+  # `on_conflict` are `L.lookup` (the FIRST occurrence decides), so a valueless
+  # first one leaves the parameter absent whatever follows it.
   defp decode_query(""), do: %{}
 
   defp decode_query(qs) do
@@ -417,13 +424,26 @@ defmodule Bier.QueryParser do
           Map.update(acc, url_decode(k), [value], &[value | &1])
 
         [k] ->
-          Map.put_new(acc, url_decode(k), [""])
+          Map.update(acc, url_decode(k), [nil], &[nil | &1])
       end
     end)
-    |> Map.new(fn
-      {k, [single]} -> {k, single}
-      {k, list} -> {k, Enum.reverse(list)}
+    |> Enum.flat_map(fn {k, newest_first} ->
+      values = Enum.reverse(newest_first)
+
+      if k in ["select", "columns", "on_conflict"] do
+        case hd(values) do
+          nil -> []
+          first -> [{k, first}]
+        end
+      else
+        case Enum.reject(values, &is_nil/1) do
+          [] -> []
+          [single] -> [{k, single}]
+          list -> [{k, list}]
+        end
+      end
     end)
+    |> Map.new()
   end
 
   defp url_decode(str) do

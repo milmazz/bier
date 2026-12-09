@@ -45,4 +45,41 @@ defmodule Bier.QueryParserFollowupsTest do
       assert {:error, _} = QueryParser.parse_request("-a=eq.1")
     end
   end
+
+  describe "a parameter with no = sign" do
+    test "is not a filter, a logic tree, an order or a range" do
+      assert {:ok, %{select: [%{column: "id"}], filters: [], order: [%{column: "id"}]}} =
+               QueryParser.parse_request("select=id&order=id&flag")
+
+      assert {:ok, %{filters: [], order: [], limit: nil, has_limit: false, embed_limits: limits}} =
+               QueryParser.parse_request("and&order&limit&tags.limit")
+
+      assert limits == %{}
+    end
+
+    test "does not take a later occurrence with it" do
+      assert {:ok, %{filters: [%{column: "id", op: "eq", value: "1"}]}} =
+               QueryParser.parse_request("id&id=eq.1")
+    end
+
+    test "as the first select, columns or on_conflict, leaves the parameter absent" do
+      assert {:ok, %{select: [:star]}} = QueryParser.parse_request("select&select=id")
+      assert {:ok, %{columns: nil}} = QueryParser.parse_request("columns&columns=a")
+      assert {:ok, %{on_conflict: nil}} = QueryParser.parse_request("on_conflict")
+    end
+
+    test "is not the same as an empty value" do
+      assert {:error, :unprocessable_filter} = QueryParser.parse_request("flag=")
+      assert {:error, :blank_columns} = QueryParser.parse_request("columns=")
+    end
+
+    # An empty segment is a pair with no `=` and an empty key.
+    test "an empty segment, from a trailing or a doubled &, is no parameter either" do
+      assert {:ok, %{select: [%{column: "id"}], filters: []}} =
+               QueryParser.parse_request("select=id&")
+
+      assert {:ok, %{filters: [%{column: "id", op: "eq", value: "1"}], order: [%{column: "id"}]}} =
+               QueryParser.parse_request("id=eq.1&&order=id")
+    end
+  end
 end

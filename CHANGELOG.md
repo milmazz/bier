@@ -268,6 +268,10 @@ sees:
 
 ### Fixed
 
+- **A query parameter with no `=`** (#193). `?select=id&flag` ignores `flag`
+  instead of refusing it as a filter, and `Content-Location` lists it as
+  `flag=`. The same goes for an empty one: a query string that ends in `&`, or
+  holds `&&`, was a 400 and is now read without it.
 - **Unquoted names** (#193). A column, alias or embedded relation whose name
   starts with a digit, or holds a non-ASCII letter or `$`, can be named
   without quotes in `select`, `order` and filters.

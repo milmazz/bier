@@ -251,7 +251,6 @@ defmodule Bier.Adversary.RequestErrorsTest do
   end
 
   describe "a parameter with no = sign" do
-    @tag skip: "milmazz/bier#193"
     test "is not a filter, and is in the canonical query with an empty value", %{base: base} do
       # `nonemptyParams = mapMaybe (\(k, v) -> (k,) <$> v) qParams`: a key with
       # no value is not among the filters, the orders or the ranges. The
