@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "scripts": {
+    "typecheck": "quint typecheck wal_feed.qnt && quint typecheck wal_feed_test.qnt && for f in configs/*.qnt; do quint typecheck $f || exit 1; done",
+    "test": "quint test wal_feed_test.qnt --main=wal_feed_test",
+    "smoke": "quint verify toy_liveness.qnt --temporal=fairReachesThree --backend=tlc",
+    "simulate": "quint run wal_feed.qnt --main=wal_feed_small_repaired --invariant=safety --max-samples=50000 --max-steps=80",
+    "verify": "sh scripts/verify-all.sh",
+    "verify:liveness": "sh scripts/verify-liveness.sh"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}
