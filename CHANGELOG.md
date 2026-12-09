@@ -149,6 +149,13 @@ sees:
   (a 202, say), with the same `PGRST103` body and `Content-Range`, as
   PostgREST does. A client that tells the range error by the 416 has to read
   the body's `code` for such a routine.
+- **A relation `GET`/`HEAD` applies `response.headers` and
+  `response.status`.** A `db_pre_request` hook, or a function the read calls
+  (a computed column), that already sets them now changes read responses: its
+  headers replace the response's own of the same name (`Vary` and
+  `Cache-Control` included), its status replaces the 200, 206 or 416, and a
+  value that is not a header list or a status fails the read with a 500
+  `PGRST111` / `PGRST112`. They used to be ignored on a read.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -283,6 +290,13 @@ sees:
   was a 406 too, unless Bier produces the type itself. The body is the value as
   PostgreSQL holds it: the bytes of a `bytea`, the text of a `text` or `json`,
   and a `jsonb` value's text behind a `0x01` byte, as PostgREST sends it.
+- **A relation `GET`/`HEAD` applies `response.headers` and `response.status`**
+  (#190), so a `db_pre_request` hook can set headers, or the status, on a read
+  as it can on a call. The read's one statement returns both settings, as
+  PostgREST's does, so on an instance with no auth, where there is no
+  transaction and no hook, a function the read itself calls (a computed
+  column) can set them too. A read through a relation media handler and a read
+  answered 416 carry them as well.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

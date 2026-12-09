@@ -650,7 +650,8 @@ defmodule Bier.Plugs.ActionController do
       |> Bier.Preferences.put_applied(prefs.applied)
       |> Response.render(body, count, plan, count_mode, media,
         columns: csv_columns(plan, relation),
-        rows: read[:rows]
+        rows: read[:rows],
+        guc: read[:guc]
       )
     end
   end

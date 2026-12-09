@@ -105,16 +105,23 @@ defmodule Bier.CustomMedia do
   defp run_relation_aggregate(conn, config, relation, handler) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          {:ok, source, params} <- QE.build_media_source(relation, plan) do
-      # A relation read does not carry the response GUCs.
+      # Like any relation read, the statement selects the response settings
+      # itself (`QE.response_guc_columns/0`); `send_aggregate/4` takes the
+      # two-column row a call hands it, so they are taken off first.
       QE.query_in_context(
         Bier.Registry.via(config.name, Postgrex),
-        aggregate_sql(handler, "(#{source}) __s(__r)"),
+        aggregate_sql(handler, "(#{source}) __s(__r)", ", " <> QE.response_guc_columns()),
         params,
         ActionController.auth_setup(conn, config)
       )
       |> case do
-        {:ok, result} -> send_aggregate({:ok, result, nil}, conn, handler, & &1)
-        {:error, _} = err -> err
+        {:ok, %Postgrex.Result{rows: [[value, rows, headers_raw, status_raw]]} = result} ->
+          with {:ok, guc} <- Bier.Guc.parse(headers_raw, status_raw) do
+            send_aggregate({:ok, %{result | rows: [[value, rows]]}, guc}, conn, handler, & &1)
+          end
+
+        {:error, _} = err ->
+          err
       end
     end
   end
@@ -228,7 +235,7 @@ defmodule Bier.CustomMedia do
         # serialized output, mirroring PostgREST's "-- TODO SOH" behavior
         # (CustomMediaSpec, case 1636).
         run_call.(
-          fn call -> aggregate_sql(handler, "#{call} __r") end,
+          fn call -> aggregate_sql(handler, "#{call} __r", "") end,
           fn %Postgrex.Result{rows: [[_value, rows]]} -> rows end
         )
         |> send_aggregate(conn, handler, &soh/1)
@@ -236,10 +243,12 @@ defmodule Bier.CustomMedia do
   end
 
   # The handler aggregate over `from_sql` — a relation source or a function
-  # call, already aliased so its rows bind to `__r`.
-  defp aggregate_sql(handler, from_sql) do
+  # call, already aliased so its rows bind to `__r`. `extra_cols` is appended
+  # to the select list after the count: the response settings on a relation
+  # read, nothing on a call (which reads them with `Bier.Guc.read/2`).
+  defp aggregate_sql(handler, from_sql, extra_cols) do
     agg = "#{QE.quote_ident(handler.agg_schema)}.#{QE.quote_ident(handler.agg_name)}"
-    "SELECT #{agg}(__r)::text, count(*) FROM #{from_sql}"
+    "SELECT #{agg}(__r)::text, count(*)#{extra_cols} FROM #{from_sql}"
   end
 
   # Send the aggregate's serialized output, decorated by `transform`, as the

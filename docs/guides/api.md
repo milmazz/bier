@@ -994,8 +994,11 @@ media types aside, and is `application/octet-stream` when it sets nothing. A
 function returning a domain named after a media type answers a request that
 names that type. Only a function returning the domain itself is such a
 handler: one returning a `SETOF` the domain, or an array of it, is an ordinary
-call answering JSON. Neither setting is read on a plain relation `GET`.
-`response.status` is read as its leading digits, for a call and for a write, so `'202 Accepted'` is 202; a
+call answering JSON. They are read on a relation `GET` and `HEAD` too, a 416
+included: the read's one statement returns both settings, so what a
+`db_pre_request` hook sets, or a function the read itself calls (a computed
+column), is applied to the response.
+`response.status` is read as its leading digits, for a call, a write and a read, so `'202 Accepted'` is 202; a
 signed value (`'+202'`) is refused. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token

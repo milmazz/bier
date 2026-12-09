@@ -18,7 +18,7 @@ defmodule Bier.CompactJsonTest do
   defp body!(conn, rels, relation, query) do
     {:ok, plan} = Bier.QueryParser.parse_request(query)
     {:ok, sql, params} = Bier.QueryExecutor.build(rels[{"test", relation}], plan, rels)
-    %Postgrex.Result{rows: [[body, _count]]} = Postgrex.query!(conn, sql, params)
+    %Postgrex.Result{rows: [[body, _count | _response_gucs]]} = Postgrex.query!(conn, sql, params)
     body
   end
 

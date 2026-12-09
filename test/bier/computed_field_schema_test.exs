@@ -154,7 +154,7 @@ defmodule Bier.ComputedFieldSchemaTest do
   end
 
   defp run(conn, sql, params) do
-    %Postgrex.Result{rows: [[body, _count]]} = Postgrex.query!(conn, sql, params)
+    %Postgrex.Result{rows: [[body, _count | _response_gucs]]} = Postgrex.query!(conn, sql, params)
     Bier.json_library().decode!(body)
   end
 end

@@ -7,12 +7,19 @@ defmodule Bier.QueryExecutor do
   The shape mirrors PostgREST:
 
       SELECT coalesce(json_agg(_postgrest_t), '[]')::text AS body,
-             count(*) OVER() AS full_count
+             count(*) OVER() AS full_count,
+             nullif(current_setting('response.headers', true), '') AS response_headers,
+             nullif(current_setting('response.status', true), '') AS response_status
       FROM ( SELECT <select-list> FROM <schema>.<relation>
              WHERE <filters> ORDER BY <order> LIMIT <l> OFFSET <o> ) _postgrest_t;
 
   The window count (`count(*) OVER()`) is emitted only for `Prefer: count=exact|estimated`,
   avoiding a WindowAgg materialization when not needed (`:none` and `:planned` modes).
+
+  The last two columns are the response settings a `db-pre-request` hook or a
+  function the read calls may have set (`response_guc_columns/0`), read in the
+  same statement as `mainRead` does. Only a relation read carries them: a call
+  and a write's representation keep `body` and the count alone.
 
   A call returning `SETOF <relation>` with `Prefer: count=exact` or
   `count=estimated` is the exception: its
@@ -73,7 +80,13 @@ defmodule Bier.QueryExecutor do
               # that statement would run the routine again. `:cte` calls it
               # once, in the CTE `_bier_cols`, and counts over it
               # (`paged_statement/4`).
-              count_source: :window
+              count_source: :window,
+              # Whether the statement ends in the `response.headers` and
+              # `response.status` columns (`response_guc_columns/0`). Only a
+              # relation read (`build/5`) sets it: a call reads the settings
+              # with `Bier.Guc.read/2` in its transaction, and a write's
+              # representation is wrapped by its own statement.
+              response_gucs?: false
   end
 
   @doc """
@@ -88,13 +101,24 @@ defmodule Bier.QueryExecutor do
     * `:format` — `:json` (default) or `:geojson` (aggregate the rows into a
       GeoJSON FeatureCollection via `ST_AsGeoJSON`; requires postgis).
 
-  Returns `{:ok, %{body: json_string, count: non_neg_integer, rows: n | nil}}`
-  or `{:error, %Postgrex.Error{}}`. `rows` is the number of rows in `body` when
-  the statement itself counted them, which it does unless the count window is
-  on (`count=exact|estimated`); `nil` leaves it to the caller to find out.
+  Returns `{:ok, result}` or `{:error, reason}`, `result` being a map of
+  `body` (JSON text), `count`, `rows` (`n` or `nil`) and
+  `guc` (`%{headers: [{name, value}], status: integer | nil}`).
+  `rows` is the number of rows in `body` when the statement itself counted
+  them, which it does unless the count window is on (`count=exact|estimated`);
+  `nil` leaves it to the caller to find out. `guc` is what the request left in
+  `response.headers` / `response.status` (`Bier.Guc.parse/2`), for
+  `Bier.Response.render/7`; a value that does not parse is
+  `{:error, :bad_response_headers_guc | :bad_response_status_guc}`.
   """
   @spec run(conn :: term(), Relation.t(), map(), map(), keyword()) ::
-          {:ok, %{body: String.t(), count: non_neg_integer(), rows: non_neg_integer() | nil}}
+          {:ok,
+           %{
+             body: String.t(),
+             count: non_neg_integer(),
+             rows: non_neg_integer() | nil,
+             guc: %{headers: [{String.t(), String.t()}], status: integer() | nil}
+           }}
           | {:error, term()}
   def run(conn, %Relation{} = relation, plan, relations \\ %{}, opts \\ []) do
     count_mode = Keyword.get(opts, :count_mode, :none)
@@ -132,14 +156,29 @@ defmodule Bier.QueryExecutor do
   defp read_mode(nil), do: nil
   defp read_mode(_auth), do: :read_only
 
-  defp read_result(db, %Postgrex.Result{rows: [[body, exact]]}, relation, plan, rels, mode, opts) do
-    with {:ok, result} <- resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0) do
-      {:ok, Map.put(result, :rows, page_rows(mode in [:exact, :estimated], exact || 0))}
+  # The response settings are parsed before anything else runs: a value that is
+  # not a header list or a status fails the read (`PGRST111` / `PGRST112`), and
+  # its transaction, read-only, is rolled back.
+  defp read_result(
+         db,
+         %Postgrex.Result{rows: [[body, exact, headers_raw, status_raw]]},
+         relation,
+         plan,
+         rels,
+         mode,
+         opts
+       ) do
+    with {:ok, guc} <- Bier.Guc.parse(headers_raw, status_raw),
+         {:ok, result} <- resolve_count(db, relation, plan, rels, mode, opts, body, exact || 0) do
+      {:ok,
+       result
+       |> Map.put(:rows, page_rows(mode in [:exact, :estimated], exact || 0))
+       |> Map.put(:guc, guc)}
     end
   end
 
   defp read_result(_db, %Postgrex.Result{rows: []}, _relation, _plan, _rels, _mode, _opts),
-    do: {:ok, %{body: "[]", count: 0, rows: 0}}
+    do: {:ok, %{body: "[]", count: 0, rows: 0, guc: %{headers: [], status: nil}}}
 
   # The statement's second column is `count(*)` over the page unless the count
   # window replaced it with the total (`full_count_col/1`). Handing it on spares
@@ -795,7 +834,8 @@ defmodule Bier.QueryExecutor do
       embed_offsets: plan[:embed_offsets] || %{},
       max_rows: plan[:max_rows],
       format: format,
-      full_count?: count_mode in [:exact, :estimated]
+      full_count?: count_mode in [:exact, :estimated],
+      response_gucs?: true
     }
 
     try do
@@ -895,6 +935,9 @@ defmodule Bier.QueryExecutor do
   # order its ORDER BY produced, and the count reads all of it, range not
   # applied. A relation read, and a call with no count, keep the window
   # (`count(*) OVER()` when counted).
+  #
+  # A relation read (`response_gucs?`) also selects the two response settings
+  # (`response_guc_columns/0`).
   defp paged_statement(inner_sql, row_expr, limit_sql, %State{
          full_count?: true,
          count_source: :cte,
@@ -912,8 +955,26 @@ defmodule Bier.QueryExecutor do
         "FROM (#{inner_sql}) _bier_cols" <> limit_sql
 
     "SELECT #{aggregate_body(state.format)} AS body, " <>
-      "#{full_count_col(state)} " <>
+      "#{full_count_col(state)}#{response_gucs_col(state)} " <>
       "FROM (#{paged}) _postgrest_t"
+  end
+
+  defp response_gucs_col(%State{response_gucs?: true}), do: ", " <> response_guc_columns()
+  defp response_gucs_col(%State{}), do: ""
+
+  @doc false
+  # The `response.headers` and `response.status` settings, as the last two
+  # columns of a relation read's statement: `responseHeadersF` and
+  # `responseStatusF` of upstream's `mainRead` (`Query/Statements.hs`), with
+  # `currentSettingF`'s `nullif(…, '')` (`Query/SqlFragment.hs`). They are
+  # read in the statement itself because with no auth configured a read has no
+  # transaction, so a second statement would not see what the read's own
+  # functions set. Fixed text, no request input. `Bier.CustomMedia` appends
+  # them to a relation media handler's aggregate too.
+  @spec response_guc_columns() :: String.t()
+  def response_guc_columns do
+    "nullif(current_setting('response.headers', true), '') AS response_headers, " <>
+      "nullif(current_setting('response.status', true), '') AS response_status"
   end
 
   # GeoJSON (Accept: application/geo+json) renders each row with PostGIS's

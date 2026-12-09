@@ -141,6 +141,12 @@ bind `$n` and parse it through the domain's cast function. A call returning
 projection in the CTE `_bier_cols`, a fixed name, with the same bound
 parameters in the same order.
 
+**`QueryExecutor` read statement** (`paged_statement/4`) — a relation read's
+statement, and a relation media handler's aggregate (`Bier.CustomMedia`), end
+in the `response_headers` / `response_status` columns
+(`QueryExecutor.response_guc_columns/0`), which are fixed text with no request
+input.
+
 **`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A JSON
 body is bound once, as `$1`, the text the client sent, and each argument taken
 from it is the scalar subquery
