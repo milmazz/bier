@@ -251,7 +251,8 @@ defmodule Bier.QueryParserPropertyTest do
   #     `"` of `\"` and splits inside the quoted name, so `select="a\",b"` is a
   #     parse error while `select="a,b"` and `select="a\"b"` parse. Not yet
   #     compared with PostgREST v16.6 (`QueryParams.hs`), so not known to be a
-  #     bug; settle it there before anything in `lib/` changes.
+  #     bug; settle it there before anything in `lib/` changes. Tracked in
+  #     https://github.com/milmazz/bier/issues/204.
 
   # Quoted text holding the separator, with no `"` or `\` inside.
   defp quoted_with(sep) do
@@ -585,6 +586,10 @@ defmodule Bier.QueryParserPropertyTest do
     map(list_of(param(), min_length: 1, max_length: 6), &Enum.uniq_by(&1, fn {k, _v} -> k end))
   end
 
+  # Every pair has an `=`, and no `&` is doubled or left dangling: an empty or
+  # bare pair fails the whole request today, which a property comparing plans
+  # must not take for a no-op. Tracked in
+  # https://github.com/milmazz/bier/issues/205.
   defp qs(pairs), do: Enum.map_join(pairs, "&", fn {k, v} -> pair(k, v) end)
 
   defp encode_every_byte(s), do: for(<<b <- s>>, into: "", do: "%" <> Base.encode16(<<b>>))
