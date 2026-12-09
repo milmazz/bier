@@ -336,6 +336,41 @@ defmodule Bier.EmbedFollowupsTest do
     end
   end
 
+  describe "an embed named by its alias and by its relation name in one request" do
+    test "applies the filters given under both names", %{base: base} do
+      path =
+        "/users?select=id,the_orders:orders(id,note)&id=eq.1" <>
+          "&orders.id=gt.2&the_orders.note=in.(b,c)"
+
+      # id > 2 alone is [3, 4, 5]; note in (b, c) alone is [2, 3].
+      assert ok!(get!(base, path)) == [
+               %{"id" => 1, "the_orders" => [%{"id" => 3, "note" => "c"}]}
+             ]
+    end
+
+    test "takes the limit given under the alias", %{base: base} do
+      path =
+        "/users?select=id,an_orders:orders(id)&id=eq.1" <>
+          "&an_orders.order=id&an_orders.limit=2&orders.limit=1"
+
+      assert ok!(get!(base, path)) == [
+               %{"id" => 1, "an_orders" => [%{"id" => 1}, %{"id" => 2}]}
+             ]
+    end
+
+    # No request is sent: the rule is in `resolve_target_names/2`, which needs
+    # only the parsed plan. Neither path is the canonical `a.b`.
+    test "two spellings that are each half legacy: the one canonical at the outer level wins" do
+      {:ok, plan} =
+        Bier.QueryParser.parse_request(
+          "select=id,a:orders(id,b:items(id))&a.items.limit=2&orders.b.limit=1"
+        )
+
+      {:ok, plan} = Bier.Embed.resolve_target_names(plan)
+      assert plan.embed_limits == %{["a", "b"] => 2}
+    end
+  end
+
   describe "a root relation named like the alias of its own embed" do
     test "still joins to the embedded relation", %{base: base} do
       # The embed of `items` at depth 1 is aliased `items_1`: the root's name.

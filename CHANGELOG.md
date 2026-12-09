@@ -65,6 +65,11 @@ sees:
   `is.null` / `not.is.null`.** Any other operator (`is.not_null` included) is
   a filter on a column of that name, a 400 `42703` if there is none. Every
   operator used to be read as `is.null`.
+- **An embed filtered under both its alias and its relation name keeps both
+  filters.** `select=the_orders:orders(...)&orders.id=gt.2&the_orders.note=in.(b,c)`
+  returns fewer embedded rows than it did, and a request giving a `limit`,
+  `offset` or `order` under both names can return a different page of them:
+  the alias's is used.
 - **A CORS preflight from an allowed origin is answered 200 by the CORS layer**,
   whatever its path, with no `Allow` header.
 - **A routine's `response.headers` now replace the response's own headers of
@@ -422,6 +427,10 @@ sees:
   dropped by custom media handlers — a function returning the `*/*` domain was
   always `application/octet-stream` — and never read for a call returning
   `SETOF <table>`.
+- **An embed named by its alias and by its relation name** (#198). Both
+  filters apply (they were reduced to one); when its `order`, `limit` or
+  `offset` is given under both names, the one given under the alias is used (it
+  was whichever name sorted last).
 
 ## v0.4.0 — 2026-11-30
 
