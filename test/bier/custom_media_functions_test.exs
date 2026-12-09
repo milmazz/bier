@@ -191,12 +191,21 @@ defmodule Bier.CustomMediaFunctionsTest do
       assert [%{"Plan" => _}] = Bier.json_library().decode!(resp.body)
     end
 
-    test "the function is not the handler when the request has a select", %{base: base} do
+    test "the function is not the handler when the request has a select other than *",
+         %{base: base} do
       # `lookupHandler`: both routine-keyed probes are behind `when' defaultSelect`.
       resp = request!(:get, base <> "/rpc/page?select=x", headers: [{"accept", "text/html"}])
 
       assert resp.status == 406, "got #{resp.status}: #{resp.body}"
       assert Bier.json_library().decode!(resp.body)["code"] == "PGRST107"
+
+      # `select=*` is the default select (`hasDefaultSelect`; an absent
+      # `select` parses as "*"), so the function still answers.
+      resp = request!(:get, base <> "/rpc/page?select=*", headers: [{"accept", "text/html"}])
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+      assert resp.body == "<h1>hello</h1>"
+      assert resp.headers["content-type"] == ["text/html; charset=utf-8"]
     end
 
     test "a specific domain answers its own media type, as that type", %{base: base} do

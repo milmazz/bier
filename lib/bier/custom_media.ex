@@ -18,8 +18,8 @@ defmodule Bier.CustomMedia do
   array, `application/vnd.pgrst.plan`), which keep their built-in handlers, and
   answers as `application/octet-stream`. A function returning a domain named
   after one media type serves that type only, and answers as it: `*/*`, or no
-  `Accept`, is the built-in JSON. A request with a `select` parameter is never
-  answered by the function. The body is the value as PostgreSQL holds it: the
+  `Accept`, is the built-in JSON. A request with a `select` other than `*` is
+  never answered by the function. The body is the value as PostgreSQL holds it: the
   bytes of a `bytea`, the text of a `text`, `json` or `jsonb` (the last behind
   a `0x01` byte).
   """
@@ -150,8 +150,18 @@ defmodule Bier.CustomMedia do
   defp function_handler?(conn, config, mime) do
     accepts = Negotiation.accept(conn) |> MediaType.parse_accept()
 
-    default_select?(conn) and
+    routine_default_select?(conn) and
       Enum.find_value(accepts, &served_by(&1, mime, config.db_plan_enabled)) == :function
+  end
+
+  # `hasDefaultSelect` (`Plan.hs`) holds when the read plan selects `*` alone,
+  # and an absent `select` parses as `"*"` (`QueryParams.hs`), so `select=*`
+  # is the default too. The first `select` is the one read (`lookupParam`).
+  defp routine_default_select?(conn) do
+    conn.query_string
+    |> URI.query_decoder()
+    |> Enum.find_value("*", fn {key, value} -> if key == "select", do: value end)
+    |> Kernel.==("*")
   end
 
   # `matchMT`: the vendored types keep their own handlers ("they cannot be

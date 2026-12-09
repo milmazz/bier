@@ -196,8 +196,8 @@ sees:
   function returning a domain named after one media type (`"image/png"`),
   asked with `Accept: */*` or with no `Accept`, used to answer its bytes as
   `application/octet-stream`; that request is now the JSON rendering. Ask for
-  the type by name, or return the `*/*` domain. A call with a `select`
-  parameter is never answered by the function's own handler: it is rendered by
+  the type by name, or return the `*/*` domain. A call with a `select` other
+  than `*` is never answered by the function's own handler: it is rendered by
   the built-in producers, whatever the function returns.
 
 ### Added
