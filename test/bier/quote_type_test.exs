@@ -35,9 +35,19 @@ defmodule Bier.QuoteTypeTest do
       assert QueryExecutor.quote_type("timestamp(3) without time zone") ==
                "timestamp(3) without time zone"
     end
+
+    test "a quoted name that holds a line break" do
+      assert QueryExecutor.quote_type("\"a\nb\"") == "\"a\nb\""
+    end
   end
 
   describe "quote_type/1 rejects everything else" do
+    test "a trailing line break" do
+      for type <- ["text\n", "numeric(4,2)\n", "\"MyType\"\n"] do
+        assert catch_throw(QueryExecutor.quote_type(type)) == {:bad_request, :bad_cast}
+      end
+    end
+
     test "malformed or empty modifiers" do
       for type <- ["numeric()", "numeric(4,)", "numeric(,2)", "numeric(4,,2)", "numeric(a)"] do
         assert catch_throw(QueryExecutor.quote_type(type)) == {:bad_request, :bad_cast}

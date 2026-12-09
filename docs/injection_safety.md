@@ -103,7 +103,7 @@ A cast whose type comes from the catalog rather than from the request is
 rendered as a `::type` suffix through `QueryExecutor.quote_type/1`:
 
 ```elixir
-~r/^(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+$/u
+~r/\A(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+\z/u
 ```
 
 A quoted name is taken whole, whatever stands between its quotes (`""` being

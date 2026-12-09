@@ -1873,7 +1873,7 @@ defmodule Bier.QueryExecutor do
   # quoted identifier cannot end before its closing quote. The check used to
   # allow the quote character and then refuse what such names contain, which
   # made every filter on a column of such a type a 400 (#180).
-  @introspected_type ~r/^(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+$/u
+  @introspected_type ~r/\A(?:"(?:[^"]|"")*"|[A-Za-z0-9_ \[\].]|\(\d+(?:,\d+)*\))+\z/u
 
   def quote_type(type) do
     if Regex.match?(@introspected_type, type) do
