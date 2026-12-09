@@ -135,4 +135,29 @@ defmodule Bier.QueryExecutorCountTest do
     refute call_sql =~ "response_headers"
     refute write_sql =~ "response_headers"
   end
+
+  test "the query a count is taken over keeps what drops a row", %{
+    projects: projects,
+    rels: rels
+  } do
+    count_sql = fn query ->
+      {:ok, plan} = Bier.QueryParser.parse_request(query)
+      {:ok, plan} = Bier.Embed.resolve_target_names(plan)
+      {:ok, sql, _params} = Bier.QueryExecutor.build_count_query(projects, plan, rels)
+      sql
+    end
+
+    assert count_sql.("select=id,clients!inner(id)") =~ "EXISTS (SELECT 1 FROM"
+
+    assert count_sql.("select=id,clients()&clients=is.null") =~
+             ~r/\(SELECT count\(\*\) FROM .+\) = 0/
+
+    assert count_sql.("select=id,clients()&clients=not.is.null") =~
+             ~r/\(SELECT count\(\*\) FROM .+\) > 0/
+
+    assert count_sql.("select=id,clients()&or=(clients.is.null,id.eq.1)") =~
+             ~r/\(SELECT count\(\*\) FROM .+\) = 0 OR /
+
+    refute count_sql.("select=id,clients(id)") =~ "EXISTS"
+  end
 end

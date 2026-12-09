@@ -366,11 +366,18 @@ defmodule Bier.QueryExecutor do
   # The window query carries `count(*) OVER()`, computed over the full filtered
   # set (window functions run before LIMIT/OFFSET) — so for a non-empty window
   # it already holds the exact total. When the window is empty (e.g. an offset
-  # past the last row), no rows survive to carry the count, so we run a dedicated
-  # `count(*)` over the unlimited filtered set to recover the real total.
-  defp resolve_count(conn, relation, plan, relations, :exact, opts, "[]", _exact) do
-    case exact_count(conn, relation, plan, relations, Keyword.get(opts, :statement_cache, false)) do
-      {:ok, total} -> {:ok, %{body: "[]", count: total}}
+  # past the last row, or `limit=0`), no rows survive to carry the count and it
+  # reads 0 whatever the body looks like (`[]`, or a GeoJSON collection with no
+  # features), so we run a dedicated `count(*)` over the unlimited filtered set
+  # to recover the real total. `:estimated` falls back to the exact count when
+  # the estimate is not used, so it needs the same total.
+  defp resolve_count(conn, relation, plan, relations, mode, opts, body, 0)
+       when mode in [:exact, :estimated] do
+    cache? = Keyword.get(opts, :statement_cache, false)
+
+    case exact_count(conn, relation, plan, relations, cache?) do
+      {:ok, total} when mode == :exact -> {:ok, %{body: body, count: total}}
+      {:ok, total} -> estimated_count(conn, relation, plan, relations, opts, body, total)
       {:error, _} = err -> err
     end
   end
@@ -387,6 +394,10 @@ defmodule Bier.QueryExecutor do
   end
 
   defp resolve_count(conn, relation, plan, relations, :estimated, opts, body, exact) do
+    estimated_count(conn, relation, plan, relations, opts, body, exact)
+  end
+
+  defp estimated_count(conn, relation, plan, relations, opts, body, exact) do
     max_rows = Keyword.get(opts, :max_rows)
 
     case planned_count(conn, relation, plan, relations) do

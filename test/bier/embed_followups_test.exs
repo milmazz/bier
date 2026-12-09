@@ -115,7 +115,9 @@ defmodule Bier.EmbedFollowupsTest do
             next_id int UNIQUE REFERENCES #{@schema}.chain(id)
           )
           """,
-          "INSERT INTO #{@schema}.chain VALUES (3, 'c', NULL), (2, 'b', 3), (1, 'a', 2)"
+          "INSERT INTO #{@schema}.chain VALUES (3, 'c', NULL), (2, 'b', 3), (1, 'a', 2)",
+          "CREATE TABLE #{@schema}.places (id int PRIMARY KEY, spot geometry(Point, 4326))",
+          "INSERT INTO #{@schema}.places VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=4326;POINT(3 4)')"
         ] do
       Postgrex.query!(db, sql, [])
     end
@@ -442,6 +444,33 @@ defmodule Bier.EmbedFollowupsTest do
         ])
 
       assert resp.status in [200, 206], "got #{resp.status}: #{resp.body}"
+    end
+
+    test "is taken for a GeoJSON page", %{base: base} do
+      geojson = [{"accept", "application/geo+json"} | @count]
+
+      assert total(get!(base, "/places", geojson)) == "2"
+
+      resp = get!(base, "/places?limit=0", geojson)
+      assert total(resp) == "2"
+      assert json(resp) == %{"type" => "FeatureCollection", "features" => []}
+    end
+
+    test "is taken when the count is estimated and the estimate is not used", %{base: base} do
+      estimated = [{"prefer", "count=estimated"}]
+
+      assert total(get!(base, "/users?limit=0", estimated)) == "3"
+      assert total(get!(base, "/users?id=gt.1&limit=0", estimated)) == "2"
+      assert total(get!(base, "/users?select=id,orders!inner(id)&limit=0", estimated)) == "2"
+    end
+
+    # `total/1` refuses a 416, so this one reads the response itself.
+    test "an offset past the end of a GeoJSON read names the real total", %{base: base} do
+      resp = get!(base, "/places?offset=5", [{"accept", "application/geo+json"} | @count])
+
+      assert resp.status == 416, "got #{resp.status}: #{resp.body}"
+      assert resp.headers["content-range"] == ["*/2"]
+      assert json(resp)["details"] == "An offset of 5 was requested, but there are only 2 rows."
     end
   end
 

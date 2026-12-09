@@ -70,6 +70,12 @@ sees:
   returns fewer embedded rows than it did, and a request giving a `limit`,
   `offset` or `order` under both names can return a different page of them:
   the alias's is used.
+- **A page with no rows of a GeoJSON read under `Prefer: count=exact`, and of
+  any read under `count=estimated`, now carries the real total in
+  `Content-Range`** (`*/N`; it was `*/0`). When that page is empty because the
+  offset is past the end, the 416's `Content-Range` and its `details` name that
+  total too ("there are only N rows"; it was 0). A client that read `*/0` as
+  "the relation is empty" sees a different number.
 - **A CORS preflight from an allowed origin is answered 200 by the CORS layer**,
   whatever its path, with no `Allow` header.
 - **A routine's `response.headers` now replace the response's own headers of
@@ -431,6 +437,8 @@ sees:
   filters apply (they were reduced to one); when its `order`, `limit` or
   `offset` is given under both names, the one given under the alias is used (it
   was whichever name sorted last).
+- **The total of an empty page** (#198). It is counted for `application/geo+json`
+  and under `Prefer: count=estimated`; it was `*/0`.
 
 ## v0.4.0 — 2026-11-30
 
