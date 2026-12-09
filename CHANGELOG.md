@@ -116,6 +116,12 @@ sees:
   `limit=0` call now runs the routine, once, where it used to return without
   running it, so a `VOLATILE` routine called that way by `POST` now does its
   writes.
+- **A call answered 416 keeps what the routine set.** A routine returning
+  `SETOF <table>` that sets `response.status`, asked with `Prefer: count=…` for
+  an offset past its rows, used to answer 416; it now answers the status it set
+  (a 202, say), with the same `PGRST103` body and `Content-Range`, as
+  PostgREST does. A client that tells the range error by the 416 has to read
+  the body's `code` for such a routine.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -207,7 +213,9 @@ sees:
   routine returned, after the request's filters and `!inner` embeds, also when
   the page is empty (`limit=0`, an offset past the last row); it counted the
   page, 0. The routine still runs once: the count is taken in the same
-  statement, not by a second one that would call it again.
+  statement, not by a second one that would call it again. A call answered 416
+  keeps the headers the routine set in `response.headers`, and its
+  `response.status` when it set one, which replaces the 416.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

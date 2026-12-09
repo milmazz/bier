@@ -207,6 +207,14 @@ defmodule Bier.Adversary.RpcTest do
             INSERT INTO #{@schema}.journal (note) VALUES (what);
             RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
           END $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.h_setof_rel() RETURNS SETOF #{@schema}.items
+          LANGUAGE plpgsql STABLE AS $$
+          BEGIN
+            PERFORM set_config('response.headers', '[{"X-One": "1"}]', true);
+            RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
+          END $$
           """
         ] do
       Postgrex.query!(db, sql, [])
@@ -701,6 +709,22 @@ defmodule Bier.Adversary.RpcTest do
       resp = get!(base, "/rpc/g_table", [{"accept", "text/csv"}])
       assert {resp.status, resp.headers["x-one"]} == {202, ["1"]}
       assert resp.body == "a,b\n1,x\n2,y"
+    end
+
+    test "reach a 416 too", %{base: base} do
+      exact = [{"prefer", "count=exact"}]
+
+      resp = error!(get!(base, "/rpc/h_setof_rel?offset=5", exact), 416, "PGRST103")
+      assert resp.headers["x-one"] == ["1"]
+
+      # `overrideStatusHeaders` runs on the 416 like on any other response: a
+      # status the routine set replaces it, and the body stays the range error.
+      resp = get!(base, "/rpc/g_setof_rel?offset=5", exact)
+
+      assert {resp.status, resp.headers["x-one"], resp.headers["cache-control"]} ==
+               {202, ["1"], ["no-store"]}
+
+      assert json(resp)["code"] == "PGRST103"
     end
 
     test "a header name is matched whatever its case", %{base: base} do
