@@ -82,4 +82,62 @@ module wal_feed_test {
         buffer.ring == Set(db.log[0].events[0]),
         buffer.inserting.length() == 1,
       })
+
+  // --- Task 3: Consumer ------------------------------------------------
+
+  // A failing CREATE_REPLICATION_SLOT is retried with no bump and no reset.
+  run slotFailureAnnouncesNothingTest =
+    init
+      .then(conConnect)
+      .then(conIdentify)
+      .then(conSlotFail)
+      .then(conSlotFail)
+      .expect(and { ghost.bumps == 0, ghost.resets == 0, buffer.generation == 0 })
+
+  // A successful slot bumps the Buffer's generation, then announces once.
+  run restartBumpsThenAnnouncesTest =
+    init
+      .then(conConnect)
+      .then(conIdentify)
+      .then(conSlotOk)
+      .expect(and { buffer.generation == 1, ghost.resets == 0 })
+      .then(conAnnounceRestart)
+      .expect(and { buffer.generation == 1, ghost.resets == 1, consumer.phase == "streaming" })
+
+  // A temporary slot starts at the current LSN: commits made while no slot
+  // streams are never delivered.
+  run commitsWhileDownAreSkippedTest =
+    init
+      .then(dbCommitOf(["A"], false))
+      .then(conConnect)
+      .then(conIdentify)
+      .then(conSlotOk)
+      .then(conAnnounceRestart)
+      .expect(and { consumer.next == 1, buffer.ring == Set() })
+      .then(conTakeTx.fail())
+
+  // An oversized transaction drops its tables' history and queues only
+  // transaction_too_large resets.
+  run oversizedTxDropsAndResetsTest =
+    init
+      .then(conConnect)
+      .then(conIdentify)
+      .then(conSlotOk)
+      .then(conAnnounceRestart)
+      .then(dbCommitOf(["A", "B"], true))
+      .then(conTakeTx)
+      .expect(and {
+        buffer.oldest.get("A") == Wrapped,
+        buffer.oldest.get("B") == Wrapped,
+        consumer.pending == [{ table: "A", msg: Reset("transaction_too_large") }, { table: "B", msg: Reset("transaction_too_large") }],
+      })
+
+  // The consumer can die between the bump and its announcement.
+  run crashBetweenBumpAndAnnounceTest =
+    init
+      .then(conConnect)
+      .then(conIdentify)
+      .then(conSlotOk)
+      .then(conCrash)
+      .expect(and { ghost.bumps == 1, ghost.resets == 0, consumer.phase == "disconnected" })
 }

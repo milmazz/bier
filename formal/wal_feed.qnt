@@ -51,19 +51,99 @@ module wal_feed {
     crashes: int,
   }
 
+  // What a subscriber's mailbox can hold: {:bier_wal_event, ...},
+  // {:bier_wal_reset, reason}, :bier_wal_feed_stopped.
+  type Msg = WalEvent(Event) | Reset(str) | FeedStopped
+  // One Events.broadcast_table/3 still to be made.
+  type Bcast = { table: str, msg: Msg }
+
+  // `phase`: "disconnected" | "identifying" | "creating_slot" | "bumped" |
+  // "streaming" | "appending" | "appended" | "broadcasting", plus
+  // "broadcasting_first" and "append_late" under MUTATION
+  // "broadcast_before_append".
+  type Consumer = {
+    phase: str,
+    epoch: int,            // from IDENTIFY_SYSTEM (handle_result/2, epoch/1)
+    next: int,             // index into db.log of the next commit to stream
+    pending: List[Bcast],  // the rest of deliver/4's broadcasts
+    txEvents: List[Event], // the entries of the append in flight
+    restarts: int,         // disconnects + crashes so far
+    slotFailures: int,     // failed CREATE_REPLICATION_SLOT attempts so far
+    gaveUp: bool,          // Bier.Wal.Supervisor gave up: never runs again
+  }
+
+  type Registration = { sub: str, table: str }
+
+  type Resume = NoResume | ResumeFrom({ cursor: Cursor, epoch: int })
+
+  // The stream half of Bier.Events, one per subscriber slot. `inc` counts
+  // the slot's streams: a new stream is a new process (table responses
+  // send `Connection: close`), so a message addressed to an older stream
+  // never reaches a newer one.
+  // `pc`: "idle" | "preamble_sent" | "registered" | "epoch_read" |
+  // "flag_checked" | "generation_read" | "traversing" | "writing_replay" |
+  // "registering" (MUTATION "replay_before_register" only) | "live" | "ended".
+  type Sub = {
+    pc: str,
+    inc: int,
+    tables: Set[str],
+    mailbox: List[Msg],
+    epoch: int,            // sub.epoch: stamped into every id: (0 = nil)
+    generation: int,       // Buffer.generation/1 as read before the plan
+    resume: Resume,        // the Last-Event-ID the stream was opened with
+    todo: List[str],       // tables the traversal has not read yet
+    gathered: Set[Event],  // what the traversal has collected so far
+    replayed: List[Event], // the sorted replay being written
+    written: int,          // how many of `replayed` have been written
+    planned: Set[Event],   // ghost: ring entries owed at the first plan (S2a)
+    replayDone: bool,
+  }
+
+  // History variables, read only by properties and tests.
+  type Ghost = {
+    bumps: int,              // Buffer.new_generation calls
+    resets: int,             // stream_restarted announcements
+    announcedThisBump: bool,
+    doubleAnnounce: bool,    // a bump announced twice (S5)
+    failedEffects: int,      // bumps/announcements made by a failed slot attempt (S5)
+    ddlDrops: int,           // relation changes (intern_relation's forget_table)
+  }
+
   // ---------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------
   var db: Db
   var buffer: Buffer
+  var consumer: Consumer
+  var registry: Set[Registration]
+  var subs: str -> Sub
+  var ghost: Ghost
 
-  type State = { db: Db, buffer: Buffer }
+  type State = {
+    db: Db,
+    buffer: Buffer,
+    consumer: Consumer,
+    registry: Set[Registration],
+    subs: str -> Sub,
+    ghost: Ghost,
+  }
 
-  val S: State = { db: db, buffer: buffer }
+  val S: State = {
+    db: db,
+    buffer: buffer,
+    consumer: consumer,
+    registry: registry,
+    subs: subs,
+    ghost: ghost,
+  }
 
   action goto(n: State): bool = all {
     db' = n.db,
     buffer' = n.buffer,
+    consumer' = n.consumer,
+    registry' = n.registry,
+    subs' = n.subs,
+    ghost' = n.ghost,
   }
 
   // ---------------------------------------------------------------------
@@ -177,9 +257,29 @@ module wal_feed {
     oldest: freshOldest(TABLES), inserting: List(), crashes: 0,
   }
 
+  pure val INIT_CONSUMER: Consumer = {
+    phase: "disconnected", epoch: 0, next: 0, pending: List(), txEvents: List(),
+    restarts: 0, slotFailures: 0, gaveUp: false,
+  }
+
+  pure val IDLE_SUB: Sub = {
+    pc: "idle", inc: 0, tables: Set(), mailbox: List(), epoch: 0, generation: 0,
+    resume: NoResume, todo: List(), gathered: Set(), replayed: List(), written: 0,
+    planned: Set(), replayDone: false,
+  }
+
+  pure val INIT_GHOST: Ghost = {
+    bumps: 0, resets: 0, announcedThisBump: false, doubleAnnounce: false,
+    failedEffects: 0, ddlDrops: 0,
+  }
+
   action init = all {
     db' = { log: List(), epoch: initialEpoch, lsn: 1 },
     buffer' = INIT_BUFFER,
+    consumer' = INIT_CONSUMER,
+    registry' = Set(),
+    subs' = SUBS.mapBy(_s => IDLE_SUB),
+    ghost' = INIT_GHOST,
   }
 
   // ---------------------------------------------------------------------
@@ -212,8 +312,11 @@ module wal_feed {
 
   // A failover to a standby, or a cutover to another cluster: a new epoch,
   // and LSNs may go back (a standby that was behind reissues positions).
+  // Only between replication connections: the consumer's connection is to
+  // the old server and does not survive it.
   action dbFailoverOf(epoch: int, lsnBack: bool): bool = all {
     epoch > db.epoch,
+    consumer.phase == "disconnected",
     goto({ ...S, db: { ...db, epoch: epoch, lsn: if (lsnBack and db.lsn > 1) db.lsn - 1 else db.lsn } }),
   }
 
@@ -224,10 +327,29 @@ module wal_feed {
   }
 
   // ---------------------------------------------------------------------
+  // Registry (Bier.Events.Registry) sends
+  // ---------------------------------------------------------------------
+
+  pure def pushMsg(st: State, s: str, m: Msg): State =
+    { ...st, subs: st.subs.set(s, { ...st.subs.get(s), mailbox: st.subs.get(s).mailbox.append(m) }) }
+
+  // Events.broadcast_table/3: one lookup and the sends that follow it, as
+  // one step. A new stream is a new process, so a send that looked up an
+  // entry just before it was unregistered can only land in a mailbox that
+  // is already being discarded; merging the two loses no behaviour.
+  pure def sendToTable(st: State, t: str, m: Msg): State =
+    st.subs.keys().fold(st, (acc, s) => if (st.registry.contains({ sub: s, table: t })) pushMsg(acc, s, m) else acc)
+
+  // Events.table_subscribers/1 followed by a send to each.
+  pure def sendToAllTableSubs(st: State, m: Msg): State =
+    st.subs.keys().fold(st, (acc, s) => if (st.registry.exists(r => r.sub == s)) pushMsg(acc, s, m) else acc)
+
+  // ---------------------------------------------------------------------
   // Buffer actions
   // ---------------------------------------------------------------------
 
-  // Bier.Wal.Buffer.new_generation/2 (served by handle_call)
+  // Bier.Wal.Buffer.new_generation/2 (served by handle_call). Called by the
+  // consumer (conSlotOk); a standalone action only for scenario tests.
   action bufNewGeneration(epoch: int): bool = all {
     bufferServes(buffer),
     goto({ ...S, buffer: newGeneration(buffer, epoch) }),
@@ -240,15 +362,22 @@ module wal_feed {
     if (REPAIRS.contains("atomic_append")) insertAll(b, events)
     else { ...b, inserting: events }
 
+  // Called by the consumer (conTakeTx); a standalone action only for tests.
   action bufAppendStart(events: List[Event]): bool = all {
     bufferServes(buffer),
     events.length() > 0,
     goto({ ...S, buffer: appendStartP(buffer, events) }),
   }
 
+  // The last insert is handle_call's reply: the consumer's append/2 returns.
+  pure def appendRepliedP(st: State): State =
+    if (st.buffer.inserting.length() == 0 and st.consumer.phase == "appending")
+      { ...st, consumer: { ...st.consumer, phase: "appended" } }
+    else st
+
   // One :ets.insert (plus its evict/2) inside handle_call({:append, ...}).
   pure def insertNextP(st: State): State =
-    { ...st, buffer: { ...insertOne(st.buffer, st.buffer.inserting.head()), inserting: st.buffer.inserting.tail() } }
+    appendRepliedP({ ...st, buffer: { ...insertOne(st.buffer, st.buffer.inserting.head()), inserting: st.buffer.inserting.tail() } })
 
   action bufInsertNext = all {
     buffer.alive,
@@ -256,13 +385,27 @@ module wal_feed {
     goto(insertNextP(S)),
   }
 
-  // Bier.Wal.Buffer.drop/2
+  // The same insert when the entry's relation changed (a DDL):
+  // intern_relation/3 forgets the table's history first (forget_table/2).
+  // At most once per behaviour.
+  action bufRelationChange = all {
+    buffer.alive,
+    bufferBusy(buffer),
+    ghost.ddlDrops < 1,
+    val st1 = { ...S, buffer: forget(buffer, Set(buffer.inserting.head().table)), ghost: { ...ghost, ddlDrops: ghost.ddlDrops + 1 } }
+    goto(insertNextP(st1)),
+  }
+
+  // Bier.Wal.Buffer.drop/2. Called by the consumer (conTakeTx on an
+  // oversized transaction); a standalone action only for tests.
   action bufDrop(tables: Set[str]): bool = all {
     bufferServes(buffer),
     goto({ ...S, buffer: forget(buffer, tables) }),
   }
 
-  // The Buffer process dies; its ETS tables go with it.
+  // The Buffer process dies; its ETS tables go with it. The consumer is
+  // not dead yet: until the supervisor gets to it (bufRestart) a call it
+  // makes exits, which it catches (conAppendFailed).
   pure def bufCrashP(st: State): State =
     { ...st, buffer: { ...st.buffer, alive: false, ring: Set(), inserting: List(), crashes: st.buffer.crashes + 1 } }
 
@@ -272,35 +415,232 @@ module wal_feed {
     goto(bufCrashP(S)),
   }
 
-  // Bier.Wal.Supervisor restarts the Buffer (Buffer.init/1: generation 0,
-  // epoch nil, floor :unanchored).
+  // Bier.Wal.Supervisor (:rest_for_one) terminates the Consumer and
+  // restarts both: Buffer.init/1 (generation 0, epoch nil, floor
+  // :unanchored), then a fresh Consumer, which starts disconnected.
   pure def bufRestartP(st: State): State =
-    { ...st, buffer: { ...INIT_BUFFER, crashes: st.buffer.crashes } }
+    { ...st,
+      buffer: { ...INIT_BUFFER, crashes: st.buffer.crashes },
+      consumer: { ...INIT_CONSUMER, restarts: st.consumer.restarts, slotFailures: st.consumer.slotFailures } }
 
   action bufRestart = all {
     not(buffer.alive),
+    not(consumer.gaveUp),
     goto(bufRestartP(S)),
+  }
+
+  // ---------------------------------------------------------------------
+  // Consumer (Bier.Wal.Consumer)
+  // ---------------------------------------------------------------------
+
+  pure def tablesOf(events: List[Event]): List[str] =
+    events.foldl(List(), (l, e) => if (l.select(t => t == e.table).length() > 0) l else l.append(e.table))
+
+  pure def liveBroadcasts(events: List[Event]): List[Bcast] =
+    events.foldl(List(), (l, e) => l.append({ table: e.table, msg: WalEvent(e) }))
+
+  pure def resetBroadcasts(events: List[Event], reason: str): List[Bcast] =
+    tablesOf(events).foldl(List(), (l, t) => l.append({ table: t, msg: Reset(reason) }))
+
+  // Buffer.new_generation(name, state.epoch), from handle_result/2.
+  pure def bumpP(st: State): State =
+    { ...st,
+      buffer: newGeneration(st.buffer, st.consumer.epoch),
+      ghost: { ...st.ghost, bumps: st.ghost.bumps + 1, announcedThisBump: false } }
+
+  // for pid <- Events.table_subscribers(name), do: send(pid, {:bier_wal_reset, "stream_restarted"})
+  pure def announceP(st: State): State = {
+    val st1 = sendToAllTableSubs(st, Reset("stream_restarted"))
+    { ...st1,
+      ghost: { ...st1.ghost,
+               resets: st1.ghost.resets + 1,
+               doubleAnnounce: st1.ghost.doubleAnnounce or st1.ghost.announcedThisBump,
+               announcedThisBump: true } }
+  }
+
+  pure def withPhase(st: State, phase: str): State = { ...st, consumer: { ...st.consumer, phase: phase } }
+
+  // Postgrex.ReplicationConnection (auto_reconnect, sync_connect: false)
+  // connects; handle_connect/1 sends IDENTIFY_SYSTEM.
+  action conConnect = all {
+    consumer.phase == "disconnected",
+    not(consumer.gaveUp),
+    goto(withPhase(S, "identifying")),
+  }
+
+  // handle_result/2 for IDENTIFY_SYSTEM -> identified/1 -> create_slot/1.
+  // (The stream backoff only delays this step.)
+  action conIdentify = all {
+    consumer.phase == "identifying",
+    goto({ ...S, consumer: { ...consumer, phase: "creating_slot", epoch: db.epoch } }),
+  }
+
+  // handle_result(%Postgrex.Error{}, ...): retry on a backoff, no bump, no
+  // broadcast. Under MUTATION "reset_per_attempt", bump and announce anyway.
+  pure def slotFailP(st: State): State = {
+    val st1 = { ...st, consumer: { ...st.consumer, slotFailures: st.consumer.slotFailures + 1 } }
+    if (MUTATION == "reset_per_attempt") {
+      val st2 = announceP(bumpP(st1))
+      { ...st2, ghost: { ...st2.ghost, failedEffects: st2.ghost.failedEffects + 1 } }
+    } else st1
+  }
+
+  action conSlotFail = all {
+    consumer.phase == "creating_slot",
+    consumer.slotFailures < MAX_RESTARTS,
+    MUTATION == "reset_per_attempt" implies bufferServes(buffer),
+    goto(slotFailP(S)),
+  }
+
+  // handle_result(results, ...) for CREATE_REPLICATION_SLOT: the slot exists
+  // (and starts at the current LSN: `next`), then Buffer.new_generation/2.
+  // Under MUTATION "reset_before_bump" the announcement comes first.
+  pure def slotOkP(st: State): State = {
+    val st1 = { ...st, consumer: { ...st.consumer, phase: "bumped", next: st.db.log.length() } }
+    if (MUTATION == "reset_before_bump") announceP(st1) else bumpP(st1)
+  }
+
+  action conSlotOk = all {
+    consumer.phase == "creating_slot",
+    MUTATION != "reset_before_bump" implies bufferServes(buffer),
+    goto(slotOkP(S)),
+  }
+
+  // The rest of the same handle_result/2: the stream_restarted sends, then
+  // START_REPLICATION.
+  pure def announceRestartP(st: State): State = {
+    val st1 = withPhase(st, "streaming")
+    if (MUTATION == "reset_before_bump") bumpP(st1) else announceP(st1)
+  }
+
+  action conAnnounceRestart = all {
+    consumer.phase == "bumped",
+    MUTATION == "reset_before_bump" implies bufferServes(buffer),
+    goto(announceRestartP(S)),
+  }
+
+  // handle_event(%{kind: :commit}, ...) -> deliver/4 for the next commit.
+  pure def takeTxP(st: State): State = {
+    val tx = st.db.log[st.consumer.next]
+    val c1 = { ...st.consumer, next: st.consumer.next + 1, txEvents: tx.events }
+    if (tx.oversized) {
+      // deliver/4's overflow clause: forget/2 (Buffer.drop/2, its exit
+      // caught), then transaction_too_large to the tables' subscribers.
+      val tables = tablesOf(tx.events).foldl(Set(), (s, t) => s.union(Set(t)))
+      { ...st,
+        buffer: if (st.buffer.alive) forget(st.buffer, tables) else st.buffer,
+        consumer: { ...c1, phase: "broadcasting", pending: resetBroadcasts(tx.events, "transaction_too_large"), txEvents: List() } }
+    } else if (MUTATION == "broadcast_before_append") {
+      { ...st, consumer: { ...c1, phase: "broadcasting_first", pending: liveBroadcasts(tx.events) } }
+    } else {
+      // retain/2 (Buffer.append/2, its exit caught), then the broadcasts.
+      val atomicOk = st.buffer.alive and REPAIRS.contains("atomic_append")
+      { ...st,
+        buffer: if (st.buffer.alive) appendStartP(st.buffer, tx.events) else st.buffer,
+        consumer: { ...c1, phase: if (atomicOk) "appended" else "appending", pending: liveBroadcasts(tx.events) } }
+    }
+  }
+
+  action conTakeTx = all {
+    consumer.phase == "streaming",
+    consumer.next < db.log.length(),
+    not(bufferBusy(buffer)),
+    goto(takeTxP(S)),
+  }
+
+  // Buffer.append/2 returned :ok.
+  action conAppendDone = all {
+    consumer.phase == "appended",
+    goto(withPhase(S, if (consumer.pending.length() > 0) "broadcasting" else "streaming")),
+  }
+
+  // retain/2's catch: the Buffer died under the call. history_evicted for
+  // the transaction's tables, then the live broadcasts as usual.
+  action conAppendFailed = all {
+    consumer.phase == "appending",
+    not(buffer.alive),
+    val p = resetBroadcasts(consumer.txEvents, "history_evicted").concat(consumer.pending)
+    goto({ ...S, consumer: { ...consumer, phase: "broadcasting", pending: p } }),
+  }
+
+  // One Events.broadcast_table/3 of deliver/4.
+  pure def broadcastNextP(st: State): State = {
+    val b = st.consumer.pending.head()
+    val st1 = sendToTable(st, b.table, b.msg)
+    val rest = st.consumer.pending.tail()
+    val phase =
+      if (rest.length() > 0) st.consumer.phase
+      else if (st.consumer.phase == "broadcasting_first") "append_late"
+      else "streaming"
+    { ...st1, consumer: { ...st1.consumer, pending: rest, phase: phase } }
+  }
+
+  action conBroadcastNext = all {
+    Set("broadcasting", "broadcasting_first").contains(consumer.phase),
+    consumer.pending.length() > 0,
+    goto(broadcastNextP(S)),
+  }
+
+  // MUTATION "broadcast_before_append" only: the append after the broadcasts.
+  action conAppendLate = all {
+    consumer.phase == "append_late",
+    not(bufferBusy(buffer)),
+    val atomicOk = buffer.alive and REPAIRS.contains("atomic_append")
+    goto({ ...S,
+           buffer: if (buffer.alive) appendStartP(buffer, consumer.txEvents) else buffer,
+           consumer: { ...consumer, phase: if (atomicOk) "appended" else "appending" } }),
+  }
+
+  pure def consumerDownP(st: State): State =
+    { ...st, consumer: { ...st.consumer, phase: "disconnected", pending: List(), txEvents: List(), restarts: st.consumer.restarts + 1 } }
+
+  // handle_disconnect/1: the connection is lost (or CopyDone). Only between
+  // callbacks: a bump and its announcement, and an append and its
+  // broadcasts, each run inside one callback.
+  action conDisconnect = all {
+    Set("identifying", "creating_slot", "streaming").contains(consumer.phase),
+    consumer.restarts < MAX_RESTARTS,
+    goto(consumerDownP(S)),
+  }
+
+  // The consumer process dies at any point and is restarted alone
+  // (:rest_for_one: the Buffer survives it).
+  action conCrash = all {
+    consumer.phase != "disconnected",
+    consumer.restarts < MAX_RESTARTS,
+    goto(consumerDownP(S)),
   }
 
   // ---------------------------------------------------------------------
   // Step
   // ---------------------------------------------------------------------
+  action consumerStep = any {
+    conConnect,
+    conIdentify,
+    conSlotFail,
+    conSlotOk,
+    conAnnounceRestart,
+    conTakeTx,
+    conAppendDone,
+    conAppendFailed,
+    conBroadcastNext,
+    conAppendLate,
+    conDisconnect,
+    conCrash,
+  }
+
+  action bufferStep = any {
+    bufInsertNext,
+    bufRelationChange,
+    bufCrash,
+    bufRestart,
+  }
+
   action step = any {
     dbCommit,
     dbFailover,
-    bufNewGeneration(db.epoch),
-    // Scaffolding until the Consumer exists: append the latest commit, as
-    // long as it is past everything retained (as within one generation).
-    all {
-      db.log.length() > 0,
-      buffer.ring.forall(e => cursorLt(e.cursor, db.log[db.log.length() - 1].events[0].cursor)),
-      bufAppendStart(db.log[db.log.length() - 1].events),
-    },
-    bufInsertNext,
-    nondet tables = TABLES.powerset().exclude(Set(Set())).oneOf()
-    bufDrop(tables),
-    bufCrash,
-    bufRestart,
+    bufferStep,
+    consumerStep,
   }
 
   // ---------------------------------------------------------------------
@@ -320,6 +660,15 @@ module wal_feed {
         | At(c) => es.size() > 0 and minEvent(es).cursor == c
       }
     })
+
+  // S5: a failed slot attempt neither bumps nor announces, and each bump is
+  // announced at most once (a consumer that dies between the two leaves a
+  // bump nobody announced; the next restart's announcement covers it).
+  val s5_resetsFollowRestarts: bool = and {
+    not(ghost.doubleAnnounce),
+    ghost.failedEffects == 0,
+    ghost.resets <= ghost.bumps,
+  }
 }
 
 module wal_feed_tiny {
