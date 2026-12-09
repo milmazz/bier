@@ -39,6 +39,13 @@ defmodule Bier.IntrospectionTest do
     assert Enum.all?(varied.args, &Map.has_key?(&1, :has_default?))
   end
 
+  test "functions/2 keeps a single composite argument only when it is named", %{conn: conn} do
+    refute Map.has_key?(Bier.Introspection.functions(conn, ["test"]), {"test", "always_true"})
+
+    assert [%{args: [%{name: "r"}]}] =
+             Bier.Introspection.functions(conn, ["operators"])[{"operators", "always_true"}]
+  end
+
   test "schema_comment/2 returns the test schema COMMENT", %{conn: conn} do
     assert Bier.Introspection.schema_comment(conn, "test") =~ "My API title"
     assert Bier.Introspection.schema_comment(conn, "nonexistent_schema_xyz") == nil

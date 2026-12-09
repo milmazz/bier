@@ -194,7 +194,12 @@ defmodule Bier.Adversary.RpcTest do
 
           # ---- calls follow-ups (#191, #193, #196) ----
           "CREATE FUNCTION #{@schema}.ov_empty() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'none' $$",
-          "CREATE FUNCTION #{@schema}.ov_empty(json) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'body:' || $1::text $$"
+          "CREATE FUNCTION #{@schema}.ov_empty(json) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'body:' || $1::text $$",
+          "CREATE FUNCTION #{@schema}.bag_n(#{@schema}.bag) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT ($1).n $$",
+          "CREATE FUNCTION #{@schema}.label(i #{@schema}.items) RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'item ' || (i).name $$",
+          "CREATE FUNCTION #{@schema}.label(prefix text, n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT prefix || n $$",
+          "CREATE FUNCTION #{@schema}.score(r #{@schema}.items) RETURNS int LANGUAGE sql STABLE AS $$ SELECT (r).id * 10 $$",
+          "CREATE FUNCTION #{@schema}.score(r int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT r $$"
         ] do
       Postgrex.query!(db, sql, [])
     end
@@ -295,7 +300,6 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "bag_desc2", %{b: %{tags: [], n: nil}, sep: ":"})) == nil
     end
 
-    @tag skip: "milmazz/bier#191"
     test "a routine whose only parameter is a named composite can be called", %{base: base} do
       # A routine whose ONE parameter is a named composite is callable: the
       # routines query (`SchemaCache.hs`, `funcsSqlQuery`) drops a routine only
@@ -361,6 +365,34 @@ defmodule Bier.Adversary.RpcTest do
         )
 
       assert ok!(resp) == [%{"id" => 2}, %{"id" => 3}]
+    end
+  end
+
+  describe "a routine whose only parameter is a composite" do
+    test "is listed and callable when the parameter is named, and neither when it is not",
+         %{base: base} do
+      # `funcsSqlQuery`, `callable`: one unnamed argument must be bytea, json,
+      # jsonb, text or xml.
+      paths = json(get!(base, "/"))["paths"]
+
+      assert Map.has_key?(paths, "/rpc/bag_desc")
+      refute Map.has_key?(paths, "/rpc/bag_n")
+      error!(call!(base, "bag_n", %{}), 404, "PGRST202")
+    end
+
+    test "a computed field is a routine too, beside a routine of the same name", %{base: base} do
+      assert ok!(get!(base, "/items?select=id,label&id=eq.1")) ==
+               [%{"id" => 1, "label" => "item one"}]
+
+      assert ok!(call!(base, "label", %{i: %{id: 1, name: "one"}})) == "item one"
+      assert ok!(call!(base, "label", %{prefix: "p", n: 1})) == "p1"
+    end
+
+    test "sharing its argument name with another overload is ambiguous", %{base: base} do
+      # `matchesParams` compares names, not types.
+      error!(call!(base, "score", %{r: 5}), 300, "PGRST203")
+
+      assert ok!(get!(base, "/items?select=id,score&id=eq.2")) == [%{"id" => 2, "score" => 20}]
     end
   end
 

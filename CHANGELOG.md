@@ -98,6 +98,13 @@ sees:
   write, so `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400
   `PGRST115` (where PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400
   `PGRST115` too, because the statement then writes no row.
+- **Functions whose only argument is a named composite now appear under
+  `/rpc` and in the OpenAPI document**, and a call naming an argument that
+  such a function shares with a same-named routine (`score(r items)` beside
+  `score(r int)`, called with `{"r": 5}`) is a 300 `PGRST203`, where it used
+  to call the routine. A routine whose arguments are all unnamed and that
+  does not take the whole body (`f(int, int)`), which could never be called,
+  is gone from the document.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -178,6 +185,10 @@ sees:
   PostgreSQL's `42883`), and the OpenAPI document marks it `required`.
   With a whole-body overload beside named ones (`f(json)`, `f(a int)`), a
   body whose keys fit no named overload is passed to `f(json)`; it was a 404.
+  A function whose only argument is a named composite (`norm(p point3d)`, a
+  computed field written `full_name(p people)`) is callable at `/rpc/<name>`
+  and listed in the OpenAPI document; a routine none of whose arguments is
+  named is in neither unless it takes the whole body (PostgREST's `callable`).
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

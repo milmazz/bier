@@ -91,6 +91,10 @@ create function api.abv_pct(api.beers) returns text
 curl "http://localhost:4040/beers?select=name,abv_pct"
 ```
 
+Written with a named parameter (`abv_pct(b api.beers)`), the function is also a
+routine, callable at `/rpc/abv_pct`; written with an unnamed one, as above, it
+is only a computed column.
+
 ### Aggregates
 
 `select=count()` returns the row count under the key `"count"`; `select=<col>.<fn>()`
