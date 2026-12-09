@@ -175,6 +175,7 @@ defmodule Bier.MixProject do
       {:nimble_parsec, "~> 1.4", only: [:dev, :test], runtime: false},
       {:plug, "~> 1.19"},
       {:postgrex, "~> 0.20"},
+      {:stream_data, "~> 1.1", only: [:dev, :test]},
       {:telemetry, "~> 1.0"},
       {:req, "~> 0.5", only: :test},
       {:yaml_elixir, "~> 2.11", only: :test}
