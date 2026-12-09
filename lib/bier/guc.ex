@@ -7,8 +7,9 @@ defmodule Bier.Guc do
       response header. The same name may appear twice (e.g. two `Set-Cookie`),
       so headers are emitted in order and never folded. A malformed value
       (anything but an array of single-key string-valued objects) is `PGRST111`.
-    * `response.status` — overrides the HTTP status. A non-integer / out-of-range
-      value is `PGRST112`.
+    * `response.status` — overrides the HTTP status, read as its leading decimal
+      digits (`'202 Accepted'` is 202; a sign or a leading space is not a
+      digit). A value with no leading digits, or out of range, is `PGRST112`.
 
   The GUCs are transaction-local (`set_config(..., true)` / `SET LOCAL`), so
   `read/1` must run on the SAME Postgrex transaction connection that executed the
@@ -129,13 +130,16 @@ defmodule Bier.Guc do
   defp parse_status(nil), do: {:ok, nil}
   defp parse_status(""), do: {:ok, nil}
 
+  # PostgREST's `decodeGucStatus` is `decimal` from `Data.Text.Read`: the
+  # leading run of unsigned ASCII digits, the rest dropped. A sign or a leading
+  # space is not a digit, so `"+202"` and `" 202"` have no leading decimal.
   defp parse_status(raw) do
-    case Integer.parse(raw) do
-      {code, ""} when code >= 100 and code <= 599 ->
-        if sendable_status?(code), do: {:ok, code}, else: {:error, :bad_response_status_guc}
-
-      _ ->
-        {:error, :bad_response_status_guc}
+    with [digits] <- Regex.run(~r/\A[0-9]+/, raw),
+         code when code >= 100 and code <= 599 <- String.to_integer(digits),
+         true <- sendable_status?(code) do
+      {:ok, code}
+    else
+      _ -> {:error, :bad_response_status_guc}
     end
   end
 

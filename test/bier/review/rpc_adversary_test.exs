@@ -716,12 +716,18 @@ defmodule Bier.Adversary.RpcTest do
       assert resp.headers["x-multi"] == ["a", "b"]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "the status is the leading decimal of the setting", %{base: base} do
       # `decodeGucStatus`: `fmap (Just . toEnum . fst) . decimal` — `decimal`
       # reads the leading digits and the rest is dropped (`fst`).
       assert call!(base, "set_status", %{s: "201"}).status == 201
       assert call!(base, "set_status", %{s: "202 Accepted"}).status == 202
+    end
+
+    test "a sign or a leading space is not a decimal", %{base: base} do
+      # `Data.Text.Read.decimal` reads unsigned digits and nothing before them.
+      for s <- ["+202", "-202", " 202"] do
+        error!(call!(base, "set_status", %{s: s}), 500, "PGRST112")
+      end
     end
 
     test "a status that is not a number is a PGRST112, with an envelope", %{base: base} do

@@ -105,6 +105,9 @@ sees:
   to call the routine. A routine whose arguments are all unnamed and that
   does not take the whole body (`f(int, int)`), which could never be called,
   is gone from the document.
+- **A `response.status` written with a plus sign (`'+202'`) is a 500
+  `PGRST112`**, as in PostgREST, whether a routine sets it or a trigger does
+  on a write. It used to be taken as that status; write the digits alone.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -189,6 +192,9 @@ sees:
   computed field written `full_name(p people)`) is callable at `/rpc/<name>`
   and listed in the OpenAPI document; a routine none of whose arguments is
   named is in neither unless it takes the whole body (PostgREST's `callable`).
+  `response.status` is read as its leading digits, for a call and for a write,
+  so `'202 Accepted'` is 202 (it was a 500 `PGRST112`), and a signed value is
+  refused (`'+202'` was 202).
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

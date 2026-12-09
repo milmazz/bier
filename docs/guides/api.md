@@ -988,7 +988,9 @@ rows, a custom media handler — and to a write, where a trigger sets them. A
 header set this way replaces the response's own of the same name,
 `Content-Type` included: a function returning the `*/*` domain serves HTML by
 setting `Content-Type: text/html`, and is `application/octet-stream` when it
-sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
+sets nothing. They are not read on a plain relation `GET`. `response.status` is read as its
+leading digits, for a call and for a write, so `'202 Accepted'` is 202; a
+signed value (`'+202'`) is refused. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token
 Expired"}`. Otherwise a `response.status` naming it fails the request with a
