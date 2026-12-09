@@ -40,9 +40,6 @@ sees:
   recognize the new form and starts such a client at the live head with no
   reset: finish upgrading every node before clients holding new cursors can
   reach an old one.
-- **A header value in a `PGRST` raise must be a JSON string**, as in
-  PostgREST. `{"headers": {"X-Count": 1}}` used to send `X-Count: 1` and is
-  now a 500 `PGRST121`.
 - **The events endpoint switches to the token's role whenever auth is
   configured.** A token naming a role the connecting role cannot assume is a
   403 `42501`, one naming a role that does not exist a 401 `22023` (it was a
@@ -109,14 +106,40 @@ sees:
   (`f(int, int)`), other than one taking the whole body, is gone from `/rpc`
   and from the document. It could be called only when every argument had a default, with
   no arguments; name an argument to keep it.
-- **A `response.status` written with a plus sign (`'+202'`) is a 500
-  `PGRST112`**, as in PostgREST, whether a routine sets it or a trigger does
-  on a write. It used to be taken as that status; write the digits alone.
-- **`Prefer: count=exact` on a call returning `SETOF <table>` names the real
-  total when the page is empty.** `limit=0` used to answer 200 with a total of
-  0 (`Content-Range: */0`), and an offset at or past the total a 416 saying
-  "there are only 0 rows", also with `*/0`; both now carry the real total. An
-  offset equal to the total is still a 416: only its total changes. A counted
+- **A computed column written with a named parameter is now a routine anyone
+  who may execute it can call with a row of their own.** `secret(u users)`
+  answers `POST /rpc/secret` with `{"u": {"id": 42}}`: a row the client wrote,
+  not one a read of `users` returned and row-level security let through. A
+  `SECURITY DEFINER` computed column, or one that trusts its row to be one the
+  caller may read, then answers for any row; functions are executable by
+  `PUBLIC` unless that is revoked. PostgREST does the same. To keep such a
+  function a computed column only, drop its parameter's name
+  (`secret(users)`); revoking `EXECUTE` takes the column away too.
+- **A `VARIADIC` parameter with no default is required.** A call that leaves it
+  out is a 404 `PGRST202`, where it was PostgreSQL's `42883`, and the OpenAPI
+  document now marks the parameter `required`, which a client generated from
+  the document sees.
+- **A body whose keys fit no named overload is passed to the whole-body
+  overload.** With `f(json)` beside `f(a int)`, a body such as `{"b": 1}` calls
+  `f(json)`; it was a 404.
+- **`response.status` is read as its leading digits**, as in PostgREST,
+  whether a routine sets it or a trigger does on a write. `'202 Accepted'` is
+  202, where it was a 500 `PGRST112`, and a value written with a plus sign
+  (`'+202'`) is a 500 `PGRST112`, where it was taken as that status; write the
+  digits alone.
+- **The headers of a `PGRST` raise are checked as PostgREST checks them.** A
+  header value must be a JSON string: `{"headers": {"X-Count": 1}}` used to
+  send `X-Count: 1` and is now a 500 `PGRST121`. A header that cannot be sent
+  (a space or colon in its name, a line break or NUL in its value) is a 500
+  `PGRST121` too; it was a bare 500.
+- **`Prefer: count=exact` or `count=estimated` on a call returning
+  `SETOF <table>` names the real total when the page is empty.** `limit=0` used
+  to answer 200 with a total of 0 (`Content-Range: */0`), and an offset at or
+  past the total a 416 saying "there are only 0 rows", also with `*/0`; both
+  now carry the real total. An offset equal to the total is still a 416: only
+  its total changes. An offset short of the total with `limit=0`
+  (`?offset=1&limit=0` over three rows) was such a 416 too, and is now a 200
+  with `*/3`. A counted
   `limit=0` call now runs the routine, once, where it used to return without
   running it, so a `VOLATILE` routine called that way by `POST` now does its
   writes.
@@ -230,8 +253,9 @@ sees:
   `response.status` is read as its leading digits, for a call and for a write,
   so `'202 Accepted'` is 202 (it was a 500 `PGRST112`), and a signed value is
   refused (`'+202'` was 202).
-  `Prefer: count=exact` on a call returning `SETOF <table>` counts what the
-  routine returned, after the request's filters and `!inner` embeds, also when
+  `Prefer: count=exact` (or `estimated`) on a call returning `SETOF <table>`
+  counts what the routine returned, after the request's filters and `!inner`
+  embeds, also when
   the page is empty (`limit=0`, an offset past the last row); it counted the
   page, 0. The routine still runs once: the count is taken in the same
   statement, not by a second one that would call it again. A call answered 416

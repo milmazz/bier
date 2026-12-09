@@ -92,8 +92,10 @@ curl "http://localhost:4040/beers?select=name,abv_pct"
 ```
 
 Written with a named parameter (`abv_pct(b api.beers)`), the function is also a
-routine, callable at `/rpc/abv_pct`; written with an unnamed one, as above, it
-is only a computed column.
+routine, callable at `/rpc/abv_pct` with any row the client sends
+(`{"b": {"abv": 5}}`), not only rows a read returned; written with an unnamed
+one, as above, it is only a computed column. Leave the parameter unnamed for a
+function that should answer only for rows the caller may read.
 
 ### Aggregates
 
