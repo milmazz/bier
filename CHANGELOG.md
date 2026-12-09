@@ -158,6 +158,11 @@ sees:
 - `Accept-Profile: multi` or `headers` is a 406 `PGRST106` unless
   `db_profile_default` is set.
 
+### Changed
+
+- CI runs the suite on PostgreSQL 17, 18 and 19; it no longer runs it on
+  15 or 16.
+
 ### Added
 
 - `router: [scheme: :https, keyfile: …, certfile: …]` serves the API, and the
