@@ -121,14 +121,24 @@ defmodule Bier.QueryParserPropertyTest do
 
   # A key that reaches the logic-tree and embed code: a logic key, at the top
   # level or scoped to a relation, or an embed-scoped `order`/`limit`/`offset`.
-  # Logic keys get a `(…)` value, the others noise.
+  # Each gets a well-formed value half the time and noise (`(…)`-shaped for
+  # the logic keys) otherwise; with noise alone, under one request in fifty
+  # parsed and the code past the first error was hardly reached.
   defp logic_or_embed_pair do
+    logic = one_of([logic_value(), good_logic()])
+
+    embed_value = %{
+      "order" => one_of([noise(), kw_ident(), map(kw_ident(), &(&1 <> ".desc"))]),
+      "limit" => one_of([noise(), map(integer(-2..100), &Integer.to_string/1)]),
+      "offset" => one_of([noise(), map(integer(-2..100), &Integer.to_string/1)])
+    }
+
     gen all rel <- one_of([constant("t"), ident()]),
             {key, value_gen} <-
               one_of([
-                map(member_of(@logic_keys), &{&1, logic_value()}),
-                map(member_of(@logic_keys), &{rel <> "." <> &1, logic_value()}),
-                map(member_of(@embed_keys), &{rel <> "." <> &1, noise()})
+                map(member_of(@logic_keys), &{&1, logic}),
+                map(member_of(@logic_keys), &{rel <> "." <> &1, logic}),
+                map(member_of(@embed_keys), &{rel <> "." <> &1, embed_value[&1]})
               ]),
             value <- value_gen do
       {key, value}
@@ -219,6 +229,66 @@ defmodule Bier.QueryParserPropertyTest do
     end
   end
 
+  # ---- P3: the splitters respect nesting and quotes ------------------------
+  #
+  # Segments that hold no top-level separator, joined with it, split back into
+  # exactly those segments. The two splitters read quoting differently:
+  # `split_top_commas/1` toggles on every `"`, `split_key/1` honours a
+  # backslash escape inside quotes, so each generator stays inside the dialect
+  # of the function it feeds. Left out on purpose: an unmatched `)` (it takes
+  # the depth below zero, so no later comma splits) and an escaped quote before
+  # a comma, which `split_top_commas/1` splits inside (see "Leads to check
+  # against PostgREST" in the PR that added this file).
+
+  # Quoted text holding the separator, with no `"` or `\` inside.
+  defp quoted_with(sep) do
+    [sep, "a", "b_1", " ", "(", ")", "{", "}", "[", "]", ",", ".", "é"]
+    |> member_of()
+    |> list_of(max_length: 8)
+    |> map(&("\"" <> Enum.join(&1) <> "\""))
+  end
+
+  # A `split_top_commas/1` segment: a name, a quoted value holding a comma, or
+  # a name followed by a balanced `(…)`, `{…}` or `[…]` group whose members
+  # are segments one level shallower.
+  defp comma_segment(0), do: one_of([kw_ident(), quoted_with(",")])
+
+  defp comma_segment(depth) do
+    group =
+      gen all name <- one_of([kw_ident(), map(kw_ident(), &(&1 <> "->"))]),
+              {open, close} <- member_of([{"(", ")"}, {"{", "}"}, {"[", "]"}]),
+              members <- list_of(comma_segment(depth - 1), min_length: 1, max_length: 3) do
+        name <> open <> Enum.join(members, ",") <> close
+      end
+
+    one_of([comma_segment(0), group])
+  end
+
+  property "P3 split_top_commas splits only on top-level, unquoted commas" do
+    check all segments <- list_of(comma_segment(2), min_length: 1, max_length: 5),
+              max_runs: 300 do
+      assert segments |> Enum.join(",") |> P.split_top_commas() == segments
+    end
+  end
+
+  # A `split_key/1` segment: a name, or a quoted name holding dots and maybe a
+  # backslash-escaped quote.
+  defp dot_segment do
+    quoted =
+      [".", "a", "b_1", " ", ",", "\\\"", "\\\\", "é"]
+      |> member_of()
+      |> list_of(max_length: 8)
+      |> map(&("\"" <> Enum.join(&1) <> "\""))
+
+    one_of([kw_ident(), quoted])
+  end
+
+  property "P3 split_key splits only on unquoted dots" do
+    check all segments <- list_of(dot_segment(), min_length: 1, max_length: 5), max_runs: 300 do
+      assert segments |> Enum.join(".") |> P.split_key() == segments
+    end
+  end
+
   # ---- P4: filter values are opaque ----------------------------------------
   #
   # Whatever follows the operator comes back byte for byte: a value is data and
@@ -262,6 +332,219 @@ defmodule Bier.QueryParserPropertyTest do
 
       assert {:ok, %{filters: [filter]}} = P.parse_request(pair(col, opval))
       assert filter == Map.put(expected, :column, col)
+    end
+  end
+
+  # ---- P6: the nesting bound is exact -------------------------------------
+  #
+  # The plain boundary (a tower of embeds or groups `max_nesting/0` deep parses,
+  # one deeper is refused) is pinned in `request_parsing_cost_test.exs`. What
+  # this pins is the rule itself, on input that is not a neat tower, stated as a
+  # model: one pass over the value, `(` adds one, `)` subtracts one but never
+  # below zero, every other byte is ignored, and the parameter is refused when
+  # a `(` is met with the count already at the limit. So parentheses inside
+  # quotes count, a `)` at depth zero is not credit, and siblings do not add up.
+
+  defp model_too_deep?(value) do
+    value
+    |> String.graphemes()
+    |> Enum.reduce_while(0, fn
+      "(", depth when depth >= 32 -> {:halt, :deep}
+      "(", depth -> {:cont, depth + 1}
+      ")", depth -> {:cont, max(depth - 1, 0)}
+      _other, depth -> {:cont, depth}
+    end) == :deep
+  end
+
+  defp parens do
+    [
+      {6, constant("(")},
+      {2, constant(")")},
+      {2, constant("a")},
+      {1, constant(",")},
+      {1, constant("\"")}
+    ]
+    |> frequency()
+    |> list_of(max_length: 120)
+    |> map(&Enum.join/1)
+  end
+
+  test "P6 the model's limit is the parser's" do
+    assert P.max_nesting() == 32
+  end
+
+  # One nested parameter per request: with two that are both too deep, the key
+  # the error names is whichever the parameter map yields first.
+  property "P6 a nested parameter is refused exactly when the model says so" do
+    check all key <- member_of(~w(select and or not.and t.or t.not.and)),
+              value <- parens(),
+              max_runs: 500 do
+      refused? = P.parse_request(pair(key, value)) == {:error, {:nesting_too_deep, key}}
+      assert refused? == model_too_deep?(value)
+    end
+  end
+
+  # A plain filter's value is never parsed recursively, so its parentheses are
+  # not nesting, however many there are.
+  property "P6 a plain filter is never refused for nesting" do
+    check all col <- filter_col(), value <- parens(), max_runs: 300 do
+      refute match?(
+               {:error, {:nesting_too_deep, _}},
+               P.parse_request(pair(col, "eq." <> value))
+             )
+    end
+  end
+
+  # ---- P7: metamorphic properties ------------------------------------------
+  #
+  # Each compares two parses with each other and needs no oracle.
+
+  # A logic tree that parses: `(col.op.value,…)` with plain members.
+  defp good_logic do
+    member =
+      gen all col <- filter_col(), op <- member_of(~w(eq gt lt like)), v <- ident() do
+        col <> "." <> op <> "." <> v
+      end
+
+    map(list_of(member, min_length: 1, max_length: 3), &("(" <> Enum.join(&1, ",") <> ")"))
+  end
+
+  # One parameter of a request: mostly ones that parse, with noise mixed in so
+  # that errors are compared too. Never the key `zzz`, which the independence
+  # property adds.
+  defp param do
+    one_of([
+      tuple(
+        {constant("select"),
+         one_of([
+           map(list_of(kw_ident(), min_length: 1, max_length: 4), &Enum.join(&1, ",")),
+           noise()
+         ])}
+      ),
+      tuple(
+        {constant("order"),
+         map(tuple({kw_ident(), member_of(["", ".asc", ".desc", ".desc.nullslast"])}), fn {c, m} ->
+           c <> m
+         end)}
+      ),
+      tuple({member_of(~w(limit offset)), map(integer(0..1000), &Integer.to_string/1)}),
+      tuple({member_of(~w(and or)), one_of([good_logic(), logic_value()])}),
+      tuple(
+        {constant("columns"),
+         map(list_of(ident(), min_length: 1, max_length: 3), &Enum.join(&1, ","))}
+      ),
+      tuple({filter_col(), map(filter_opval(), &elem(&1, 0))}),
+      tuple({noise(), noise()})
+    ])
+    |> filter(fn {k, _v} -> k != "zzz" end)
+  end
+
+  # Parameters with distinct keys: repeated keys are order-sensitive by design.
+  defp distinct_params,
+    do: uniq_list_of(param(), uniq_fun: &elem(&1, 0), min_length: 1, max_length: 6)
+
+  defp qs(pairs), do: Enum.map_join(pairs, "&", fn {k, v} -> pair(k, v) end)
+
+  defp encode_every_byte(s), do: for(<<b <- s>>, into: "", do: "%" <> Base.encode16(<<b>>))
+
+  property "P7 the order of distinct parameters does not matter" do
+    check all pairs <- distinct_params(),
+              ranks <- list_of(integer(), length: length(pairs)),
+              max_runs: 300 do
+      shuffled = pairs |> Enum.zip(ranks) |> Enum.sort_by(&elem(&1, 1)) |> Enum.map(&elem(&1, 0))
+      assert P.parse_request(qs(shuffled)) == P.parse_request(qs(pairs))
+    end
+  end
+
+  # `URI.encode_www_form/1` is the minimal encoding (a raw `+` is a space);
+  # encoding every byte as `%XX`, key and value, means the same request.
+  property "P7 percent-encoding every byte changes nothing" do
+    check all pairs <- distinct_params(), max_runs: 300 do
+      every_byte =
+        Enum.map_join(pairs, "&", fn {k, v} ->
+          encode_every_byte(k) <> "=" <> encode_every_byte(v)
+        end)
+
+      assert P.parse_request(every_byte) == P.parse_request(qs(pairs))
+    end
+  end
+
+  # An unrelated filter changes `:filters` only (the plan also carries
+  # `embed_filters`, `embed_orders`, `has_limit`, … which must not move), and a
+  # request that does not parse fails the same way with it. Where in
+  # `:filters` the new one lands is not asserted.
+  property "P7 an unrelated filter changes the filters and nothing else" do
+    {:ok, zzz} = P.parse_filter_expr("zzz", "eq.1")
+
+    check all pairs <- distinct_params(), max_runs: 300 do
+      case {P.parse_request(qs(pairs)), P.parse_request(qs(pairs) <> "&zzz=eq.1")} do
+        {{:ok, plan}, {:ok, with_zzz}} ->
+          assert Map.delete(with_zzz, :filters) == Map.delete(plan, :filters)
+          assert Enum.sort(with_zzz.filters -- [zzz]) == Enum.sort(plan.filters)
+          assert length(with_zzz.filters) == length(plan.filters) + 1
+
+        {{:error, _} = error, other} ->
+          assert other == error
+
+        {{:ok, _}, other} ->
+          flunk("adding zzz=eq.1 turned a parsed request into #{inspect(other)}")
+      end
+    end
+  end
+
+  # A repeated key follows the rule stated above `first_value/1` in the
+  # template: the first `select`, `columns` and `on_conflict` count, the last
+  # `limit` and `offset` count, and every occurrence of a filter or a logic
+  # tree applies.
+
+  property "P7 a second select, columns or on_conflict is ignored" do
+    check all pairs <- distinct_params(),
+              key <- member_of(~w(select columns on_conflict)),
+              first <- map(list_of(ident(), min_length: 1, max_length: 3), &Enum.join(&1, ",")),
+              second <- one_of([noise(), ident()]),
+              max_runs: 300 do
+      base = Enum.reject(pairs, &(elem(&1, 0) == key)) ++ [{key, first}]
+
+      assert P.parse_request(qs(base ++ [{key, second}])) == P.parse_request(qs(base))
+    end
+  end
+
+  property "P7 the last limit or offset counts" do
+    check all pairs <- distinct_params(),
+              key <- member_of(~w(limit offset)),
+              first <- map(integer(0..1000), &Integer.to_string/1),
+              second <- one_of([map(integer(-5..1000), &Integer.to_string/1), noise()]),
+              max_runs: 300 do
+      others = Enum.reject(pairs, &(elem(&1, 0) == key))
+
+      assert P.parse_request(qs(others ++ [{key, first}, {key, second}])) ==
+               P.parse_request(qs(others ++ [{key, second}]))
+    end
+  end
+
+  # Each occurrence adds the node it would add on its own.
+  property "P7 a repeated filter or logic tree adds its node" do
+    check all pairs <- distinct_params(),
+              {key, value} <-
+                one_of([
+                  tuple({filter_col(), map(filter_opval(), &elem(&1, 0))}),
+                  tuple({member_of(~w(and or)), good_logic()})
+                ]),
+              second <-
+                if(key in ~w(and or), do: good_logic(), else: map(filter_opval(), &elem(&1, 0))),
+              max_runs: 300 do
+      base = Enum.reject(pairs, &(elem(&1, 0) == key)) ++ [{key, value}]
+      {:ok, %{filters: [node]}} = P.parse_request(pair(key, second))
+
+      case P.parse_request(qs(base)) do
+        {:ok, plan} ->
+          assert {:ok, repeated} = P.parse_request(qs(base ++ [{key, second}]))
+          assert Map.delete(repeated, :filters) == Map.delete(plan, :filters)
+          assert Enum.sort(repeated.filters) == Enum.sort([node | plan.filters])
+
+        {:error, _} = error ->
+          assert P.parse_request(qs(base ++ [{key, second}])) == error
+      end
     end
   end
 
