@@ -577,8 +577,13 @@ defmodule Bier.QueryParserPropertyTest do
   end
 
   # Parameters with distinct keys: repeated keys are order-sensitive by design.
-  defp distinct_params,
-    do: uniq_list_of(param(), uniq_fun: &elem(&1, 0), min_length: 1, max_length: 6)
+  # A plain list with the repeats dropped, not `uniq_list_of/2`: at small
+  # generation sizes most keys come from a handful of fixed ones, and
+  # `uniq_list_of/2` then gives up with `TooManyDuplicatesError` on about one
+  # seed in thirty (seed 20, for one).
+  defp distinct_params do
+    map(list_of(param(), min_length: 1, max_length: 6), &Enum.uniq_by(&1, fn {k, _v} -> k end))
+  end
 
   defp qs(pairs), do: Enum.map_join(pairs, "&", fn {k, v} -> pair(k, v) end)
 
