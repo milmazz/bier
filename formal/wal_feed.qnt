@@ -130,6 +130,11 @@ module wal_feed {
     liveHigh: Event,       // ghost (S6): latest live event written on this connection
   }
 
+  // Bier.Wal.Watcher. `phase`: "watching" | "flagged" | "announcing" |
+  // "done", plus "told" under MUTATION "announce_before_flag". `toTell`
+  // holds the subscriber processes (slot and stream number) it looked up.
+  type Watcher = { phase: str, toTell: Set[{ sub: str, inc: int }] }
+
   // ---------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------
@@ -141,6 +146,8 @@ module wal_feed {
   var ghost: Ghost
   var feedStopped: bool    // Bier.Wal.feed_stopped?/1 (:persistent_term)
   var clients: str -> Client
+  var walSup: { alive: bool }  // Bier.Wal.Supervisor (restart: :temporary)
+  var watcher: Watcher
 
   type State = {
     db: Db,
@@ -151,6 +158,8 @@ module wal_feed {
     ghost: Ghost,
     feedStopped: bool,
     clients: str -> Client,
+    walSup: { alive: bool },
+    watcher: Watcher,
   }
 
   val S: State = {
@@ -162,6 +171,8 @@ module wal_feed {
     ghost: ghost,
     feedStopped: feedStopped,
     clients: clients,
+    walSup: walSup,
+    watcher: watcher,
   }
 
   action goto(n: State): bool = all {
@@ -173,6 +184,8 @@ module wal_feed {
     ghost' = n.ghost,
     feedStopped' = n.feedStopped,
     clients' = n.clients,
+    walSup' = n.walSup,
+    watcher' = n.watcher,
   }
 
   // ---------------------------------------------------------------------
@@ -317,6 +330,8 @@ module wal_feed {
     ghost' = INIT_GHOST,
     feedStopped' = false,
     clients' = SUBS.mapBy(_s => INIT_CLIENT),
+    walSup' = { alive: true },
+    watcher' = { phase: "watching", toTell: Set() },
   }
 
   // ---------------------------------------------------------------------
@@ -933,6 +948,64 @@ module wal_feed {
   }
 
   // ---------------------------------------------------------------------
+  // The give-up: Bier.Wal.Supervisor and Bier.Wal.Watcher
+  // ---------------------------------------------------------------------
+
+  // Bier.Wal.Supervisor exhausts its restart budget and, being
+  // restart: :temporary, is gone for good with its Buffer and Consumer.
+  // ("May happen at any point": restarts are not counted against a budget.)
+  action supGiveUp = all {
+    walSup.alive,
+    goto({ ...S,
+           walSup: { alive: false },
+           buffer: { ...buffer, alive: false, ring: Set(), inserting: List() },
+           consumer: { ...consumer, phase: "disconnected", pending: List(), txEvents: List(), gaveUp: true } }),
+  }
+
+  // feed_stopped/2: Bier.Wal.mark_feed_stopped/1 first ...
+  action watSetFlag = all {
+    not(walSup.alive),
+    watcher.phase == (if (MUTATION == "announce_before_flag") "told" else "watching"),
+    goto({ ...S, feedStopped: true,
+           watcher: { ...watcher, phase: if (MUTATION == "announce_before_flag") "done" else "flagged" } }),
+  }
+
+  // ... then Events.Registry.table_subscribers/1 ...
+  action watSnapshotSubscribers = all {
+    not(walSup.alive),
+    watcher.phase == (if (MUTATION == "announce_before_flag") "watching" else "flagged"),
+    val found = SUBS.filter(s => registry.exists(r => r.sub == s)).map(s => { sub: s, inc: subs.get(s).inc })
+    goto({ ...S, watcher: { phase: "announcing", toTell: found } }),
+  }
+
+  // ... and send(pid, :bier_wal_feed_stopped) to each. A message to a stream
+  // that has since ended (its process gone) is lost.
+  action watTellNextOf(x: { sub: str, inc: int }): bool = all {
+    watcher.phase == "announcing",
+    watcher.toTell.contains(x),
+    val sb = subs.get(x.sub)
+    val st1 = { ...S, watcher: { ...watcher, toTell: watcher.toTell.exclude(Set(x)) } }
+    goto(if (sb.inc == x.inc and sb.pc != "idle") pushMsg(st1, x.sub, FeedStopped) else st1),
+  }
+
+  action watTellNext = any {
+    all {
+      watcher.phase == "announcing",
+      watcher.toTell == Set(),
+      goto({ ...S, watcher: { ...watcher, phase: if (MUTATION == "announce_before_flag") "told" else "done" } }),
+    },
+    nondet x = watcher.toTell.oneOf()
+    watTellNextOf(x),
+  }
+
+  action watcherStep = any {
+    supGiveUp,
+    watSetFlag,
+    watSnapshotSubscribers,
+    watTellNext,
+  }
+
+  // ---------------------------------------------------------------------
   // Step
   // ---------------------------------------------------------------------
   action consumerStep = any {
@@ -982,6 +1055,7 @@ module wal_feed {
     dbFailover,
     bufferStep,
     consumerStep,
+    watcherStep,
     nondet s = SUBS.oneOf()
     any { subscriberStep(s), clientStep(s) },
   }
@@ -1001,6 +1075,19 @@ module wal_feed {
         | NoRecord => true
         | Wrapped => es.size() == 0
         | At(c) => es.size() > 0 and minEvent(es).cursor == c
+      }
+    })
+
+  // S4: once the Watcher has finished announcing, every registered table
+  // subscriber holds feed_stopped, or has its post-registration flag check
+  // still ahead, or has ended.
+  val s4_nobodyLeftOnStoppedFeed: bool =
+    watcher.phase == "done" implies SUBS.forall(s => {
+      val sb = subs.get(s)
+      registry.exists(r => r.sub == s) implies or {
+        sb.mailbox.indices().exists(i => sb.mailbox[i] == FeedStopped),
+        Set("registered", "epoch_read").contains(sb.pc),
+        sb.pc == "ended",
       }
     })
 

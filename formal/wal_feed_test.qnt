@@ -358,4 +358,66 @@ module wal_feed_test {
       .then(bufCrash)
       .then(subTraverseNext("s1"))
       .expect(clients.get("s1").lastFrame == ResetFrame("stream_restarted"))
+
+  // --- Task 5: Watcher and the give-up ---------------------------------
+
+  run watcherDone =
+    watSetFlag.then(watSnapshotSubscribers).then(watTellNext).then(watTellNext)
+
+  // A live subscriber is told and closes with bier:closed feed_stopped.
+  run giveUpClosesLiveSubscriberTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(supGiveUp)
+      .then(watcherDone)
+      .expect(watcher.phase == "done")
+      .then(subReceive("s1"))
+      .expect(and {
+        clients.get("s1").lastFrame == ClosedFrame("feed_stopped"),
+        subs.get("s1").pc == "ended",
+      })
+
+  // A stream that passed feed_available/2 but registers after the Watcher
+  // looked: it is not told, and sees the flag instead.
+  run registerAfterSnapshotSeesFlagTest =
+    init
+      .then(consumerUp)
+      .then(subConnectOf("s1", Set("A")))
+      .then(supGiveUp)
+      .then(watSetFlag)
+      .then(watSnapshotSubscribers)
+      .expect(watcher.toTell == Set())
+      .then(subRegister("s1"))
+      .then(subReadEpoch("s1"))
+      .then(subCheckFlag("s1"))
+      .expect(clients.get("s1").lastFrame == ClosedFrame("feed_stopped"))
+
+  // A resume racing the give-up finds no Buffer and resets; it never
+  // traverses anything.
+  run resumeAfterGiveUpNeverTraversesTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(subConnectOf("s1", Set("A")))
+      .then(supGiveUp)
+      .then(subRegister("s1"))
+      .then(subReadEpoch("s1"))
+      .then(subCheckFlag("s1"))
+      .then(subReadGeneration("s1"))
+      .expect(and {
+        clients.get("s1").lastFrame == ResetFrame("stream_restarted"),
+        clients.get("s1").received == Set(),
+      })
+      .then(watcherDone)
+      .then(subReceive("s1"))
+      .expect(and {
+        clients.get("s1").lastFrame == ClosedFrame("feed_stopped"),
+        clients.get("s1").received == Set(),
+      })
 }
