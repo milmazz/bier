@@ -40,6 +40,9 @@ sees:
   recognize the new form and starts such a client at the live head with no
   reset: finish upgrading every node before clients holding new cursors can
   reach an old one.
+- **A header value in a `PGRST` raise must be a JSON string**, as in
+  PostgREST. `{"headers": {"X-Count": 1}}` used to send `X-Count: 1` and is
+  now a 500 `PGRST121`.
 - **The events endpoint switches to the token's role whenever auth is
   configured.** A token naming a role the connecting role cannot assume is a
   403 `42501`, one naming a role that does not exist a 401 `22023` (it was a
@@ -216,6 +219,9 @@ sees:
   statement, not by a second one that would call it again. A call answered 416
   keeps the headers the routine set in `response.headers`, and its
   `response.status` when it set one, which replaces the 416.
+  A `PGRST` raise naming a header that cannot be sent (a space or colon in
+  the name, a line break or NUL in the value) is a 500 `PGRST121`; it was a
+  bare 500.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

@@ -1000,3 +1000,6 @@ hint. A `response.headers` value
 that is not a JSON array of single-key objects, or that holds a header name or
 value that cannot go on the wire (a space in a name, a line break in a value),
 is a 500 `PGRST111` raised before the request's transaction commits.
+The headers of a `PGRST` raise are checked the same way: a value that is not a
+JSON string, or a name or value that cannot go on the wire, makes the raise a
+500 `PGRST121`.

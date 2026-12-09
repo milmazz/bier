@@ -77,7 +77,7 @@ defmodule Bier.Guc do
 
   defp collect_header_objects([obj | rest], acc) when is_map(obj) do
     with [{name, value}] when is_binary(name) and is_binary(value) <- Map.to_list(obj),
-         true <- header_name?(name) and header_value?(value) do
+         true <- sendable_header?(name, value) do
       collect_header_objects(rest, [{name, value} | acc])
     else
       _ -> {:error, :bad_response_headers_guc}
@@ -86,10 +86,17 @@ defmodule Bier.Guc do
 
   defp collect_header_objects(_other, _acc), do: {:error, :bad_response_headers_guc}
 
-  # RFC 9110 `token`.
-  defp header_name?(name), do: name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+  # Whether a header of this name and value can go on the wire: both are
+  # binaries, the name is an RFC 9110 `token`, and the value holds no CR, LF or
+  # NUL. Shared with the headers of a `PGRST` raise (`Bier.PgError`).
+  @doc false
+  @spec sendable_header?(term(), term()) :: boolean()
+  def sendable_header?(name, value) when is_binary(name) and is_binary(value) do
+    name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/ and
+      not String.contains?(value, ["\r", "\n", <<0>>])
+  end
 
-  defp header_value?(value), do: not String.contains?(value, ["\r", "\n", <<0>>])
+  def sendable_header?(_name, _value), do: false
 
   # Emit each header preserving order/duplicates. `Plug.Conn.put_resp_header/3`
   # replaces an existing header, so a repeatable name (Set-Cookie) that appears

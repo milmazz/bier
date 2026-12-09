@@ -215,6 +215,14 @@ defmodule Bier.Adversary.RpcTest do
             PERFORM set_config('response.headers', '[{"X-One": "1"}]', true);
             RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
           END $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.raise_headers(h text) RETURNS void LANGUAGE plpgsql STABLE AS $$
+          BEGIN
+            RAISE sqlstate 'PGRST' USING
+              message = '{"code":"X1","message":"m"}',
+              detail = format('{"status":418,"headers":%s}', h);
+          END $$
           """
         ] do
       Postgrex.query!(db, sql, [])
@@ -792,6 +800,18 @@ defmodule Bier.Adversary.RpcTest do
 
         assert resp.status == 500, "#{bad}: got #{resp.status}: #{resp.body}"
         assert json(resp)["code"] == "PGRST111", bad
+        assert resp.headers["x-injected"] in [nil, []]
+      end
+    end
+  end
+
+  describe "a PGRST raise" do
+    test "sends its headers, and is a PGRST121 when one cannot be sent", %{base: base} do
+      resp = call!(base, "raise_headers", %{h: ~s({"X-Ok": "1"})})
+      assert {resp.status, resp.headers["x-ok"], json(resp)["code"]} == {418, ["1"], "X1"}
+
+      for bad <- [~s({"X-Bad": "a\\r\\nX-Injected: 1"}), ~s({"X Bad": "v"}), ~s({"X-Bad": 1})] do
+        resp = error!(call!(base, "raise_headers", %{h: bad}), 500, "PGRST121")
         assert resp.headers["x-injected"] in [nil, []]
       end
     end
