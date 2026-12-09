@@ -265,11 +265,57 @@ is reachable.
 
 ### The plan's instances
 
-Not run yet in this commit; see the liveness commit.
+Running; the results are added by the next commit.
 
 ### Liveness
 
-Not run yet in this commit; see the liveness commit.
+Route: `tlc-backend` (see "Liveness route" above). `fairness` is weak
+fairness of every Consumer, Buffer and Watcher action and of each
+subscriber's own steps; the environment (commits, failovers, disconnects,
+crashes, give-ups, server closes, the client's bootstrap and disconnect)
+gets none, so it may always decline to act. `l1_unfair` and `l2_unfair` are
+the same properties without `fairness`.
+
+`noDeadlockBeforeQuiescence` is checked by TLC's own deadlock detection on
+the TLA+ Quint generates (`scripts/export_tla.py`, then `java … tlc2.TLC`
+without `-deadlock`). The only step enabled at rest is `idleAtQuiescence`,
+so any state with no enabled step is a state where the feed got stuck short
+of rest. As a check that the detection is live, deleting
+`idleAtQuiescence` from the generated `step` makes TLC report "Deadlock
+reached" after 11,245 states.
+
+| Property | Configuration | Result | States | Depth | Wall |
+|---|---|---|---|---|---|
+| `noDeadlockBeforeQuiescence` | `wf_core` | PASS | 204,727 | 37 | 1 s (TLC alone) |
+| `noDeadlockBeforeQuiescence` | `wf_core_repaired` | PASS | 181,941 | 35 | 1 s |
+| `noDeadlockBeforeQuiescence` | `wf_subs_repaired` | PASS | 120,924,527 | 42 | 11 min 41 s |
+| `l1_unfair` (no fairness) | `wf_giveup` | FAIL, as it must: a stutter after the give-up, 12 states | 131,291 | 14 | 12 s |
+| `l2_unfair` (no fairness) | `wf_core` | FAIL, as it must: a stutter in the middle of an append, 17 states | 119,138 | 19 | 12 s |
+| `l1_stoppedFeedEndsStreams` | `wf_giveup` | PASS | 1,389,365 | 42 | 110 s |
+| `l1_stoppedFeedEndsStreams` | `wf_giveup_repaired` | PASS | 1,136,653 | 40 | 81 s |
+| `l2_eventsDeliveredOrReset` | `wf_core` | FAIL: F1, 15 states (below) | 103,324 | 17 | 12 s |
+| `l2_eventsDeliveredOrReset` | `wf_core_repaired` | PASS | 181,941 | 35 | 16 s |
+| `l2_eventsDeliveredOrReset` | `wf_giveup_repaired` | PASS | 1,136,653 | 40 | 45 s |
+| `l1_stoppedFeedEndsStreams` | `wf_subs_repaired` | not finished: stopped at 30 min | 20.9 M+ | 19+ | 30 min |
+| `l2_eventsDeliveredOrReset` | `wf_subs_repaired` | not finished: stopped at 30 min | 35.7 M+ | 21+ | 30 min |
+
+With two subscribers TLC's liveness checking (which keeps the behaviour
+graph, not just the states) explores about 1 M distinct states a minute
+against the 121 M the safety run found, so neither run could finish in the
+plan's 30 minutes; following the plan, liveness is reported for the
+one-subscriber configurations only. Nothing was found in what was explored,
+which is not a result.
+
+L1 runs on `wf_giveup` (the core plus the give-up) because in `wf_core` the
+feed is never stopped and L1 holds vacuously; it did, `l1_unfair` included,
+which is how that was noticed.
+
+`l2_eventsDeliveredOrReset` on the design as it stands fails on F1 in its
+liveness form: the client bootstraps, a transaction commits before the slot
+exists, the `stream_restarted` announcement goes out before the stream
+registers, and from then on the client is owed that transaction's event for
+ever, with every process at rest and nothing left to send it a reset. With
+the repairs it holds.
 
 ## Mutation checks
 

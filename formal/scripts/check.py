@@ -9,7 +9,7 @@ A run past --minutes (default 30) is killed and reported as TIMEOUT, with the
 last progress line TLC printed. A run is also stopped (reported as DISK) when
 less than 10 GB of disk is left: TLC spills its queue of unexplored states to
 disk, tens of GB for the larger instances. TLC's working files go to
-states/tmp/ and are removed after every run, killed or not (Quint removes them
+states/tmp-<pid>/ and are removed after every run, killed or not (Quint removes them
 only when TLC exits by itself).
 """
 import os
@@ -40,7 +40,7 @@ def run(main, prop, minutes, temporal):
     flag = "--temporal" if temporal else "--invariant"
     cmd = ["npx", "quint", "verify", find_file(main), f"--main={main}", f"{flag}={prop}",
            "--backend=tlc", "--tlc-config=tlc.json"]
-    tmp = os.path.join(HERE, "states", "tmp")
+    tmp = os.path.join(HERE, "states", f"tmp-{os.getpid()}")
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     env = dict(os.environ, TMPDIR=tmp)
