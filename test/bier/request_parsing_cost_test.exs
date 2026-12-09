@@ -96,6 +96,20 @@ defmodule Bier.RequestParsingCostTest do
   end
 
   describe "parsing is linear in" do
+    test "the length of a field name, ASCII or not" do
+      assert_linear(
+        fn n -> "select=" <> String.duplicate("ö", n) end,
+        &QueryParser.parse_request/1
+      )
+
+      assert_linear(fn n -> String.duplicate("9", n) <> "=eq.1" end, &QueryParser.parse_request/1)
+
+      assert_linear(
+        fn n -> "order=" <> String.duplicate("$", n) <> ".desc" end,
+        &QueryParser.parse_request/1
+      )
+    end
+
     test "the closing parentheses of an order term" do
       build = fn n -> "order=a(" <> String.duplicate(")", n) <> "!" end
 

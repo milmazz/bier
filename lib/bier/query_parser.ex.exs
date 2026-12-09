@@ -35,30 +35,31 @@ defmodule Bier.QueryParser do
   # ASCII word chars + space are matched directly; any codepoint above ASCII is
   # accepted as a unicode "letter" (faithful for all realistic identifier text —
   # the only non-ASCII inputs in scope are unicode letters).
-  @word_or_space_char [?A..?Z, ?a..?z, ?0..?9, ?_, ?\s, 0x80..0x10FFFF]
+  @word_or_space_char [?A..?Z, ?a..?z, ?0..?9, ?_, ?$, ?\s, 0x80..0x10FFFF]
+
+  # Upstream's `pIdentifierChar` (`letter <|> digit <|> oneOf "_ $"`) with no
+  # separate start class: a name may start with a digit, a `$` or a non-ASCII
+  # letter. A dash is only allowed after the first character.
+  @name_start_char [?A..?Z, ?a..?z, ?0..?9, ?_, ?$, 0x80..0x10FFFF]
 
   # ---------------------------------------------------------------------------
   # Shared character classes
   # ---------------------------------------------------------------------------
 
-  # A PostgREST unquoted identifier: letter/underscore start, then
-  # letters/digits/underscore/space/dash. Matches `valid_identifier?/1`'s regex
-  # `^[A-Za-z_][A-Za-z0-9_ -]*$`.
-  ident_start = [?A..?Z, ?a..?z, ?_]
-  ident_rest = [?A..?Z, ?a..?z, ?0..?9, ?_, ?\s, ?-]
-
+  # A PostgREST unquoted identifier (`pFieldName`'s `sepByDash pIdentifier`):
+  # a name character first, then name characters, space and dash.
   identifier =
-    ascii_char(ident_start)
-    |> repeat(ascii_char(ident_rest))
+    utf8_char(@name_start_char)
+    |> repeat(utf8_char(@name_start_char ++ [?\s, ?-]))
     |> reduce({List, :to_string, []})
 
-  # `[a-zA-Z_][\w ]*` — a PostgREST name token (letter/underscore start, then
-  # unicode word chars + space). Defined as a plain combinator variable (not a
+  # A PostgREST name token (`pIdentifier`: unicode letters, digits, `_`, space
+  # and `$`). Defined as a plain combinator variable (not a
   # `defcombinatorp`/`parsec(:name_token)`): inlining it into each use site keeps
   # the generated parser free of the dead `error` binding that the
   # `optional(parsec(...))` expansion would otherwise emit.
   name_token =
-    ascii_char([?A..?Z, ?a..?z, ?_])
+    utf8_char(@name_start_char)
     |> repeat(utf8_char(@word_or_space_char))
     |> reduce({List, :to_string, []})
 
@@ -163,7 +164,7 @@ defmodule Bier.QueryParser do
   embed_hint = ascii_char([?!]) |> times(utf8_char(@word_or_space_char), min: 1)
 
   embed_head =
-    ascii_char([?A..?Z, ?a..?z, ?_])
+    utf8_char(@name_start_char)
     |> repeat(utf8_char(@word_or_space_char))
     |> repeat(embed_hint)
     |> reduce({List, :to_string, []})
@@ -214,7 +215,7 @@ defmodule Bier.QueryParser do
   # ---------------------------------------------------------------------------
 
   related_head =
-    ascii_char([?A..?Z, ?a..?z, ?_])
+    utf8_char(@name_start_char)
     |> repeat(utf8_char(@word_or_space_char))
     |> reduce({List, :to_string, []})
     |> unwrap_and_tag(:rel)
@@ -1106,7 +1107,11 @@ defmodule Bier.QueryParser do
     end
   end
 
-  @doc "True when `col` is a valid PostgREST unquoted identifier (`[A-Za-z_][A-Za-z0-9_ -]*`)."
+  @doc """
+  True when `col` is a valid PostgREST unquoted identifier: letters (any
+  codepoint above ASCII counts), digits, `_`, `$`, space and dash, where the
+  first character may be anything but a space or a dash.
+  """
   @spec valid_identifier?(String.t()) :: boolean()
   def valid_identifier?(col) when is_binary(col) do
     case p_identifier(col) do
@@ -1158,8 +1163,9 @@ defmodule Bier.QueryParser do
   end
 
   # Deliberate simplification: any codepoint above ASCII (> 127) is accepted as a
-  # valid word char, matching the combinator-level char class `@word_or_space_char`
-  # (which admits `0x80..0x10FFFF`). This drops the `\p{L}` unicode-letter regex;
+  # valid word char. It takes the same letters, digits, `_`, space and codepoints
+  # above ASCII as the name class `@word_or_space_char`, but not its `$` (a JSON
+  # path key is not a name). This drops the `\p{L}` unicode-letter regex;
   # there is no behavior change on the conformance/parity corpus, which has no
   # non-ASCII JSON keys.
   defp word_or_space?(c) do

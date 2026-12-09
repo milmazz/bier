@@ -268,6 +268,9 @@ sees:
 
 ### Fixed
 
+- **Unquoted names** (#193). A column, alias or embedded relation whose name
+  starts with a digit, or holds a non-ASCII letter or `$`, can be named
+  without quotes in `select`, `order` and filters.
 - **Calls, the follow-ups** (#191, #193, #196). A `VARIADIC` parameter with no
   default is required: leaving it out is a 404 `PGRST202` (it was
   PostgreSQL's `42883`), and the OpenAPI document marks it `required`.

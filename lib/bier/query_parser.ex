@@ -1,5 +1,5 @@
 # Generated from lib/bier/query_parser.ex.exs, do not edit.
-# Generated at 2026-12-01 04:47:34Z.
+# Generated at 2026-12-09 05:59:02Z.
 
 defmodule Bier.QueryParser do
   @moduledoc """
@@ -183,14 +183,30 @@ defmodule Bier.QueryParser do
     p_related_order__3(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_related_order__3(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_related_order__4(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_related_order__3(
+         <<x0::utf8, rest::binary>>,
+         acc,
+         stack,
+         context,
+         comb__line,
+         comb__offset
+       )
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_related_order__4(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_related_order__3(rest, _acc, _stack, context, line, offset) do
     {:error,
-     "expected ASCII character in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or equal to \"_\"",
+     "expected utf8 codepoint in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or in the range \"0\" to \"9\" or equal to \"_\" or equal to \"$\" or in the range <<194, 128>> to \"􏿿\"",
      rest, context, line, offset}
   end
 
@@ -204,7 +220,7 @@ defmodule Bier.QueryParser do
        )
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_related_order__6(
       rest,
       [x0] ++ acc,
@@ -330,21 +346,30 @@ defmodule Bier.QueryParser do
     p_alias__3(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_alias__3(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_alias__4(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_alias__3(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_alias__4(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_alias__3(rest, _acc, _stack, context, line, offset) do
     {:error,
-     "expected ASCII character in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or equal to \"_\"",
+     "expected utf8 codepoint in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or in the range \"0\" to \"9\" or equal to \"_\" or equal to \"$\" or in the range <<194, 128>> to \"􏿿\"",
      rest, context, line, offset}
   end
 
   defp p_alias__4(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_alias__6(
       rest,
       [x0] ++ acc,
@@ -640,21 +665,30 @@ defmodule Bier.QueryParser do
     p_embed_parts__3(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_embed_parts__3(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_embed_parts__4(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_embed_parts__3(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_embed_parts__4(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_embed_parts__3(rest, _acc, _stack, context, line, offset) do
     {:error,
-     "expected ASCII character in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or equal to \"_\"",
+     "expected utf8 codepoint in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or in the range \"0\" to \"9\" or equal to \"_\" or equal to \"$\" or in the range <<194, 128>> to \"􏿿\"",
      rest, context, line, offset}
   end
 
   defp p_embed_parts__4(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_embed_parts__6(
       rest,
       [x0] ++ acc,
@@ -695,7 +729,7 @@ defmodule Bier.QueryParser do
        when x0 === 33 and
               ((x1 >= 65 and x1 <= 90) or (x1 >= 97 and x1 <= 122) or (x1 >= 48 and x1 <= 57) or
                  x1 === 95 or
-                 x1 === 32 or (x1 >= 128 and x1 <= 1_114_111)) do
+                 x1 === 36 or x1 === 32 or (x1 >= 128 and x1 <= 1_114_111)) do
     p_embed_parts__9(
       rest,
       [x1, x0] ++ acc,
@@ -713,7 +747,7 @@ defmodule Bier.QueryParser do
   defp p_embed_parts__9(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_embed_parts__11(
       rest,
       [x0] ++ acc,
@@ -867,9 +901,18 @@ defmodule Bier.QueryParser do
     p_embed__5(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_embed__5(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_embed__6(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_embed__5(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_embed__6(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_embed__5(rest, _acc, stack, context, line, offset) do
@@ -880,7 +923,7 @@ defmodule Bier.QueryParser do
   defp p_embed__6(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_embed__8(
       rest,
       [x0] ++ acc,
@@ -928,21 +971,30 @@ defmodule Bier.QueryParser do
     p_embed__11(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_embed__11(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_embed__12(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_embed__11(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_embed__12(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_embed__11(rest, _acc, _stack, context, line, offset) do
     {:error,
-     "expected ASCII character in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or equal to \"_\"",
+     "expected utf8 codepoint in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or in the range \"0\" to \"9\" or equal to \"_\" or equal to \"$\" or in the range <<194, 128>> to \"􏿿\"",
      rest, context, line, offset}
   end
 
   defp p_embed__12(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_embed__14(
       rest,
       [x0] ++ acc,
@@ -990,9 +1042,18 @@ defmodule Bier.QueryParser do
     p_embed__19(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_embed__19(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_embed__20(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_embed__19(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_embed__20(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_embed__19(rest, _acc, stack, context, line, offset) do
@@ -1003,7 +1064,7 @@ defmodule Bier.QueryParser do
   defp p_embed__20(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
+              x0 === 36 or x0 === 32 or (x0 >= 128 and x0 <= 1_114_111) do
     p_embed__22(
       rest,
       [x0] ++ acc,
@@ -1661,22 +1722,38 @@ defmodule Bier.QueryParser do
     p_identifier__1(rest, [], [acc | stack], context, line, offset)
   end
 
-  defp p_identifier__1(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
-       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or x0 === 95 do
-    p_identifier__2(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+  defp p_identifier__1(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+       when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
+              x0 === 95 or
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) do
+    p_identifier__2(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_identifier__1(rest, _acc, _stack, context, line, offset) do
     {:error,
-     "expected ASCII character in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or equal to \"_\"",
+     "expected utf8 codepoint in the range \"A\" to \"Z\" or in the range \"a\" to \"z\" or in the range \"0\" to \"9\" or equal to \"_\" or equal to \"$\" or in the range <<194, 128>> to \"􏿿\"",
      rest, context, line, offset}
   end
 
-  defp p_identifier__2(<<x0, rest::binary>>, acc, stack, context, comb__line, comb__offset)
+  defp p_identifier__2(<<x0::utf8, rest::binary>>, acc, stack, context, comb__line, comb__offset)
        when (x0 >= 65 and x0 <= 90) or (x0 >= 97 and x0 <= 122) or (x0 >= 48 and x0 <= 57) or
               x0 === 95 or
-              x0 === 32 or x0 === 45 do
-    p_identifier__4(rest, [x0] ++ acc, stack, context, comb__line, comb__offset + 1)
+              x0 === 36 or (x0 >= 128 and x0 <= 1_114_111) or x0 === 32 or x0 === 45 do
+    p_identifier__4(
+      rest,
+      [x0] ++ acc,
+      stack,
+      context,
+      comb__line,
+      comb__offset + byte_size(<<x0::utf8>>)
+    )
   end
 
   defp p_identifier__2(rest, acc, stack, context, line, offset) do
@@ -2583,7 +2660,11 @@ defmodule Bier.QueryParser do
     end
   end
 
-  @doc "True when `col` is a valid PostgREST unquoted identifier (`[A-Za-z_][A-Za-z0-9_ -]*`)."
+  @doc """
+  True when `col` is a valid PostgREST unquoted identifier: letters (any
+  codepoint above ASCII counts), digits, `_`, `$`, space and dash, where the
+  first character may be anything but a space or a dash.
+  """
   @spec valid_identifier?(String.t()) :: boolean()
   def valid_identifier?(col) when is_binary(col) do
     case p_identifier(col) do
@@ -2635,8 +2716,9 @@ defmodule Bier.QueryParser do
   end
 
   # Deliberate simplification: any codepoint above ASCII (> 127) is accepted as a
-  # valid word char, matching the combinator-level char class `@word_or_space_char`
-  # (which admits `0x80..0x10FFFF`). This drops the `\p{L}` unicode-letter regex;
+  # valid word char. It takes the same letters, digits, `_`, space and codepoints
+  # above ASCII as the name class `@word_or_space_char`, but not its `$` (a JSON
+  # path key is not a name). This drops the `\p{L}` unicode-letter regex;
   # there is no behavior change on the conformance/parity corpus, which has no
   # non-ASCII JSON keys.
   defp word_or_space?(c) do

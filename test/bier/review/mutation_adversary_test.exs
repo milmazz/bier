@@ -759,7 +759,6 @@ defmodule Bier.Adversary.MutationTest do
     # (its doctest: `P.parse pFieldName "" "123"` is `Right "123"`), and
     # Parsec's `letter` is `isAlpha` — any Unicode letter. So columns called
     # `1` and `größe` are named in `select`, `order` and a filter as they are.
-    @tag skip: "milmazz/bier#193"
     test "a column named 1, unquoted, in a write's select", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
 
@@ -767,7 +766,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"1" => "one", "count" => 5}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a column named 1, unquoted, in a read's select, order and filter", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
       status!(write!(:post, base, @odd, row), 201)
@@ -789,7 +787,6 @@ defmodule Bier.Adversary.MutationTest do
              ]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a non-ASCII column name, unquoted, in a write's select", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
 
@@ -797,7 +794,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"größe" => "g"}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "a non-ASCII column name, unquoted, in a read's select, order and filter", %{base: base} do
       row = %{"the id" => 1, "1" => "one", "count" => 5, "body" => "b", "größe" => "g"}
       status!(write!(:post, base, @odd, row), 201)
