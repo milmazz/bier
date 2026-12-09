@@ -23,18 +23,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PostgreSQL 15+ is required: the auth profile mirror uses
-        # `security_invoker` views (added in PG15). Each leg names the PostGIS
-        # line its `postgis/postgis` image is published with.
+        # The suite runs on PostgreSQL 17, 18 and 19. Each leg names the
+        # PostGIS line its `postgis/postgis` image is published with.
         include:
-          - postgres: '15'
-            postgis: '3.5'
-          - postgres: '16'
-            postgis: '3.5'
           - postgres: '17'
             postgis: '3.5'
           - postgres: '18'
             postgis: '3.6'
+          - postgres: '19'
+            postgis: '3.7'
 
     services:
       postgres:
@@ -71,12 +68,8 @@ jobs:
         submodules: true
     # wal_level=logical is required by the WAL change-feed tests
     # (test/bier/wal/), which create a real temporary replication slot.
-    # It cannot be set through POSTGRES_INITDB_ARGS across this matrix:
-    # `initdb --set/-c` only exists from PostgreSQL 16, so on the PG 15 leg
-    # initdb would reject the option and the service container would never
-    # become healthy. Service containers also can't override the image's
-    # command, so set it on the running server and restart it — portable
-    # across the whole matrix.
+    # Service containers can't override the image's command, so set it on
+    # the running server and restart it — portable across the whole matrix.
     - name: Enable logical WAL
       run: |
         psql -c "ALTER SYSTEM SET wal_level = logical"

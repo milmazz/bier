@@ -25,11 +25,31 @@ defmodule Bier.StandardConformingStringsTest do
 
   defp role_opts, do: Keyword.merge(superuser_opts(), username: @role, password: @password)
 
+  # The server this run is against, asked once while the module compiles (as
+  # `Bier.Wal.AuthorizeLockFreeTest` does). From PostgreSQL 19 on the setting
+  # can no longer be turned `off` (it is a 0A000 error), so no role can carry
+  # that default: the test that shows the role's default must report as
+  # SKIPPED there, not pass having asserted nothing. The pool's own `on` is
+  # still checked on every version.
+  {:ok, probe} =
+    Postgrex.start_link(Keyword.put(Bier.ConformanceServer.base_opts(), :pool_size, 1))
+
+  %{rows: [[server_version_num]]} =
+    Postgrex.query!(probe, "SELECT current_setting('server_version_num')::int", [])
+
+  GenServer.stop(probe)
+
+  @can_turn_off server_version_num < 190_000
+
   setup_all do
     {:ok, db} = Postgrex.start_link(superuser_opts())
     Postgrex.query!(db, "DROP ROLE IF EXISTS #{@role}", [])
     Postgrex.query!(db, "CREATE ROLE #{@role} LOGIN PASSWORD '#{@password}'", [])
-    Postgrex.query!(db, "ALTER ROLE #{@role} SET standard_conforming_strings = off", [])
+
+    if @can_turn_off do
+      Postgrex.query!(db, "ALTER ROLE #{@role} SET standard_conforming_strings = off", [])
+    end
+
     GenServer.stop(db)
 
     superuser = superuser_opts()
@@ -46,6 +66,7 @@ defmodule Bier.StandardConformingStringsTest do
 
   defp show(conn), do: Postgrex.query!(conn, "SHOW standard_conforming_strings", []).rows
 
+  @tag skip: not @can_turn_off && "standard_conforming_strings cannot be off on PostgreSQL 19+"
   test "the role's own default really is off" do
     conn = start_supervised!({Postgrex, role_opts()})
 

@@ -63,10 +63,9 @@ defmodule Bier.Wal.Authorize do
   alone and combined, `TABLES IN SCHEMA` with relatives in another schema,
   `FOR ALL TABLES`, plain inheritance, column lists and row filters, and on
   PostgreSQL 19 the `EXCEPT` forms — under both `publish_via_partition_root`
-  settings. CI runs it on PostgreSQL 15, 16, 17 and 18; the same comparison
-  was run by hand on 19 when the rule was written. The `EXCEPT` shapes
-  need PostgreSQL 19, which CI does not have: there they are reported as
-  skipped, not passed. And it speaks only for the shapes it lists: a release
+  settings. CI runs it on PostgreSQL 17, 18 and 19. The `EXCEPT` shapes
+  need PostgreSQL 19: on 17 and 18 they are reported as skipped, not
+  passed. And it speaks only for the shapes it lists: a release
   that adds a new kind of publication needs a shape added there, and the
   rule checked against it.
 
