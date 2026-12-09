@@ -44,7 +44,7 @@ mix precommit
 
 It is an alias chaining, in order: `deps.unlock --check-unused`,
 `format --check-formatted`, `hex.audit`, `compile --warnings-as-errors`,
-`credo --strict`, `docs --warnings-as-errors`, `test`. CI runs the same steps
+`credo --strict`, `docs --warnings-as-errors`, `test --warnings-as-errors`. CI runs the same steps
 individually (NOT the alias) so each gate reports separately — keep
 `.github/workflows/elixir.yml` that way.
 

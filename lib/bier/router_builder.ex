@@ -78,8 +78,25 @@ defmodule Bier.RouterBuilder do
         end
       end
 
-    conf.name
-    |> Module.concat(Router)
-    |> Module.create(content, Macro.Env.location(__ENV__))
+    module = Module.concat(conf.name, Router)
+
+    # A restarted `Bier.HttpServerStarter` rebuilds the router in place, so the
+    # module is redefined on purpose (the guard in `Bier.start_link/1` only
+    # lets that happen to a router this builder generated). The compiler's
+    # "redefining module" warning says nothing a host can act on, so drop it;
+    # anything else the compiler reports is printed as usual.
+    {result, diagnostics} =
+      Code.with_diagnostics(fn ->
+        Module.create(module, content, Macro.Env.location(__ENV__))
+      end)
+
+    for diagnostic <- diagnostics, not redefinition?(diagnostic) do
+      Code.print_diagnostic(diagnostic)
+    end
+
+    result
   end
+
+  defp redefinition?(%{severity: :warning, message: "redefining module " <> _}), do: true
+  defp redefinition?(_diagnostic), do: false
 end
