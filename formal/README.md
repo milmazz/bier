@@ -399,12 +399,17 @@ B3, A3, B3), but it was not added in this round.
 
 Three real findings: the two the design expected (F1, F2), and one it did
 not (F3). None is fixed here (`lib/` is out of scope for this round); each is
-reported for the maintainer to decide on, and no issue has been filed. Every
+reported for the maintainer to decide on, and has its own issue
+([#211](https://github.com/milmazz/bier/issues/211),
+[#212](https://github.com/milmazz/bier/issues/212),
+[#213](https://github.com/milmazz/bier/issues/213)). Every
 other counterexample in the Results table is one of these three: each was
 read step by step (`scripts/tlc_trace.py`) before anything in the model
 changed.
 
 ### F1. A client can bootstrap before its stream is registered (S1)
+
+Issue: [#211](https://github.com/milmazz/bier/issues/211).
 
 **Property:** S1, no silent gap. **Configurations:** every as-is
 configuration fails S1 on it first, all seven (15 to 17 states; see the
@@ -451,6 +456,8 @@ second is reproducible now, with a commit between the bootstrap `GET` and
 the stream request).
 
 ### F2. A resume can replay half of a multi-table transaction (S1, S2b)
+
+Issue: [#212](https://github.com/milmazz/bier/issues/212).
 
 **Property:** S2b (replay is prefix-closed) and S1. **Configurations:**
 `wf_txs` fails S2b (28 states, 33 s); `wf_txs_atomic` fails S1 (24 states,
@@ -504,6 +511,8 @@ between two inserts, which the code does not offer; a statistical test
 today.
 
 ### F3. A frame's id can carry the wrong epoch, or none (S3)
+
+Issue: [#213](https://github.com/milmazz/bier/issues/213).
 
 Not expected going in. **Property:** S3, epochs match. **Configurations:**
 `wf_restarts` (17 states, 45 s), `wf_crash` (14 states, 11 s), `wf_env`
