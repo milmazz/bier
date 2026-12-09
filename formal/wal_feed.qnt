@@ -20,6 +20,12 @@ module wal_feed {
   const EPOCHS: Set[int]          // database epochs (system id + timeline)
   const MUTATION: str             // "none" or one design break (README, "Mutation checks")
   const REPAIRS: Set[str]         // assumed repairs (README, "Assumed repairs")
+  // Environment features a configuration switches on (README, "Bounds"):
+  // "oversized" transactions, "dup_tables" (two events of one transaction
+  // on the same table), "ddl" (a relation change inside an append),
+  // "slot_failure", "server_close" (token expiry, revocation, overload),
+  // "give_up" (the WAL supervisor's).
+  const ENV: Set[str]
 
   // ---------------------------------------------------------------------
   // Types
@@ -57,10 +63,9 @@ module wal_feed {
   // One Events.broadcast_table/3 still to be made.
   type Bcast = { table: str, msg: Msg }
 
-  // `phase`: "disconnected" | "identifying" | "creating_slot" | "bumped" |
-  // "streaming" | "appending" | "appended" | "broadcasting", plus
-  // "broadcasting_first" and "append_late" under MUTATION
-  // "broadcast_before_append".
+  // `phase`: "disconnected" | "creating_slot" | "bumped" | "streaming" |
+  // "appending" | "broadcasting", plus "broadcasting_first" and
+  // "append_late" under MUTATION "broadcast_before_append".
   type Consumer = {
     phase: str,
     epoch: int,            // from IDENTIFY_SYSTEM (handle_result/2, epoch/1)
@@ -82,7 +87,8 @@ module wal_feed {
   // never reaches a newer one.
   // `pc`: "idle" | "preamble_sent" | "registered" | "epoch_read" |
   // "flag_checked" | "generation_read" | "traversing" | "writing_replay" |
-  // "registering" (MUTATION "replay_before_register" only) | "live" | "ended".
+  // "registering" (MUTATION "replay_before_register" only) | "live".
+  // A stream that ends is released in the same step and goes back to "idle".
   type Sub = {
     pc: str,
     inc: int,
@@ -96,6 +102,7 @@ module wal_feed {
     replayed: List[Event], // the sorted replay being written
     written: int,          // how many of `replayed` have been written
     planned: Set[Event],   // ghost: ring entries owed at the first plan (S2a)
+    limit: Cursor,         // "snapshot_replay" repair only: newest entry at the first plan
     replayDone: bool,
   }
 
@@ -204,6 +211,9 @@ module wal_feed {
   pure def minEvent(es: Set[Event]): Event =
     es.fold(NO_EVENT, (m, e) => if (m == NO_EVENT or cursorLt(e.cursor, m.cursor)) e else m)
 
+  pure def maxCursor(es: Set[Event]): Cursor =
+    es.fold({ lsn: -1, seq: -1 }, (m, e) => if (cursorLt(m, e.cursor)) e.cursor else m)
+
   // Sorted by cursor (Enum.sort_by(fn {c, _t, _e} -> c end)).
   pure def sortEvents(es: Set[Event]): List[Event] =
     es.fold(List(), (l, e) =>
@@ -307,7 +317,7 @@ module wal_feed {
   pure val IDLE_SUB: Sub = {
     pc: "idle", inc: 0, tables: Set(), mailbox: List(), epoch: 0, generation: 0,
     resume: NoResume, todo: List(), gathered: Set(), replayed: List(), written: 0,
-    planned: Set(), replayDone: false,
+    planned: Set(), replayDone: false, limit: { lsn: -1, seq: -1 },
   }
 
   pure val INIT_GHOST: Ghost = {
@@ -355,11 +365,18 @@ module wal_feed {
     goto(commitP(S, shape, oversized)),
   }
 
+  // Distinct tables within a transaction, unless ENV has "dup_tables".
+  pure val COMMIT_SHAPES: Set[List[str]] =
+    if (ENV.contains("dup_tables")) TX_SHAPES else OVERSIZED_SHAPES
+
   action dbCommit = any {
-    nondet shape = TX_SHAPES.oneOf()
+    nondet shape = COMMIT_SHAPES.oneOf()
     dbCommitOf(shape, false),
-    nondet shape = OVERSIZED_SHAPES.oneOf()
-    dbCommitOf(shape, true),
+    all {
+      ENV.contains("oversized"),
+      nondet shape = OVERSIZED_SHAPES.oneOf()
+      dbCommitOf(shape, true),
+    },
   }
 
   // A failover to a standby, or a cutover to another cluster: a new epoch,
@@ -421,10 +438,12 @@ module wal_feed {
     goto({ ...S, buffer: appendStartP(buffer, events) }),
   }
 
-  // The last insert is handle_call's reply: the consumer's append/2 returns.
+  // The last insert is handle_call's reply: the consumer's append/2 returns
+  // and deliver/4 goes on to its broadcasts (merged: nothing can observe the
+  // consumer between the two).
   pure def appendRepliedP(st: State): State =
     if (st.buffer.inserting.length() == 0 and st.consumer.phase == "appending")
-      { ...st, consumer: { ...st.consumer, phase: "appended" } }
+      { ...st, consumer: { ...st.consumer, phase: if (st.consumer.pending.length() > 0) "broadcasting" else "streaming" } }
     else st
 
   // One :ets.insert (plus its evict/2) inside handle_call({:append, ...}).
@@ -441,6 +460,7 @@ module wal_feed {
   // intern_relation/3 forgets the table's history first (forget_table/2).
   // At most once per behaviour.
   action bufRelationChange = all {
+    ENV.contains("ddl"),
     buffer.alive,
     bufferBusy(buffer),
     ghost.ddlDrops < 1,
@@ -513,17 +533,14 @@ module wal_feed {
   pure def withPhase(st: State, phase: str): State = { ...st, consumer: { ...st.consumer, phase: phase } }
 
   // Postgrex.ReplicationConnection (auto_reconnect, sync_connect: false)
-  // connects; handle_connect/1 sends IDENTIFY_SYSTEM.
+  // connects; handle_connect/1 sends IDENTIFY_SYSTEM, and handle_result/2
+  // for its answer -> identified/1 -> create_slot/1. The plan's separate
+  // conIdentify is merged in: the epoch cannot change in between (a
+  // failover ends the connection), and a disconnect in between is the same
+  // as one before. (The stream backoff only delays this step.)
   action conConnect = all {
     consumer.phase == "disconnected",
     not(consumer.gaveUp),
-    goto(withPhase(S, "identifying")),
-  }
-
-  // handle_result/2 for IDENTIFY_SYSTEM -> identified/1 -> create_slot/1.
-  // (The stream backoff only delays this step.)
-  action conIdentify = all {
-    consumer.phase == "identifying",
     goto({ ...S, consumer: { ...consumer, phase: "creating_slot", epoch: db.epoch } }),
   }
 
@@ -538,6 +555,7 @@ module wal_feed {
   }
 
   action conSlotFail = all {
+    ENV.contains("slot_failure"),
     consumer.phase == "creating_slot",
     consumer.slotFailures < MAX_RESTARTS,
     MUTATION == "reset_per_attempt" implies bufferServes(buffer),
@@ -589,7 +607,7 @@ module wal_feed {
       val atomicOk = st.buffer.alive and REPAIRS.contains("atomic_append")
       { ...st,
         buffer: if (st.buffer.alive) appendStartP(st.buffer, tx.events) else st.buffer,
-        consumer: { ...c1, phase: if (atomicOk) "appended" else "appending", pending: liveBroadcasts(tx.events) } }
+        consumer: { ...c1, phase: if (atomicOk) "broadcasting" else "appending", pending: liveBroadcasts(tx.events) } }
     }
   }
 
@@ -598,12 +616,6 @@ module wal_feed {
     consumer.next < db.log.length(),
     not(bufferBusy(buffer)),
     goto(takeTxP(S)),
-  }
-
-  // Buffer.append/2 returned :ok.
-  action conAppendDone = all {
-    consumer.phase == "appended",
-    goto(withPhase(S, if (consumer.pending.length() > 0) "broadcasting" else "streaming")),
   }
 
   // retain/2's catch: the Buffer died under the call. history_evicted for
@@ -640,7 +652,7 @@ module wal_feed {
     val atomicOk = buffer.alive and REPAIRS.contains("atomic_append")
     goto({ ...S,
            buffer: if (buffer.alive) appendStartP(buffer, consumer.txEvents) else buffer,
-           consumer: { ...consumer, phase: if (atomicOk) "appended" else "appending" } }),
+           consumer: { ...consumer, phase: if (atomicOk) "streaming" else "appending" } }),
   }
 
   pure def consumerDownP(st: State): State =
@@ -650,7 +662,7 @@ module wal_feed {
   // callbacks: a bump and its announcement, and an append and its
   // broadcasts, each run inside one callback.
   action conDisconnect = all {
-    Set("identifying", "creating_slot", "streaming").contains(consumer.phase),
+    Set("creating_slot", "streaming").contains(consumer.phase),
     consumer.restarts < MAX_RESTARTS,
     goto(consumerDownP(S)),
   }
@@ -688,9 +700,15 @@ module wal_feed {
     }
   }
 
+  // The epoch an event frame's id is stamped with: the subscriber's own view
+  // (sub.epoch, as deliver_wal_event/7 and replay/4 do), or under the
+  // "event_epoch" repair the epoch the event was produced in.
+  pure def stampOf(e: Event, subEpoch: int): int =
+    if (REPAIRS.contains("event_epoch")) e.epoch else subEpoch
+
   // A live frame (written from loop/6), checked for commit order (S6).
   pure def deliverLive(st: State, s: str, e: Event, epoch: int): State = {
-    val st1 = deliver(st, s, EventFrame({ event: e, stampedEpoch: epoch }))
+    val st1 = deliver(st, s, EventFrame({ event: e, stampedEpoch: stampOf(e, epoch) }))
     val c = st1.clients.get(s)
     val outOfOrder = c.liveHigh != NO_EVENT and logLt(e, c.liveHigh)
     val st2 = setClient(st1, s, { ...c, liveHigh: if (c.liveHigh == NO_EVENT or logLt(c.liveHigh, e)) e else c.liveHigh })
@@ -714,10 +732,9 @@ module wal_feed {
   // on its next write; nothing it writes after this reaches the client.
   action cliDisconnect(s: str): bool = {
     val c = clients.get(s)
-    val sb = subs.get(s)
     all {
       c.connected,
-      goto(setSub(setClient(S, s, { ...c, connected: false }), s, { ...sb, pc: "ended" })),
+      goto(releaseP(setClient(S, s, { ...c, connected: false }), s)),
     }
   }
 
@@ -727,11 +744,17 @@ module wal_feed {
 
   pure val TABLE_ORDER: List[str] = TABLES.fold(List(), (l, t) => l.append(t))
 
+  // MUTATION "replay_before_register": a stream that has a replay to do
+  // (a Last-Event-ID) registers after it instead of before. A stream with
+  // none has no replay to put first, and registers where the design (or the
+  // "register_before_preamble" repair) says, so that the mutation check
+  // measures this step and not F1.
+  pure def defers(sb: Sub): bool = MUTATION == "replay_before_register" and sb.resume != NoResume
+
   // Where the subscriber reads the epoch from, and where it goes once its
-  // resume is over: under MUTATION "replay_before_register" registration
-  // moves from before the epoch read to after the replay.
-  pure val EPOCH_READ_FROM: str = if (MUTATION == "replay_before_register") "preamble_sent" else "registered"
-  pure val AFTER_RESUME: str = if (MUTATION == "replay_before_register") "registering" else "live"
+  // resume is over.
+  pure def epochReadFrom(sb: Sub): str = if (defers(sb)) "preamble_sent" else "registered"
+  pure def afterResume(sb: Sub): str = if (defers(sb)) "registering" else "live"
 
   pure def register(st: State, s: str): State =
     { ...st, registry: st.registry.union(st.subs.get(s).tables.map(t => { sub: s, table: t })) }
@@ -739,7 +762,7 @@ module wal_feed {
   // End the resume part with a bier:reset frame (replay/4's {:reset, reason}).
   pure def resumeResetP(st: State, s: str, reason: str): State = {
     val st1 = deliver(st, s, ResetFrame(reason))
-    setSub(st1, s, { ...st1.subs.get(s), pc: AFTER_RESUME, replayDone: true })
+    setSub(st1, s, { ...st1.subs.get(s), pc: afterResume(st1.subs.get(s)), replayDone: true })
   }
 
   // handle/2 passed every check (auth, feed_available/2 as long as the feed
@@ -763,7 +786,7 @@ module wal_feed {
                  needsBootstrap: c.needsBootstrap or (c.connects > 0 and c.lastId == NoResume) }
       val sb1 = { ...IDLE_SUB, inc: sb.inc + 1, pc: "preamble_sent", tables: tables, resume: c.lastId }
       val st1 = setSub(setClient(S, s, c1), s, sb1)
-      goto(if (REPAIRS.contains("register_before_preamble"))
+      goto(if (REPAIRS.contains("register_before_preamble") and not(defers(sb1)))
              setSub(register(st1, s), s, { ...sb1, pc: "registered" })
            else st1),
     }
@@ -779,9 +802,9 @@ module wal_feed {
   action subRegister(s: str): bool = {
     val sb = subs.get(s)
     all {
-      sb.pc == (if (MUTATION == "replay_before_register") "registering" else "preamble_sent"),
-      not(REPAIRS.contains("register_before_preamble")),
-      goto(setSub(register(S, s), s, { ...sb, pc: if (MUTATION == "replay_before_register") "live" else "registered" })),
+      sb.pc == (if (defers(sb)) "registering" else "preamble_sent"),
+      defers(sb) or not(REPAIRS.contains("register_before_preamble")),
+      goto(setSub(register(S, s), s, { ...sb, pc: if (defers(sb)) "live" else "registered" })),
     }
   }
 
@@ -789,7 +812,7 @@ module wal_feed {
   action subReadEpoch(s: str): bool = {
     val sb = subs.get(s)
     all {
-      sb.pc == EPOCH_READ_FROM,
+      sb.pc == epochReadFrom(sb),
       not(buffer.alive and bufferBusy(buffer)),
       goto(setSub(S, s, { ...sb, pc: "epoch_read", epoch: if (buffer.alive) buffer.epoch else 0 })),
     }
@@ -805,9 +828,9 @@ module wal_feed {
       goto(
         if (feedStopped and MUTATION != "skip_post_register_check") {
           val st1 = deliver(S, s, ClosedFrame("feed_stopped"))
-          setSub(st1, s, { ...sb, pc: "ended" })
+          releaseP(st1, s)
         } else if (sb.resume == NoResume) {
-          setSub(S, s, { ...sb, pc: AFTER_RESUME, replayDone: true })
+          setSub(S, s, { ...sb, pc: afterResume(sb), replayDone: true })
         } else {
           setSub(S, s, { ...sb, pc: "flag_checked" })
         }),
@@ -844,7 +867,8 @@ module wal_feed {
             setSub(S, s, { ...sb, pc: "traversing",
                            todo: TABLE_ORDER.select(t => sb.tables.contains(t)),
                            gathered: Set(),
-                           planned: sb.tables.map(t => entriesAfter(buffer, t, r.cursor)).flatten() })
+                           planned: sb.tables.map(t => entriesAfter(buffer, t, r.cursor)).flatten(),
+                           limit: if (REPAIRS.contains("snapshot_replay")) maxCursor(buffer.ring) else sb.limit })
         }),
     }
   }
@@ -870,7 +894,11 @@ module wal_feed {
   action subReplan(s: str): bool = {
     val sb = subs.get(s)
     val r = resumeOf(sb)
-    val ok = setSub(S, s, { ...sb, pc: "writing_replay", replayed: sortEvents(sb.gathered), written: 0 })
+    // Under the "snapshot_replay" repair, only entries up to the newest one
+    // retained at the first plan call are replayed: every later one was
+    // appended after this stream registered and arrives live.
+    val kept = if (REPAIRS.contains("snapshot_replay")) sb.gathered.filter(e => not(cursorLt(sb.limit, e.cursor))) else sb.gathered
+    val ok = setSub(S, s, { ...sb, pc: "writing_replay", replayed: sortEvents(kept), written: 0, limit: IDLE_SUB.limit })
     all {
       sb.pc == "traversing",
       sb.todo.length() == 0,
@@ -893,10 +921,10 @@ module wal_feed {
       sb.pc == "writing_replay",
       goto(
         if (sb.written < sb.replayed.length()) {
-          val st1 = deliver(S, s, EventFrame({ event: sb.replayed[sb.written], stampedEpoch: sb.epoch }))
+          val st1 = deliver(S, s, EventFrame({ event: sb.replayed[sb.written], stampedEpoch: stampOf(sb.replayed[sb.written], sb.epoch) }))
           setSub(st1, s, { ...sb, written: sb.written + 1 })
         } else {
-          setSub(S, s, { ...sb, pc: AFTER_RESUME, replayDone: true, replayed: List(), gathered: Set(), planned: Set(), written: 0 })
+          setSub(S, s, { ...sb, pc: afterResume(sb), replayDone: true, replayed: List(), gathered: Set(), planned: Set(), written: 0 })
         }),
     }
   }
@@ -920,7 +948,7 @@ module wal_feed {
           }
         // close_with(conn, :feed_stopped, ...)
         | FeedStopped =>
-          goto(deliver(setSub(S, s, { ...sb1, pc: "ended" }), s, ClosedFrame("feed_stopped")))
+          goto(releaseP(deliver(setSub(S, s, sb1), s, ClosedFrame("feed_stopped")), s))
       },
     }
   }
@@ -932,20 +960,20 @@ module wal_feed {
     val sb = subs.get(s)
     val c = clients.get(s)
     all {
-      not(Set("idle", "ended").contains(sb.pc)),
-      goto(setSub(setClient(S, s, { ...c, connected: false }), s, { ...sb, pc: "ended" })),
+      ENV.contains("server_close"),
+      sb.pc != "idle",
+      goto(releaseP(setClient(S, s, { ...c, connected: false }), s)),
     }
   }
 
   // finish/4 -> release/1: unregister every table, drop the mailbox. (The
-  // process itself goes away: table streams send Connection: close.)
-  action subRelease(s: str): bool = {
-    val sb = subs.get(s)
-    all {
-      sb.pc == "ended",
-      goto({ ...setSub(S, s, { ...IDLE_SUB, inc: sb.inc }), registry: registry.filter(r => r.sub != s) }),
-    }
-  }
+  // process itself goes away: table streams send Connection: close.) The
+  // plan's separate subRelease step is merged into every ending: an ended
+  // stream still registered only receives sends that reach no client, and
+  // the next stream is a new process (`inc`), so nothing observes the
+  // difference.
+  pure def releaseP(st: State, s: str): State =
+    { ...setSub(st, s, { ...IDLE_SUB, inc: st.subs.get(s).inc }), registry: st.registry.filter(r => r.sub != s) }
 
   // ---------------------------------------------------------------------
   // The give-up: Bier.Wal.Supervisor and Bier.Wal.Watcher
@@ -955,6 +983,7 @@ module wal_feed {
   // restart: :temporary, is gone for good with its Buffer and Consumer.
   // ("May happen at any point": restarts are not counted against a budget.)
   action supGiveUp = all {
+    ENV.contains("give_up"),
     walSup.alive,
     goto({ ...S,
            walSup: { alive: false },
@@ -1010,12 +1039,10 @@ module wal_feed {
   // ---------------------------------------------------------------------
   action consumerStep = any {
     conConnect,
-    conIdentify,
     conSlotFail,
     conSlotOk,
     conAnnounceRestart,
     conTakeTx,
-    conAppendDone,
     conAppendFailed,
     conBroadcastNext,
     conAppendLate,
@@ -1042,13 +1069,30 @@ module wal_feed {
     subWriteReplayNext(s),
     subReceive(s),
     subServerClose(s),
-    subRelease(s),
   }
 
   action clientStep(s: str): bool = any {
     cliBootstrap(s),
     cliDisconnect(s),
   }
+
+  // Everything has come to rest: every commit made, the consumer caught up
+  // (or gone with a give-up), no append in flight, every stream idle or
+  // live with an empty mailbox, the Watcher idle or done.
+  val quiescent: bool = and {
+    db.log.length() == MAX_TXS,
+    consumer.gaveUp or (consumer.phase == "streaming" and consumer.next == db.log.length()),
+    not(bufferBusy(buffer)),
+    buffer.alive or consumer.gaveUp,
+    SUBS.forall(s => subs.get(s).pc == "idle" or (subs.get(s).pc == "live" and subs.get(s).mailbox.length() == 0)),
+    Set("watching", "done").contains(watcher.phase),
+    walSup.alive or watcher.phase == "done",
+  }
+
+  // A stutter allowed only at rest, so that TLC's deadlock check (run on the
+  // exported TLA+, see README) reports exactly the states where some process
+  // is stuck before the behaviour has come to rest.
+  action idleAtQuiescence = all { quiescent, goto(S) }
 
   action step = any {
     dbCommit,
@@ -1058,6 +1102,7 @@ module wal_feed {
     watcherStep,
     nondet s = SUBS.oneOf()
     any { subscriberStep(s), clientStep(s) },
+    idleAtQuiescence,
   }
 
   // ---------------------------------------------------------------------
@@ -1080,14 +1125,13 @@ module wal_feed {
 
   // S4: once the Watcher has finished announcing, every registered table
   // subscriber holds feed_stopped, or has its post-registration flag check
-  // still ahead, or has ended.
+  // still ahead. (An ended stream is unregistered in the same step.)
   val s4_nobodyLeftOnStoppedFeed: bool =
     watcher.phase == "done" implies SUBS.forall(s => {
       val sb = subs.get(s)
       registry.exists(r => r.sub == s) implies or {
         sb.mailbox.indices().exists(i => sb.mailbox[i] == FeedStopped),
         Set("registered", "epoch_read").contains(sb.pc),
-        sb.pc == "ended",
       }
     })
 
@@ -1099,7 +1143,179 @@ module wal_feed {
     ghost.failedEffects == 0,
     ghost.resets <= ghost.bumps,
   }
+
+  // ---------------------------------------------------------------------
+  // Safety properties (see formal/README.md, "Properties")
+  // ---------------------------------------------------------------------
+
+  // Every committed, deliverable event of `c`'s tables from its bootstrap on.
+  pure def owedEvents(st: State, c: Client): Set[Event] =
+    st.db.log.indices()
+      .filter(i => i >= c.bootstrapAt and not(st.db.log[i].oversized))
+      .map(i => listToSet(st.db.log[i].events))
+      .flatten()
+      .filter(e => c.tables.contains(e.table))
+
+  // S1, no silent gap. For a client that has bootstrapped and has not been
+  // told to re-bootstrap since (a reset clears `received`): every owed event
+  // that comes before (in commit order) an event it received, it received
+  // too. A client told feed_stopped has stopped and is not judged.
+  val s1_noSilentGap: bool =
+    SUBS.forall(s => {
+      val c = clients.get(s)
+      (c.bootstrapAt >= 0 and not(c.needsBootstrap) and not(c.stopped)) implies
+        owedEvents(S, c).forall(e => c.received.exists(r => logLt(e, r)) implies c.received.contains(e))
+    })
+
+  // S2a: a replay about to be written holds every entry that was in the
+  // Buffer after the cursor, for the subscriber's tables, at its first plan.
+  val s2a_replayHasPlannedEntries: bool =
+    SUBS.forall(s => {
+      val sb = subs.get(s)
+      sb.pc == "writing_replay" implies sb.planned.subseteq(listToSet(sb.replayed))
+    })
+
+  // S2b: a replay about to be written has no hole: no committed event of the
+  // subscriber's tables lies between the resume cursor and a replayed event
+  // (in the same epoch) without being replayed itself.
+  val s2b_replayPrefixClosed: bool =
+    SUBS.forall(s => {
+      val sb = subs.get(s)
+      val r = resumeOf(sb)
+      val replayed = listToSet(sb.replayed)
+      sb.pc == "writing_replay" implies
+        db.log.indices().filter(i => not(db.log[i].oversized)).forall(i =>
+          db.log[i].events.indices().forall(j => {
+            val e = db.log[i].events[j]
+            (sb.tables.contains(e.table) and cursorLt(r.cursor, e.cursor) and
+             replayed.exists(x => x.epoch == e.epoch and cursorLt(e.cursor, x.cursor)))
+              implies replayed.contains(e)
+          }))
+    })
+
+  // S3: every id: carries the epoch of the stream its event came from.
+  // (Checked as each frame is written: `ghost.s3Bad`.)
+  val s3_epochsMatch: bool = not(ghost.s3Bad)
+
+  // S6: after its replay, a subscriber writes live frames in commit order.
+  // (Checked as each live frame is written: `ghost.s6Bad`.)
+  val s6_liveInOrder: bool = not(ghost.s6Bad)
+
+  val safety: bool = and {
+    s1_noSilentGap,
+    s2a_replayHasPlannedEntries,
+    s2b_replayPrefixClosed,
+    s3_epochsMatch,
+    s4_nobodyLeftOnStoppedFeed,
+    s5_resetsFollowRestarts,
+    s6_liveInOrder,
+  }
+
+  // ---------------------------------------------------------------------
+  // Witnesses: each must be reachable (checking not(w) must fail), or the
+  // properties above may hold only because nothing happens.
+  // ---------------------------------------------------------------------
+  pure val RESUMING: Set[str] = Set("registered", "epoch_read", "flag_checked", "generation_read", "traversing", "writing_replay")
+
+  val w_replayReturnedEntries: bool =
+    SUBS.exists(s => subs.get(s).pc == "writing_replay" and subs.get(s).replayed.length() > 0)
+
+  val w_evictionDuringReplay: bool =
+    SUBS.exists(s => {
+      val sb = subs.get(s)
+      sb.pc == "traversing" and buffer.alive and sb.planned.exists(e => not(buffer.ring.contains(e)))
+    })
+
+  val w_restartDuringResume: bool =
+    SUBS.exists(s => {
+      val sb = subs.get(s)
+      sb.resume != NoResume and RESUMING.contains(sb.pc) and
+        sb.mailbox.indices().exists(i => sb.mailbox[i] == Reset("stream_restarted"))
+    })
+
+  val w_giveUpDuringRegistration: bool =
+    Set("announcing", "done").contains(watcher.phase) and
+      SUBS.exists(s => Set("preamble_sent", "registered", "epoch_read").contains(subs.get(s).pc))
+
+  val w_clientReconnected: bool =
+    SUBS.exists(s => clients.get(s).connects > 1 and clients.get(s).connected)
+
+  val w_duplicateDelivered: bool =
+    SUBS.exists(s => {
+      val sb = subs.get(s)
+      sb.pc == "live" and clients.get(s).received.exists(e => sb.mailbox.indices().exists(i => sb.mailbox[i] == WalEvent(e)))
+    })
+
+  // ---------------------------------------------------------------------
+  // Liveness (checked with TLC under weak fairness)
+  // ---------------------------------------------------------------------
+  val vars = (db, buffer, consumer, registry, subs, ghost, feedStopped, clients, walSup, watcher)
+
+  // Weak fairness of every Consumer, Buffer, Subscriber and Watcher step.
+  // None on the environment: dbCommit, dbFailover, conSlotFail,
+  // conDisconnect, conCrash, bufCrash, bufRelationChange, supGiveUp,
+  // subConnect, subServerClose, cliDisconnect, cliBootstrap may always
+  // decline to happen.
+  temporal fairness: bool = and {
+    weakFair(conConnect, vars),
+    weakFair(conSlotOk, vars),
+    weakFair(conAnnounceRestart, vars),
+    weakFair(conTakeTx, vars),
+    weakFair(conAppendFailed, vars),
+    weakFair(conBroadcastNext, vars),
+    weakFair(conAppendLate, vars),
+    weakFair(bufInsertNext, vars),
+    weakFair(bufRestart, vars),
+    weakFair(watSetFlag, vars),
+    weakFair(watSnapshotSubscribers, vars),
+    weakFair(watTellNext, vars),
+    SUBS.forall(s => and {
+      weakFair(subRegister(s), vars),
+      weakFair(subReadEpoch(s), vars),
+      weakFair(subCheckFlag(s), vars),
+      weakFair(subReadGeneration(s), vars),
+      weakFair(subPlan(s), vars),
+      weakFair(subTraverseNext(s), vars),
+      weakFair(subReplan(s), vars),
+      weakFair(subWriteReplayNext(s), vars),
+      weakFair(subReceive(s), vars),
+    }),
+  }
+
+  // L1 (stated without fairness): once the feed is flagged stopped, every
+  // table subscription eventually ends (and is unregistered).
+  temporal l1_unfair: bool = always(feedStopped implies eventually(registry == Set()))
+
+  temporal l1_stoppedFeedEndsStreams: bool = fairness implies l1_unfair
+
+  pure val STREAMING: Set[str] = Set("streaming", "appending", "broadcasting", "broadcasting_first", "append_late")
+
+  def liveAndStreaming(s: str): bool =
+    subs.get(s).pc == "live" and not(consumer.gaveUp) and STREAMING.contains(consumer.phase)
+
+  // Everything owed to the client has reached it, or it has been told to
+  // re-bootstrap (or it has not bootstrapped yet).
+  def caughtUpOrReset(s: str): bool = {
+    val c = clients.get(s)
+    c.bootstrapAt < 0 or c.needsBootstrap or owedEvents(S, c).subseteq(c.received)
+  }
+
+  // L2 (stated without fairness): a subscriber that, from some point on,
+  // stays live while the consumer stays streaming ends up with every owed
+  // event, or with a reset.
+  temporal l2_unfair: bool =
+    SUBS.forall(s => eventually(always(liveAndStreaming(s))) implies eventually(always(caughtUpOrReset(s))))
+
+  temporal l2_eventsDeliveredOrReset: bool = fairness implies l2_unfair
 }
+
+
+// -----------------------------------------------------------------------
+// The plan's two instances (README, "Bounds checked"). The focused
+// configurations, single repairs and mutations are in configs/: Quint
+// serialises every instance of a file on each run, and too many in one file
+// overflow it.
+// -----------------------------------------------------------------------
 
 module wal_feed_tiny {
   import wal_feed(
@@ -1113,7 +1329,25 @@ module wal_feed_tiny {
     MAX_RECONNECTS = 1,
     EPOCHS = Set(1),
     MUTATION = "none",
-    REPAIRS = Set()
+    REPAIRS = Set(),
+    ENV = Set("oversized", "dup_tables", "ddl", "slot_failure", "server_close", "give_up")
+  ).*
+}
+
+module wal_feed_tiny_repaired {
+  import wal_feed(
+    TABLES = Set("A", "B"),
+    SUBS = Set("s1"),
+    MAX_TXS = 2,
+    MAX_TX_EVENTS = 2,
+    RING_LIMIT = 1,
+    MAX_RESTARTS = 1,
+    MAX_BUFFER_CRASHES = 1,
+    MAX_RECONNECTS = 1,
+    EPOCHS = Set(1),
+    MUTATION = "none",
+    REPAIRS = Set("snapshot_replay", "register_before_preamble", "event_epoch"),
+    ENV = Set("oversized", "dup_tables", "ddl", "slot_failure", "server_close", "give_up")
   ).*
 }
 
@@ -1129,6 +1363,24 @@ module wal_feed_small {
     MAX_RECONNECTS = 2,
     EPOCHS = Set(1, 2),
     MUTATION = "none",
-    REPAIRS = Set()
+    REPAIRS = Set(),
+    ENV = Set("oversized", "dup_tables", "ddl", "slot_failure", "server_close", "give_up")
+  ).*
+}
+
+module wal_feed_small_repaired {
+  import wal_feed(
+    TABLES = Set("A", "B"),
+    SUBS = Set("s1", "s2"),
+    MAX_TXS = 3,
+    MAX_TX_EVENTS = 2,
+    RING_LIMIT = 2,
+    MAX_RESTARTS = 2,
+    MAX_BUFFER_CRASHES = 1,
+    MAX_RECONNECTS = 2,
+    EPOCHS = Set(1, 2),
+    MUTATION = "none",
+    REPAIRS = Set("snapshot_replay", "register_before_preamble", "event_epoch"),
+    ENV = Set("oversized", "dup_tables", "ddl", "slot_failure", "server_close", "give_up")
   ).*
 }

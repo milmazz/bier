@@ -12,7 +12,8 @@ module wal_feed_test {
     MAX_RECONNECTS = 1,
     EPOCHS = Set(1, 2),
     MUTATION = "none",
-    REPAIRS = Set()
+    REPAIRS = Set(),
+    ENV = Set("oversized", "dup_tables", "ddl", "slot_failure", "server_close", "give_up")
   ).* from "./wal_feed"
 
   // --- Task 2: Database and Buffer -------------------------------------
@@ -93,7 +94,6 @@ module wal_feed_test {
   run slotFailureAnnouncesNothingTest =
     init
       .then(conConnect)
-      .then(conIdentify)
       .then(conSlotFail)
       .then(conSlotFail)
       .expect(and { ghost.bumps == 0, ghost.resets == 0, buffer.generation == 0 })
@@ -102,7 +102,6 @@ module wal_feed_test {
   run restartBumpsThenAnnouncesTest =
     init
       .then(conConnect)
-      .then(conIdentify)
       .then(conSlotOk)
       .expect(and { buffer.generation == 1, ghost.resets == 0 })
       .then(conAnnounceRestart)
@@ -114,7 +113,6 @@ module wal_feed_test {
     init
       .then(dbCommitOf(["A"], false))
       .then(conConnect)
-      .then(conIdentify)
       .then(conSlotOk)
       .then(conAnnounceRestart)
       .expect(and { consumer.next == 1, buffer.ring == Set() })
@@ -125,7 +123,6 @@ module wal_feed_test {
   run oversizedTxDropsAndResetsTest =
     init
       .then(conConnect)
-      .then(conIdentify)
       .then(conSlotOk)
       .then(conAnnounceRestart)
       .then(dbCommitOf(["A", "B"], true))
@@ -140,7 +137,6 @@ module wal_feed_test {
   run crashBetweenBumpAndAnnounceTest =
     init
       .then(conConnect)
-      .then(conIdentify)
       .then(conSlotOk)
       .then(conCrash)
       .expect(and { ghost.bumps == 1, ghost.resets == 0, consumer.phase == "disconnected" })
@@ -149,11 +145,11 @@ module wal_feed_test {
 
   // The consumer connects, creates its slot, bumps and announces.
   run consumerUp =
-    conConnect.then(conIdentify).then(conSlotOk).then(conAnnounceRestart)
+    conConnect.then(conSlotOk).then(conAnnounceRestart)
 
   // The consumer streams the next commit of one event: append, broadcast.
   run stream1 =
-    conTakeTx.then(bufInsertNext).then(conAppendDone).then(conBroadcastNext)
+    conTakeTx.then(bufInsertNext).then(conBroadcastNext)
 
   // A fresh stream on `tables` with no Last-Event-ID, up to loop/6.
   run liveOn(tables: Set[str]): bool =
@@ -172,7 +168,7 @@ module wal_feed_test {
       .then(subPlan("s1"))
 
   run reconnect =
-    cliDisconnect("s1").then(subRelease("s1"))
+    cliDisconnect("s1")
 
   pure def ev(f: Frame): Event = match f { | EventFrame(x) => x.event | _ => NO_EVENT }
 
@@ -313,6 +309,31 @@ module wal_feed_test {
       .then(subReplan("s1"))
       .expect(subs.get("s1").replayed == [db.log[1].events[1]])
 
+  // The same tear across two transactions, each of one event: the
+  // traversal reads the first table before transaction 1 lands and the
+  // second after transaction 2 does. Making one transaction's inserts
+  // atomic would not prevent this.
+  run crossTxTornReplayTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A", "B")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(resumeOn(Set("A", "B")))
+      .then(subTraverseNext("s1"))
+      .then(dbCommitOf([TABLE_ORDER[0]], false))
+      .then(stream1)
+      .then(dbCommitOf([TABLE_ORDER[1]], false))
+      .then(stream1)
+      .then(subTraverseNext("s1"))
+      .then(subReplan("s1"))
+      .expect(subs.get("s1").replayed == [db.log[2].events[0]])
+      .then(subWriteReplayNext("s1"))
+      .expect(not(s1_noSilentGap))
+
   // The client's first read can come before the subscription exists: an
   // event committed and delivered in between reaches nobody.
   run bootstrapBeforeRegisterTest =
@@ -375,7 +396,8 @@ module wal_feed_test {
       .then(subReceive("s1"))
       .expect(and {
         clients.get("s1").lastFrame == ClosedFrame("feed_stopped"),
-        subs.get("s1").pc == "ended",
+        subs.get("s1").pc == "idle",
+        registry == Set(),
       })
 
   // A stream that passed feed_available/2 but registers after the Watcher
