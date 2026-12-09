@@ -1097,7 +1097,9 @@ defmodule Bier.Mutation do
       # everything else to an empty array". `null`, a number, a string and a
       # boolean hold no rows. `raw` is the text `[]`, not the request's own: the
       # statement reads it with `json_array_elements`, which refuses a scalar.
-      # Without `?columns=` only; with it the body is raw JSON, left as is.
+      # Without `?columns=` only; with it a scalar is still refused (400
+      # `PGRST102`), where upstream passes the raw JSON on — a divergence left
+      # as it was.
       {:ok, _scalar} when not has_columns? ->
         {:ok, %Body{rows: [], raw: "[]", shape: :array}}
 
