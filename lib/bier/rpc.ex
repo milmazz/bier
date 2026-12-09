@@ -397,9 +397,11 @@ defmodule Bier.Rpc do
   defp named_match?(fn_def, named_keys, _body) do
     param_names = MapSet.new(fn_def.args, & &1.name)
 
+    # `is_required` in `funcsSqlQuery` is `idx <= pronargs - pronargdefaults`,
+    # variadic or not: a VARIADIC parameter without a default must be sent.
     required =
       fn_def.args
-      |> Enum.reject(fn a -> a.has_default? or a.variadic? end)
+      |> Enum.reject(& &1.has_default?)
       |> MapSet.new(& &1.name)
 
     not fn_def.single_unnamed? and

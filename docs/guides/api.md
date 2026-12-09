@@ -758,7 +758,8 @@ curl "http://localhost:4040/rpc/top_rated_beers"
 A `VARIADIC` parameter (none of the brewery functions have one) is supplied
 via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
-`GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
+`GET /rpc/tag_beers?tags=hoppy&tags=juicy`. It may be left out only when it
+has a `DEFAULT`; otherwise the call is a 404 `PGRST202`.
 
 In a JSON body every value is read by PostgreSQL from the body as it was
 written, through `json_to_record` as PostgREST does: a number keeps every

@@ -437,7 +437,6 @@ defmodule Bier.Adversary.RpcTest do
              ]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "with no default is required", %{base: base} do
       # `SchemaCache.hs`: `idx <= (pronargs - pronargdefaults) -- is_required`,
       # variadic or not; `matchesParams` then needs the argument.

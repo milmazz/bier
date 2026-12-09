@@ -206,8 +206,9 @@ defmodule Bier.OpenAPI do
     %{"name" => "args", "in" => "body", "required" => true, "schema" => schema}
   end
 
-  # A VARIADIC arg or an arg with a DEFAULT is optional; everything else is required.
-  defp rpc_required?(p), do: not (p.has_default? or p.variadic?)
+  # `is_required` in `funcsSqlQuery`: only an arg with a DEFAULT is optional,
+  # a VARIADIC one included.
+  defp rpc_required?(p), do: not p.has_default?
 
   # `:methods` (set by openapi-mode = follow-privileges) trims the advertised
   # operations; nil falls back to the kind default (tables fully writable,

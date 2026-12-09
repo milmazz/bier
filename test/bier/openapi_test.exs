@@ -636,6 +636,24 @@ defmodule Bier.OpenAPITest do
                }
     end
 
+    test "a VARIADIC parameter without a default is required" do
+      doc =
+        build_fns([
+          %{
+            name: "must_have",
+            comment: nil,
+            volatility: :immutable,
+            in_params: [p("parts", "text[]", true, false)]
+          }
+        ])
+
+      assert %{"name" => "parts", "required" => true, "collectionFormat" => "multi"} =
+               hd(doc["paths"]["/rpc/must_have"]["get"]["parameters"])
+
+      assert hd(doc["paths"]["/rpc/must_have"]["post"]["parameters"])["schema"]["required"] ==
+               ["parts"]
+    end
+
     test "post body schema (1673)", %{doc: doc} do
       body = hd(doc["paths"]["/rpc/varied_arguments_openapi"]["post"]["parameters"])
       assert body["name"] == "args"
@@ -847,7 +865,7 @@ defmodule Bier.OpenAPITest do
   defp p(name, type, variadic?, has_default?),
     do: %{name: name, type: type, variadic?: variadic?, has_default?: has_default?}
 
-  defp p_var(name, type), do: p(name, type, true, false)
+  defp p_var(name, type), do: p(name, type, true, true)
 
   defp build_fns(fns), do: Bier.OpenAPI.build(build_input(%{functions: fns}))
 
