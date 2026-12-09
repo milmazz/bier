@@ -188,6 +188,17 @@ sees:
   handler**, as in PostgREST. It answers a JSON array of its rows, where it
   used to answer its first row as `application/octet-stream`; return the
   domain itself, not a set of it, to serve bytes.
+- **A function returning a media-type domain answers as in PostgREST.** A
+  function returning the `*/*` domain, asked with `Accept: application/json`
+  or `text/csv`, used to answer the JSON or CSV rendering of its value
+  (`"\\x6279…"`); it now answers the value itself, as
+  `application/octet-stream` or the `Content-Type` the function set. A
+  function returning a domain named after one media type (`"image/png"`),
+  asked with `Accept: */*` or with no `Accept`, used to answer its bytes as
+  `application/octet-stream`; that request is now the JSON rendering. Ask for
+  the type by name, or return the `*/*` domain. A call with a `select`
+  parameter is never answered by the function's own handler: it is rendered by
+  the built-in producers, whatever the function returns.
 
 ### Added
 
@@ -228,6 +239,14 @@ sees:
   bare 500.
   A `SETOF` function over a media-type domain that returned no rows was a
   bare 500 after its transaction had committed.
+  A function returning the `*/*` domain answers whatever the request accepts,
+  the vendored types aside (`application/vnd.pgrst.object+json`, the
+  nulls-stripped array, `application/vnd.pgrst.plan`): a type Bier does not
+  produce itself, such as `text/html`, was a 406. A function returning a domain
+  named after a media type answers a request for that type, as that type; that
+  was a 406 too, unless Bier produces the type itself. The body is the value as
+  PostgreSQL holds it: the bytes of a `bytea`, the text of a `text`, `json` or
+  `jsonb`.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

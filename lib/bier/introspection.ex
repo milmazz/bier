@@ -230,6 +230,10 @@ defmodule Bier.Introspection do
       `pronargdefaults` vs the trailing input args).
     * `out_args` — OUT/INOUT/TABLE columns (the result shape for record returns).
     * `ret_kind` / `ret_schema` / `ret_relation` / `ret_type` — return shape.
+    * `ret_base_type` — when the return type is a domain, the `format_type`
+      text of the type it is declared over (`"bytea"`, `"text"`, `"jsonb"`, …;
+      one level only, so a domain over a domain gives the inner domain's name);
+      `nil` otherwise.
     * `volatility` — `:immutable | :stable | :volatile` (GET is rejected for a
       volatile proc, which runs in a read-only transaction).
     * `single_unnamed?` — a single unnamed scalar/json IN parameter binds the
@@ -256,6 +260,7 @@ defmodule Bier.Introspection do
       p.proretset AS retset,
       ret_t.typtype AS ret_typtype,
       format_type(p.prorettype, NULL) AS ret_type,
+      CASE WHEN ret_t.typtype = 'd' THEN format_type(ret_t.typbasetype, NULL) END AS ret_base_type,
       p.pronargs AS nargs,
       p.pronargdefaults AS ndefaults,
       p.provolatile AS volatility,
@@ -298,6 +303,7 @@ defmodule Bier.Introspection do
          retset,
          ret_typtype,
          ret_type,
+         ret_base_type,
          _nargs,
          ndefaults,
          volatility,
@@ -346,6 +352,7 @@ defmodule Bier.Introspection do
       retset: retset,
       ret_kind: ret_kind,
       ret_type: ret_type,
+      ret_base_type: ret_base_type,
       volatility: volatility_atom(volatility),
       single_unnamed?: single_unnamed?,
       comment: comment

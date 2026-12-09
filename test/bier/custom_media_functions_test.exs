@@ -60,6 +60,16 @@ defmodule Bier.CustomMediaFunctionsTest do
           """
           CREATE FUNCTION #{@schema}.note() RETURNS #{@schema}."text/x-note" LANGUAGE sql STABLE AS
           $$ SELECT convert_to('a note', 'UTF8')::#{@schema}."text/x-note" $$
+          """,
+          ~s|CREATE DOMAIN #{@schema}."text/x-memo" AS text|,
+          ~s|CREATE DOMAIN #{@schema}."application/x-doc+json" AS json|,
+          """
+          CREATE FUNCTION #{@schema}.memo() RETURNS #{@schema}."text/x-memo" LANGUAGE sql STABLE AS
+          $$ SELECT 'a memo'::#{@schema}."text/x-memo" $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.doc() RETURNS #{@schema}."application/x-doc+json" LANGUAGE sql STABLE AS
+          $$ SELECT '{"a": 1}'::#{@schema}."application/x-doc+json" $$
           """
         ] do
       Postgrex.query!(db, sql, [])
@@ -139,6 +149,90 @@ defmodule Bier.CustomMediaFunctionsTest do
 
       assert resp.status == 406, "got #{resp.status}: #{resp.body}"
       assert Bier.json_library().decode!(resp.body)["code"] == "PGRST107"
+    end
+  end
+
+  describe "a function returning a media domain" do
+    test "the */* domain answers any Accept", %{base: base} do
+      resp = request!(:get, base <> "/rpc/page", headers: [{"accept", "text/html"}])
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+      assert resp.body == "<h1>hello</h1>"
+      assert resp.headers["content-type"] == ["text/html; charset=utf-8"]
+
+      # CustomMediaSpec: "app/bingo" is accepted and answered as octet-stream.
+      # `(routine, */*)` is looked up before the built-in handler of a type, so
+      # application/json and text/csv get the bytes too.
+      for accept <- ["app/bingo", "application/json", "text/csv"] do
+        resp = request!(:get, base <> "/rpc/plain", headers: [{"accept", accept}])
+
+        assert {resp.status, resp.body, resp.headers["content-type"]} ==
+                 {200, "bytes", ["application/octet-stream"]}
+      end
+    end
+
+    test "the */* domain does not take the vendored types", %{base: base} do
+      # `matchMT`: these keep their own handlers, "they cannot be overridden".
+      object = [{"accept", "application/vnd.pgrst.object+json"}]
+      resp = request!(:get, base <> "/rpc/plain", headers: object)
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+
+      assert resp.headers["content-type"] ==
+               ["application/vnd.pgrst.object+json; charset=utf-8"]
+
+      assert Bier.json_library().decode!(resp.body) == "\\x6279746573"
+
+      plan = [{"accept", "application/vnd.pgrst.plan+json"}]
+      resp = request!(:get, base <> "/rpc/plain", headers: plan)
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+      assert hd(resp.headers["content-type"]) =~ "application/vnd.pgrst.plan+json"
+      assert [%{"Plan" => _}] = Bier.json_library().decode!(resp.body)
+    end
+
+    test "the function is not the handler when the request has a select", %{base: base} do
+      # `lookupHandler`: both routine-keyed probes are behind `when' defaultSelect`.
+      resp = request!(:get, base <> "/rpc/page?select=x", headers: [{"accept", "text/html"}])
+
+      assert resp.status == 406, "got #{resp.status}: #{resp.body}"
+      assert Bier.json_library().decode!(resp.body)["code"] == "PGRST107"
+    end
+
+    test "a specific domain answers its own media type, as that type", %{base: base} do
+      # The body is the value as PostgreSQL sends it: a bytea's bytes, a text's
+      # text, a json's text as it was written.
+      for {function, type, body} <- [
+            {"note", "text/x-note", "a note"},
+            {"memo", "text/x-memo", "a memo"},
+            {"doc", "application/x-doc+json", ~s({"a": 1})}
+          ] do
+        resp = request!(:get, base <> "/rpc/" <> function, headers: [{"accept", type}])
+
+        assert {resp.status, resp.body, resp.headers["content-type"]} == {200, body, [type]}
+      end
+    end
+
+    test "a specific domain does not answer */*, which is the built-in JSON", %{base: base} do
+      # `lookupHandler`: nothing is keyed `(routine, */*)` for this function, so
+      # `*/*` falls through to `(anyelement, */*)`.
+      for headers <- [[], [{"accept", "*/*"}]] do
+        resp = request!(:get, base <> "/rpc/note", headers: headers)
+
+        assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+        assert resp.headers["content-type"] == ["application/json; charset=utf-8"]
+        assert Bier.json_library().decode!(resp.body) == "\\x61206e6f7465"
+      end
+
+      # The first accepted type that anything serves is the pick.
+      resp =
+        request!(:get, base <> "/rpc/note", headers: [{"accept", "text/html, text/x-note"}])
+
+      assert {resp.status, resp.body} == {200, "a note"}
+
+      json_first = [{"accept", "application/json, text/x-note"}]
+      resp = request!(:get, base <> "/rpc/note", headers: json_first)
+      assert resp.headers["content-type"] == ["application/json; charset=utf-8"]
     end
   end
 
