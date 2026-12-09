@@ -271,6 +271,57 @@ Not run yet in this commit; see the liveness commit.
 
 Not run yet in this commit; see the liveness commit.
 
+## Mutation checks
+
+Each `MUTATION` breaks one design step in the model; the property that step
+protects must then fail. Every mutation runs on the repaired design (so that
+the findings cannot be what fails) minus `event_epoch`, which would make S3
+hold by construction, with only the behaviours it needs
+switched on (`configs/mutations.qnt`), and every counterexample was read to
+confirm it shows the mutation and not F1–F3.
+
+| `MUTATION` | Design step removed | Must violate | Violated | Trace | Run |
+|---|---|---|---|---|---|
+| `no_second_plan` | `replay_after/5`'s second plan call | S2a | yes | 26 states | 8.9 M states, 50 s |
+| `announce_before_flag` | the Watcher sets the flag before it snapshots the subscribers | S4 | yes | 10 states | 23 K, 12 s |
+| `skip_post_register_check` | `stream/6`'s flag check after registering | S4 | yes | 11 states | 32 K, 12 s |
+| `replay_before_register` | registering before replaying | S1 | yes | 31 states | 179 K, 13 s |
+| `reset_per_attempt` | bump and announce only once a slot exists | S5 | yes | 5 states | 193, 12 s |
+| `reset_before_bump` | `new_generation/2` before the `stream_restarted` sends | S3 | yes | 13 states | 591 K, 14 s |
+| `broadcast_before_append` | `retain/2` before the broadcast | S6 | **no** (PASS, 286 K states, depth 37, 14 s) | — | — |
+| `broadcast_before_append` | (same) | S1 | yes | 29 states | 262 K, 14 s |
+
+Three of the rows needed the model or the configuration changed before they
+measured what they claim; each change was made after reading the passing or
+misleading run, and none touches what the as-is or repaired runs check:
+
+- `reset_per_attempt` first passed because its configuration allowed no slot
+  failure at all (`MAX_RESTARTS = 0` also bounds slot failures). With one
+  allowed it fails in 5 states.
+- `skip_post_register_check` first passed on the repaired design. The model
+  merges `feed_available/2` (in `handle/2`) into the stream's first step, so
+  with `register_before_preamble` the registration lands in the same step as
+  the first flag check and a second check can never matter. In the code,
+  authorization runs between the two, so the second check is still needed.
+  The mutation now runs without that repair (`snapshot_replay` only) and
+  fails S4.
+- `replay_before_register` first failed S1 with F1's own trace: deferring
+  registration for every stream reopens the bootstrap window that
+  `register_before_preamble` closes. The mutation now defers registration
+  only for a stream that has a replay to do (a `Last-Event-ID`), and its
+  31-state trace is the step's own failure: an event appended after the
+  traversal and broadcast before the late registration is never delivered.
+
+`broadcast_before_append` does not break S6 and cannot: live frames come out
+of a FIFO mailbox in the order the one Consumer broadcast them, whatever it
+did with the Buffer first. What the step protects is S1: a resuming stream
+can register after the broadcast and plan before the late append, so the
+event is neither replayed nor sent (29 states). S6 as the plan defined it
+(live frames only, after the replay) is guarded by the single Consumer and
+FIFO mailboxes rather than by any of the seven steps. A stronger S6 that also
+orders replayed frames against live ones would catch F2 (the stream reads
+B3, A3, B3), but it was not added in this round.
+
 ## Findings
 
 Three real findings: the two the design expected (F1, F2), and one it did
