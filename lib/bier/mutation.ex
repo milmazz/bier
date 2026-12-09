@@ -1066,6 +1066,14 @@ defmodule Bier.Mutation do
           {:error, :non_uniform}
         end
 
+      # `payloadAttributes` (`Payload.hs`): `_ -> Just emptyPJArray`, "truncate
+      # everything else to an empty array". `null`, a number, a string and a
+      # boolean hold no rows. `raw` is the text `[]`, not the request's own: the
+      # statement reads it with `json_array_elements`, which refuses a scalar.
+      # Without `?columns=` only; with it the body is raw JSON, left as is.
+      {:ok, _scalar} when not has_columns? ->
+        {:ok, %Body{rows: [], raw: "[]", shape: :array}}
+
       _ ->
         {:error, :invalid_json}
     end

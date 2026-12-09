@@ -268,6 +268,10 @@ sees:
 
 ### Fixed
 
+- **A JSON body that is `null` or a scalar holds no rows** (#193). A write
+  whose JSON body is `null`, a number, a string or a boolean writes no rows
+  (201 on `POST`, 204 on `PATCH`) instead of answering 400. An empty body and
+  a body that is not JSON are still refused (`PGRST102`).
 - **A query parameter with no `=`** (#193). `?select=id&flag` ignores `flag`
   instead of refusing it as a filter, and `Content-Location` lists it as
   `flag=`. The same goes for an empty one: a query string that ends in `&`, or
