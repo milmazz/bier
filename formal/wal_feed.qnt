@@ -107,6 +107,27 @@ module wal_feed {
     doubleAnnounce: bool,    // a bump announced twice (S5)
     failedEffects: int,      // bumps/announcements made by a failed slot attempt (S5)
     ddlDrops: int,           // relation changes (intern_relation's forget_table)
+    s3Bad: bool,             // an id: was stamped with another epoch than its event's (S3)
+    s6Bad: bool,             // a live frame was written out of commit order (S6)
+  }
+
+  // What the client has read off its stream.
+  type Frame = NoFrame | EventFrame({ event: Event, stampedEpoch: int }) | ResetFrame(str) | ClosedFrame(str)
+
+  // An SSE client following the documented contract (guide, "Resume and
+  // reset"): it resumes with the id of the last frame it received, and on
+  // any bier:reset drops that id and re-bootstraps with a plain GET.
+  type Client = {
+    tables: Set[str],      // its subscription, chosen on the first connect
+    connected: bool,
+    stopped: bool,         // told feed_stopped: never reconnects
+    connects: int,
+    bootstrapAt: int,      // length(db.log) at its last bootstrapping GET; -1 before the first
+    needsBootstrap: bool,
+    received: Set[Event],  // events received since its last reset
+    lastFrame: Frame,
+    lastId: Resume,        // Last-Event-ID it would send
+    liveHigh: Event,       // ghost (S6): latest live event written on this connection
   }
 
   // ---------------------------------------------------------------------
@@ -118,6 +139,8 @@ module wal_feed {
   var registry: Set[Registration]
   var subs: str -> Sub
   var ghost: Ghost
+  var feedStopped: bool    // Bier.Wal.feed_stopped?/1 (:persistent_term)
+  var clients: str -> Client
 
   type State = {
     db: Db,
@@ -126,6 +149,8 @@ module wal_feed {
     registry: Set[Registration],
     subs: str -> Sub,
     ghost: Ghost,
+    feedStopped: bool,
+    clients: str -> Client,
   }
 
   val S: State = {
@@ -135,6 +160,8 @@ module wal_feed {
     registry: registry,
     subs: subs,
     ghost: ghost,
+    feedStopped: feedStopped,
+    clients: clients,
   }
 
   action goto(n: State): bool = all {
@@ -144,6 +171,8 @@ module wal_feed {
     registry' = n.registry,
     subs' = n.subs,
     ghost' = n.ghost,
+    feedStopped' = n.feedStopped,
+    clients' = n.clients,
   }
 
   // ---------------------------------------------------------------------
@@ -270,7 +299,13 @@ module wal_feed {
 
   pure val INIT_GHOST: Ghost = {
     bumps: 0, resets: 0, announcedThisBump: false, doubleAnnounce: false,
-    failedEffects: 0, ddlDrops: 0,
+    failedEffects: 0, ddlDrops: 0, s3Bad: false, s6Bad: false,
+  }
+
+  pure val INIT_CLIENT: Client = {
+    tables: Set(), connected: false, stopped: false, connects: 0, bootstrapAt: -1,
+    needsBootstrap: false, received: Set(), lastFrame: NoFrame, lastId: NoResume,
+    liveHigh: NO_EVENT,
   }
 
   action init = all {
@@ -280,6 +315,8 @@ module wal_feed {
     registry' = Set(),
     subs' = SUBS.mapBy(_s => IDLE_SUB),
     ghost' = INIT_GHOST,
+    feedStopped' = false,
+    clients' = SUBS.mapBy(_s => INIT_CLIENT),
   }
 
   // ---------------------------------------------------------------------
@@ -612,6 +649,290 @@ module wal_feed {
   }
 
   // ---------------------------------------------------------------------
+  // Clients
+  // ---------------------------------------------------------------------
+
+  pure def setClient(st: State, s: str, c: Client): State = { ...st, clients: st.clients.set(s, c) }
+  pure def setSub(st: State, s: str, sb: Sub): State = { ...st, subs: st.subs.set(s, sb) }
+
+  // A frame reaches the client (chunk/2 succeeded). An event frame's id
+  // becomes its Last-Event-ID; a reset drops it and calls for a
+  // re-bootstrap; a closed frame ends the connection.
+  pure def deliver(st: State, s: str, f: Frame): State = {
+    val c = st.clients.get(s)
+    match f {
+      | EventFrame(ef) =>
+        val st1 = setClient(st, s, { ...c, received: c.received.union(Set(ef.event)), lastFrame: f,
+                                     lastId: ResumeFrom({ cursor: ef.event.cursor, epoch: ef.stampedEpoch }) })
+        if (ef.stampedEpoch != ef.event.epoch) { ...st1, ghost: { ...st1.ghost, s3Bad: true } } else st1
+      | ResetFrame(_r) =>
+        setClient(st, s, { ...c, received: Set(), needsBootstrap: true, lastId: NoResume, lastFrame: f })
+      | ClosedFrame(_r) =>
+        setClient(st, s, { ...c, lastFrame: f, connected: false, stopped: true })
+      | NoFrame => st
+    }
+  }
+
+  // A live frame (written from loop/6), checked for commit order (S6).
+  pure def deliverLive(st: State, s: str, e: Event, epoch: int): State = {
+    val st1 = deliver(st, s, EventFrame({ event: e, stampedEpoch: epoch }))
+    val c = st1.clients.get(s)
+    val outOfOrder = c.liveHigh != NO_EVENT and logLt(e, c.liveHigh)
+    val st2 = setClient(st1, s, { ...c, liveHigh: if (c.liveHigh == NO_EVENT or logLt(c.liveHigh, e)) e else c.liveHigh })
+    if (outOfOrder) { ...st2, ghost: { ...st2.ghost, s6Bad: true } } else st2
+  }
+
+  // The client's bootstrapping read (a plain GET of its tables): on its
+  // first stream at any point after the 200 and preamble arrived, and after
+  // every reset.
+  action cliBootstrap(s: str): bool = {
+    val c = clients.get(s)
+    all {
+      c.connected,
+      subs.get(s).pc != "idle",
+      c.bootstrapAt == -1 or c.needsBootstrap,
+      goto(setClient(S, s, { ...c, bootstrapAt: db.log.length(), needsBootstrap: false })),
+    }
+  }
+
+  // The client goes away (or the network does). The stream process notices
+  // on its next write; nothing it writes after this reaches the client.
+  action cliDisconnect(s: str): bool = {
+    val c = clients.get(s)
+    val sb = subs.get(s)
+    all {
+      c.connected,
+      goto(setSub(setClient(S, s, { ...c, connected: false }), s, { ...sb, pc: "ended" })),
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Subscribers (Bier.Events: stream/6, resume/3, replay/4, loop/6, release/1)
+  // ---------------------------------------------------------------------
+
+  pure val TABLE_ORDER: List[str] = TABLES.fold(List(), (l, t) => l.append(t))
+
+  // Where the subscriber reads the epoch from, and where it goes once its
+  // resume is over: under MUTATION "replay_before_register" registration
+  // moves from before the epoch read to after the replay.
+  pure val EPOCH_READ_FROM: str = if (MUTATION == "replay_before_register") "preamble_sent" else "registered"
+  pure val AFTER_RESUME: str = if (MUTATION == "replay_before_register") "registering" else "live"
+
+  pure def register(st: State, s: str): State =
+    { ...st, registry: st.registry.union(st.subs.get(s).tables.map(t => { sub: s, table: t })) }
+
+  // End the resume part with a bier:reset frame (replay/4's {:reset, reason}).
+  pure def resumeResetP(st: State, s: str, reason: str): State = {
+    val st1 = deliver(st, s, ResetFrame(reason))
+    setSub(st1, s, { ...st1.subs.get(s), pc: AFTER_RESUME, replayDone: true })
+  }
+
+  // handle/2 passed every check (auth, feed_available/2 as long as the feed
+  // is not stopped, negotiate/1), then stream/6 sent the 200 and the
+  // preamble. A new stream is a new process: an empty mailbox. The client
+  // resumes with its Last-Event-ID; with none on a reconnect it must
+  // re-bootstrap. With the "register_before_preamble" repair the stream
+  // registers in the same step.
+  action subConnectOf(s: str, tables: Set[str]): bool = {
+    val c = clients.get(s)
+    val sb = subs.get(s)
+    all {
+      sb.pc == "idle",
+      not(c.connected),
+      not(c.stopped),
+      not(feedStopped),
+      c.connects <= MAX_RECONNECTS,
+      c.connects == 0 or tables == c.tables,
+      val c1 = { ...c, tables: tables, connected: true, connects: c.connects + 1, lastFrame: NoFrame,
+                 liveHigh: NO_EVENT,
+                 needsBootstrap: c.needsBootstrap or (c.connects > 0 and c.lastId == NoResume) }
+      val sb1 = { ...IDLE_SUB, inc: sb.inc + 1, pc: "preamble_sent", tables: tables, resume: c.lastId }
+      val st1 = setSub(setClient(S, s, c1), s, sb1)
+      goto(if (REPAIRS.contains("register_before_preamble"))
+             setSub(register(st1, s), s, { ...sb1, pc: "registered" })
+           else st1),
+    }
+  }
+
+  action subConnect(s: str): bool = {
+    val c = clients.get(s)
+    nondet tables = TABLES.powerset().exclude(Set(Set())).oneOf()
+    subConnectOf(s, if (c.connects == 0) tables else c.tables)
+  }
+
+  // Events.Registry.register_table/3 for each subscribed table.
+  action subRegister(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == (if (MUTATION == "replay_before_register") "registering" else "preamble_sent"),
+      not(REPAIRS.contains("register_before_preamble")),
+      goto(setSub(register(S, s), s, { ...sb, pc: if (MUTATION == "replay_before_register") "live" else "registered" })),
+    }
+  }
+
+  // wal_epoch/2: Buffer.epoch/1, nil when the Buffer cannot answer.
+  action subReadEpoch(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == EPOCH_READ_FROM,
+      not(buffer.alive and bufferBusy(buffer)),
+      goto(setSub(S, s, { ...sb, pc: "epoch_read", epoch: if (buffer.alive) buffer.epoch else 0 })),
+    }
+  }
+
+  // The feed flag, checked again after registering; then resume/3: no
+  // Last-Event-ID means the live head. Under MUTATION
+  // "skip_post_register_check" the flag is not looked at.
+  action subCheckFlag(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == "epoch_read",
+      goto(
+        if (feedStopped and MUTATION != "skip_post_register_check") {
+          val st1 = deliver(S, s, ClosedFrame("feed_stopped"))
+          setSub(st1, s, { ...sb, pc: "ended" })
+        } else if (sb.resume == NoResume) {
+          setSub(S, s, { ...sb, pc: AFTER_RESUME, replayDone: true })
+        } else {
+          setSub(S, s, { ...sb, pc: "flag_checked" })
+        }),
+    }
+  }
+
+  // replay_from_buffer/4's Buffer.generation/1 (an exit is a reset).
+  action subReadGeneration(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == "flag_checked",
+      not(buffer.alive and bufferBusy(buffer)),
+      goto(
+        if (not(buffer.alive)) resumeResetP(S, s, "stream_restarted")
+        else setSub(S, s, { ...sb, pc: "generation_read", generation: buffer.generation })),
+    }
+  }
+
+  pure def resumeOf(sb: Sub): { cursor: Cursor, epoch: int } =
+    match sb.resume { | ResumeFrom(r) => r | NoResume => { cursor: { lsn: -1, seq: -1 }, epoch: 0 } }
+
+  // replay_after/5's first GenServer.call(server, plan).
+  action subPlan(s: str): bool = {
+    val sb = subs.get(s)
+    val r = resumeOf(sb)
+    all {
+      sb.pc == "generation_read",
+      not(buffer.alive and bufferBusy(buffer)),
+      goto(
+        if (not(buffer.alive)) resumeResetP(S, s, "stream_restarted")
+        else match replayPlan(buffer, sb.tables, r.cursor, r.epoch, sb.generation) {
+          | PlanReset(reason) => resumeResetP(S, s, reason)
+          | PlanOk =>
+            setSub(S, s, { ...sb, pc: "traversing",
+                           todo: TABLE_ORDER.select(t => sb.tables.contains(t)),
+                           gathered: Set(),
+                           planned: sb.tables.map(t => entriesAfter(buffer, t, r.cursor)).flatten() })
+        }),
+    }
+  }
+
+  // traverse/4: collect_after/4 for one table, straight from ETS in the
+  // subscriber's process, while the Buffer may be writing. A vanished
+  // table (the Buffer died) is a reset.
+  action subTraverseNext(s: str): bool = {
+    val sb = subs.get(s)
+    val r = resumeOf(sb)
+    all {
+      sb.pc == "traversing",
+      sb.todo.length() > 0,
+      goto(
+        if (not(buffer.alive)) resumeResetP(S, s, "stream_restarted")
+        else setSub(S, s, { ...sb, todo: sb.todo.tail(),
+                            gathered: sb.gathered.union(entriesAfter(buffer, sb.todo.head(), r.cursor)) })),
+    }
+  }
+
+  // replay_after/5's second plan call, after the traversal; then the
+  // collected entries, sorted. Skipped under MUTATION "no_second_plan".
+  action subReplan(s: str): bool = {
+    val sb = subs.get(s)
+    val r = resumeOf(sb)
+    val ok = setSub(S, s, { ...sb, pc: "writing_replay", replayed: sortEvents(sb.gathered), written: 0 })
+    all {
+      sb.pc == "traversing",
+      sb.todo.length() == 0,
+      MUTATION != "no_second_plan" implies not(buffer.alive and bufferBusy(buffer)),
+      goto(
+        if (MUTATION == "no_second_plan") ok
+        else if (not(buffer.alive)) resumeResetP(S, s, "stream_restarted")
+        else match replayPlan(buffer, sb.tables, r.cursor, r.epoch, sb.generation) {
+          | PlanReset(reason) => resumeResetP(S, s, reason)
+          | PlanOk => ok
+        }),
+    }
+  }
+
+  // replay/4's Enum.reduce_while: one replayed frame per step, its id
+  // stamped with sub.epoch; then on to loop/6.
+  action subWriteReplayNext(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == "writing_replay",
+      goto(
+        if (sb.written < sb.replayed.length()) {
+          val st1 = deliver(S, s, EventFrame({ event: sb.replayed[sb.written], stampedEpoch: sb.epoch }))
+          setSub(st1, s, { ...sb, written: sb.written + 1 })
+        } else {
+          setSub(S, s, { ...sb, pc: AFTER_RESUME, replayDone: true, replayed: List(), gathered: Set(), planned: Set(), written: 0 })
+        }),
+    }
+  }
+
+  // loop/6 receives the next message.
+  action subReceive(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == "live",
+      sb.mailbox.length() > 0,
+      val sb1 = { ...sb, mailbox: sb.mailbox.tail() }
+      match sb.mailbox.head() {
+        // Only what this subscription asked for is written.
+        | WalEvent(e) =>
+          goto(if (sb.tables.contains(e.table)) deliverLive(setSub(S, s, sb1), s, e, sb.epoch) else setSub(S, s, sb1))
+        // deliver_reset/7: a stream_restarted re-reads the epoch first.
+        | Reset(reason) => all {
+            reason == "stream_restarted" implies not(buffer.alive and bufferBusy(buffer)),
+            val epoch = if (reason != "stream_restarted") sb.epoch else if (buffer.alive) buffer.epoch else 0
+            goto(deliver(setSub(S, s, { ...sb1, epoch: epoch }), s, ResetFrame(reason))),
+          }
+        // close_with(conn, :feed_stopped, ...)
+        | FeedStopped =>
+          goto(deliver(setSub(S, s, { ...sb1, pc: "ended" }), s, ClosedFrame("feed_stopped")))
+      },
+    }
+  }
+
+  // The server ends the stream on its own: token expiry, revocation, a
+  // subscriber past the high-water mark. The client reconnects with its
+  // Last-Event-ID.
+  action subServerClose(s: str): bool = {
+    val sb = subs.get(s)
+    val c = clients.get(s)
+    all {
+      not(Set("idle", "ended").contains(sb.pc)),
+      goto(setSub(setClient(S, s, { ...c, connected: false }), s, { ...sb, pc: "ended" })),
+    }
+  }
+
+  // finish/4 -> release/1: unregister every table, drop the mailbox. (The
+  // process itself goes away: table streams send Connection: close.)
+  action subRelease(s: str): bool = {
+    val sb = subs.get(s)
+    all {
+      sb.pc == "ended",
+      goto({ ...setSub(S, s, { ...IDLE_SUB, inc: sb.inc }), registry: registry.filter(r => r.sub != s) }),
+    }
+  }
+
+  // ---------------------------------------------------------------------
   // Step
   // ---------------------------------------------------------------------
   action consumerStep = any {
@@ -636,11 +957,33 @@ module wal_feed {
     bufRestart,
   }
 
+  action subscriberStep(s: str): bool = any {
+    subConnect(s),
+    subRegister(s),
+    subReadEpoch(s),
+    subCheckFlag(s),
+    subReadGeneration(s),
+    subPlan(s),
+    subTraverseNext(s),
+    subReplan(s),
+    subWriteReplayNext(s),
+    subReceive(s),
+    subServerClose(s),
+    subRelease(s),
+  }
+
+  action clientStep(s: str): bool = any {
+    cliBootstrap(s),
+    cliDisconnect(s),
+  }
+
   action step = any {
     dbCommit,
     dbFailover,
     bufferStep,
     consumerStep,
+    nondet s = SUBS.oneOf()
+    any { subscriberStep(s), clientStep(s) },
   }
 
   // ---------------------------------------------------------------------

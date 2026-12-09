@@ -6,7 +6,7 @@ module wal_feed_test {
     SUBS = Set("s1"),
     MAX_TXS = 3,
     MAX_TX_EVENTS = 2,
-    RING_LIMIT = 1,
+    RING_LIMIT = 2,
     MAX_RESTARTS = 2,
     MAX_BUFFER_CRASHES = 1,
     MAX_RECONNECTS = 1,
@@ -17,8 +17,8 @@ module wal_feed_test {
 
   // --- Task 2: Database and Buffer -------------------------------------
 
-  // Two single-event transactions on "A" with RING_LIMIT=1: the ring keeps
-  // only the second, and oldest("A") names it (Buffer.evict/2).
+  // Three single-event transactions on "A" with RING_LIMIT=2: the ring
+  // keeps the last two, and oldest("A") names the second (Buffer.evict/2).
   run appendThenEvictTest =
     init
       .then(dbCommitOf(["A"], false))
@@ -27,8 +27,12 @@ module wal_feed_test {
       .then(dbCommitOf(["A"], false))
       .then(bufAppendStart(db.log[1].events))
       .then(bufInsertNext)
+      .expect(buffer.oldest.get("A") == NoRecord)
+      .then(dbCommitOf(["A"], false))
+      .then(bufAppendStart(db.log[2].events))
+      .then(bufInsertNext)
       .expect(and {
-        buffer.ring == Set(db.log[1].events[0]),
+        buffer.ring == Set(db.log[1].events[0], db.log[2].events[0]),
         buffer.oldest.get("A") == At(db.log[1].events[0].cursor),
       })
 
@@ -140,4 +144,218 @@ module wal_feed_test {
       .then(conSlotOk)
       .then(conCrash)
       .expect(and { ghost.bumps == 1, ghost.resets == 0, consumer.phase == "disconnected" })
+
+  // --- Task 4: Subscriber and Client -----------------------------------
+
+  // The consumer connects, creates its slot, bumps and announces.
+  run consumerUp =
+    conConnect.then(conIdentify).then(conSlotOk).then(conAnnounceRestart)
+
+  // The consumer streams the next commit of one event: append, broadcast.
+  run stream1 =
+    conTakeTx.then(bufInsertNext).then(conAppendDone).then(conBroadcastNext)
+
+  // A fresh stream on `tables` with no Last-Event-ID, up to loop/6.
+  run liveOn(tables: Set[str]): bool =
+    subConnectOf("s1", tables)
+      .then(subRegister("s1"))
+      .then(subReadEpoch("s1"))
+      .then(subCheckFlag("s1"))
+
+  // A resuming stream, up to the first plan call.
+  run resumeOn(tables: Set[str]): bool =
+    subConnectOf("s1", tables)
+      .then(subRegister("s1"))
+      .then(subReadEpoch("s1"))
+      .then(subCheckFlag("s1"))
+      .then(subReadGeneration("s1"))
+      .then(subPlan("s1"))
+
+  run reconnect =
+    cliDisconnect("s1").then(subRelease("s1"))
+
+  pure def ev(f: Frame): Event = match f { | EventFrame(x) => x.event | _ => NO_EVENT }
+
+  // Live frames arrive in commit order.
+  run liveDeliveryInOrderTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .expect(subs.get("s1").pc == "live")
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .expect(ev(clients.get("s1").lastFrame) == db.log[0].events[0])
+      .then(subReceive("s1"))
+      .expect(and {
+        ev(clients.get("s1").lastFrame) == db.log[1].events[0],
+        clients.get("s1").received == Set(db.log[0].events[0], db.log[1].events[0]),
+        not(ghost.s6Bad),
+        not(ghost.s3Bad),
+      })
+
+  // A resume replays everything after its cursor, sorted.
+  run resumeReplaysAfterCursorTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A", "B")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(dbCommitOf(["B"], false))
+      .then(stream1)
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(resumeOn(Set("A", "B")))
+      .then(subTraverseNext("s1"))
+      .then(subTraverseNext("s1"))
+      .then(subReplan("s1"))
+      .expect(subs.get("s1").replayed == [db.log[1].events[0], db.log[2].events[0]])
+
+  // A cursor from before a consumer restart resets stream_restarted.
+  run resumeBelowFloorResetsTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(conDisconnect)
+      .then(consumerUp)
+      .then(resumeOn(Set("A")))
+      .expect(and {
+        clients.get("s1").lastFrame == ResetFrame("stream_restarted"),
+        clients.get("s1").needsBootstrap,
+        subs.get("s1").pc == "live",
+      })
+
+  // An eviction between the two plan calls turns the replay into a reset.
+  run evictionDuringReplayResetsTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(resumeOn(Set("A")))
+      .expect(subs.get("s1").pc == "traversing")
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subTraverseNext("s1"))
+      .then(subReplan("s1"))
+      .expect(and {
+        clients.get("s1").lastFrame == ResetFrame("history_evicted"),
+        clients.get("s1").received == Set(),
+      })
+
+  // An event appended and broadcast between registration and the plan is
+  // replayed and then delivered live again: a duplicate, not a gap.
+  run duplicateWindowTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(subConnectOf("s1", Set("A")))
+      .then(subRegister("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReadEpoch("s1"))
+      .then(subCheckFlag("s1"))
+      .then(subReadGeneration("s1"))
+      .then(subPlan("s1"))
+      .then(subTraverseNext("s1"))
+      .then(subReplan("s1"))
+      .then(subWriteReplayNext("s1"))
+      .expect(ev(clients.get("s1").lastFrame) == db.log[1].events[0])
+      .then(subWriteReplayNext("s1"))
+      .then(subReceive("s1"))
+      .expect(and {
+        ev(clients.get("s1").lastFrame) == db.log[1].events[0],
+        clients.get("s1").received == Set(db.log[0].events[0], db.log[1].events[0]),
+      })
+
+  // The suspect: a subscriber on two tables resumes while a transaction
+  // with event 0 on the first-traversed table and event 1 on the other is
+  // being inserted. The traversal reads the first table before event 0
+  // lands and the second after event 1 does: the replay holds event 1 only,
+  // and the second plan call sees nothing wrong.
+  run suspectTornReplayTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A", "B")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(dbCommitOf([TABLE_ORDER[0], TABLE_ORDER[1]], false))
+      .then(resumeOn(Set("A", "B")))
+      .then(subTraverseNext("s1"))
+      .then(conTakeTx)
+      .then(bufInsertNext)
+      .then(bufInsertNext)
+      .then(subTraverseNext("s1"))
+      .then(subReplan("s1"))
+      .expect(subs.get("s1").replayed == [db.log[1].events[1]])
+
+  // The client's first read can come before the subscription exists: an
+  // event committed and delivered in between reaches nobody.
+  run bootstrapBeforeRegisterTest =
+    init
+      .then(consumerUp)
+      .then(subConnectOf("s1", Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subRegister("s1"))
+      .expect(and {
+        clients.get("s1").bootstrapAt == 0,
+        subs.get("s1").mailbox == [],
+        clients.get("s1").received == Set(),
+      })
+
+  // release/1 unregisters and drops the mailbox; the next stream starts
+  // with nothing and is not registered until it registers.
+  run reconnectStartsWithEmptyMailboxTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .expect(subs.get("s1").mailbox.length() == 1)
+      .then(reconnect)
+      .then(subConnectOf("s1", Set("A")))
+      .expect(and { subs.get("s1").mailbox == [], registry == Set() })
+      .then(subRegister("s1"))
+      .expect(registry == Set({ sub: "s1", table: "A" }))
+
+  // The Buffer dying between the plan and the traversal is a reset.
+  run bufferCrashDuringReplayResetsTest =
+    init
+      .then(consumerUp)
+      .then(liveOn(Set("A")))
+      .then(cliBootstrap("s1"))
+      .then(dbCommitOf(["A"], false))
+      .then(stream1)
+      .then(subReceive("s1"))
+      .then(reconnect)
+      .then(resumeOn(Set("A")))
+      .then(bufCrash)
+      .then(subTraverseNext("s1"))
+      .expect(clients.get("s1").lastFrame == ResetFrame("stream_restarted"))
 }
