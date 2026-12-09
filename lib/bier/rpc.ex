@@ -346,7 +346,21 @@ defmodule Bier.Rpc do
     # satisfies come first; only when there is none does a single unnamed
     # parameter take the whole body. Either way, more than one candidate is not
     # a choice to make for the client — it is a 300 PGRST203.
-    case Enum.filter(overloads, &named_match?(&1, named_keys, body)) do
+    #
+    # Leftover non-param keys are result filters only for a setof/table
+    # relation result; for scalar/composite returns an unknown param is an
+    # unresolvable signature, matching PostgREST — `matchesParams` compares the
+    # whole key set, so such a request matches NO named overload. The rule sits
+    # in this first filter, before the candidates are counted: two overloads
+    # that both lack the argument are not a choice between them, and a body
+    # whose keys fit no named overload falls through to the whole-body one.
+    named_candidates =
+      Enum.filter(overloads, fn fn_def ->
+        named_match?(fn_def, named_keys, body) and
+          (no_extra_keys? or fn_def.ret_kind == :setof_rel)
+      end)
+
+    case named_candidates do
       [] ->
         case Enum.filter(overloads, &takes_body?(&1, body)) do
           [fn_def] -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
@@ -354,21 +368,12 @@ defmodule Bier.Rpc do
           candidates -> {:ambiguous, candidates}
         end
 
-      # Leftover non-param keys are result filters only for a setof/table
-      # relation result; for scalar/composite returns an unknown param is an
-      # unresolvable signature (PGRST202), matching PostgREST — `matchesParams`
-      # compares the whole key set, so such a request matches NO overload. That
-      # is judged before the candidates are counted: two overloads that both
-      # lack the argument are a 404, not a choice between them.
       candidates ->
-        candidates
-        |> Enum.filter(&(no_extra_keys? or &1.ret_kind == :setof_rel))
-        |> named_choice(named)
+        named_choice(candidates, named)
     end
   end
 
   defp named_choice([match], named), do: {:ok, match, bind_named_args(match, named)}
-  defp named_choice([], _named), do: :error
   defp named_choice(several, _named), do: {:ambiguous, several}
 
   # A single unnamed parameter takes the whole body only when its type is the
@@ -384,7 +389,7 @@ defmodule Bier.Rpc do
   defp body_types({:single_unnamed_text, _raw, kind}), do: [kind]
 
   # An overload matches when every supplied key is one of its IN params and every
-  # required (no-default, non-variadic) IN param is supplied.
+  # required (no-default) IN param is supplied.
   #
   # A body that is one whole value (`text/plain`, `text/xml`, octet-stream) is
   # not an argument list, so a routine WITHOUT parameters is not a match for it

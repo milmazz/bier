@@ -176,6 +176,8 @@ sees:
 - **Calls, the follow-ups** (#191, #193, #196). A `VARIADIC` parameter with no
   default is required: leaving it out is a 404 `PGRST202` (it was
   PostgreSQL's `42883`), and the OpenAPI document marks it `required`.
+  With a whole-body overload beside named ones (`f(json)`, `f(a int)`), a
+  body whose keys fit no named overload is passed to `f(json)`; it was a 404.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

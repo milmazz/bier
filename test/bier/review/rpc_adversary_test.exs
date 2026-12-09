@@ -190,7 +190,11 @@ defmodule Bier.Adversary.RpcTest do
             PERFORM set_config('response.status', s, true);
             RETURN 'payload';
           END $$
-          """
+          """,
+
+          # ---- calls follow-ups (#191, #193, #196) ----
+          "CREATE FUNCTION #{@schema}.ov_empty() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'none' $$",
+          "CREATE FUNCTION #{@schema}.ov_empty(json) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'body:' || $1::text $$"
         ] do
       Postgrex.query!(db, sql, [])
     end
@@ -483,6 +487,18 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "ov_body", %{a: 1})) == "named"
       assert ok!(call_raw!(base, "ov_body", ~s({"z": 1}))) == ~s(body:{"z": 1})
       assert ok!(call_raw!(base, "ov_body", "[1, 2]")) == "body:[1, 2]"
+    end
+
+    test "keys that fit no named overload fall through to the one that takes the whole body",
+         %{base: base} do
+      # `matchesParams` compares the whole key set: `ov_body(a)` does not match
+      # {a, z} and `ov_empty()` does not match {k}, so `findProc` falls back.
+      assert ok!(call_raw!(base, "ov_body", ~s({"a": 1, "z": 2}))) == ~s(body:{"a": 1, "z": 2})
+      assert ok!(call_raw!(base, "ov_empty", ~s({"k": 1}))) == ~s(body:{"k": 1})
+
+      # A named match still comes first, and a GET never binds a body.
+      assert ok!(call_raw!(base, "ov_empty", "{}")) == "none"
+      assert ok!(get!(base, "/rpc/ov_empty")) == "none"
     end
 
     test "the content type picks among routines that take the whole body", %{base: base} do
