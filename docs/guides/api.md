@@ -673,7 +673,8 @@ Violations return:
 
 * `limit`/`offset` present — 400 `PGRST114`.
 * Filter is not exactly the PK columns with `eq` — 405 `PGRST105`.
-* Payload PK differs from the URL PK — 400 `PGRST115`.
+* Payload PK differs from the URL PK, or the statement does not write
+  exactly one row (a key written twice in the body, say) — 400 `PGRST115`.
 * Table has no primary key — 405 `PGRST105`.
 
 ### DELETE
@@ -759,14 +760,19 @@ via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
 `GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
 
-In a JSON body a value keeps its structure on the way to the parameter, as it
-does through PostgREST's `json_to_record`: an array becomes a PostgreSQL array
+In a JSON body every value is read by PostgreSQL from the body as it was
+written, through `json_to_record` as PostgREST does: a number keeps every
+digit it was sent with, an array becomes a PostgreSQL array
 (`{"ids": [1, 2, 3]}` for `ids int[]`, nested arrays for more dimensions), an
 object becomes a composite, `null` is SQL `NULL`, and a `json`/`jsonb`
 parameter receives the value as JSON — so `{"data": "hello"}` hands a `jsonb`
-parameter the JSON string `"hello"`. A scalar for any other parameter type is
-cast from its text, so PostgreSQL's own literal syntax still works
-(`{"ids": "{1,2,3}"}`).
+parameter the JSON string `"hello"`, and a `json` parameter receives the
+client's own text, key order and spacing included. A string for any other
+parameter type is read by that type's input function, so PostgreSQL's own
+literal syntax still works (`{"ids": "{1,2,3}"}`). A `VARIADIC` parameter
+takes a JSON array (or a string that is an array literal), and `null` is SQL
+`NULL` (a NULL array); any other JSON value for it is PostgreSQL's 400. An
+array body is read from its first element.
 
 A function with a **single unnamed parameter** takes the whole request body
 instead, when the body's content type matches the parameter's type:
@@ -942,7 +948,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST107` | 406 | No acceptable media type for the `Accept` header. |
 | `PGRST108` | 400 | A filter/order references an embed path not present in `select`. |
 | `PGRST114` | 400 | `limit`/`offset` supplied on `PUT`. |
-| `PGRST115` | 400 | `PUT` payload primary key does not match the URL's. |
+| `PGRST115` | 400 | `PUT` payload primary key does not match the URL's, or the statement did not write exactly one row. |
 | `PGRST116` | 406 | Singular request (`vnd.pgrst.object+json`) resolved to other than exactly one row. |
 | `PGRST117` | 405 | Unsupported HTTP method on a relation. |
 | `PGRST118` | 400 | A related `order=` targets a relation that is not many-to-one/one-to-one. |

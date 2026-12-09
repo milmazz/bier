@@ -193,10 +193,12 @@ defmodule Bier.Rpc do
   # ---- argument collection -------------------------------------------------
 
   # Collect the caller-supplied argument values, keyed by name. Values are kept
-  # as `{:scalar, string}` or `{:list, [string]}` (repeated GET params / POST
-  # arrays). The special `:single_unnamed` value carries the raw POST body. The
-  # second element of the {:ok, ...} tuple is the *reserved* query params (the
-  # query string with arg params removed) for shaping setof results.
+  # as `{:scalar, string}` or `{:list, [string]}` (repeated GET params / form
+  # fields), or as `{:body, raw, at}` for a key of a JSON body, which is read
+  # from the raw body itself. The special `:single_unnamed` value carries the
+  # raw POST body. The second element of the {:ok, ...} tuple is the *reserved*
+  # query params (the query string with arg params removed) for shaping setof
+  # results.
   # OPTIONS resolves the routine through the same read-invocation path PostgREST
   # uses for it (`ActRoutineInfo … (InvRead True)`), so its arguments come from
   # the query string like a GET's.
@@ -246,14 +248,16 @@ defmodule Bier.Rpc do
 
   # A JSON invocation binds the body object's top-level keys as named arguments,
   # and keeps the raw body around as the single-unnamed-json/jsonb fallback.
+  # The decoded body only says which keys there are: each argument's value is
+  # read by PostgreSQL from the body as it was sent (`call_arg/2`).
   defp json_body_args(raw) do
-    case Bier.json_library().decode(raw) do
+    case Bier.JsonBody.decode(raw) do
       {:ok, map} when is_map(map) ->
-        {:ok, body_object_args(map, raw)}
+        {:ok, body_object_args(map, raw, :object)}
 
       # An array body binds only its first object (PostgREST RpcSpec L860).
       {:ok, [first | _]} when is_map(first) ->
-        {:ok, body_object_args(first, raw)}
+        {:ok, body_object_args(first, raw, :first)}
 
       {:ok, _other} ->
         # Non-object body: only consumable by a single unnamed json param.
@@ -306,9 +310,11 @@ defmodule Bier.Rpc do
     end
   end
 
-  defp body_object_args(map, raw) do
+  # `at` says where the keys are: `:object` for an object body, `:first` for
+  # the first element of an array body.
+  defp body_object_args(map, raw, at) do
     map
-    |> Map.new(fn {k, v} -> {k, {:json, v}} end)
+    |> Map.new(fn {k, _v} -> {k, {:body, raw, at}} end)
     |> Map.put(:__body__, {:single_unnamed, raw})
   end
 
@@ -428,37 +434,15 @@ defmodule Bier.Rpc do
   end
 
   # Normalize a supplied value to a binding instruction.
+  #   * a key of a JSON body: read by PostgreSQL from the body itself
+  #     (`call_arg/2`), whatever the parameter's type.
   #   * variadic arg: always a list of strings.
   #   * scalar arg: a single string (repeated GET params -> last wins).
-  #   * json body value: bound as a typed literal (encode non-strings to JSON).
+  defp coerce_value(_arg, {:body, _raw, _at} = value), do: value
   defp coerce_value(%{variadic?: true}, {:list, list}), do: {:list, list}
   defp coerce_value(%{variadic?: true}, {:scalar, v}), do: {:list, [v]}
-
-  defp coerce_value(%{variadic?: true}, {:json, list}) when is_list(list),
-    do: {:list, Enum.map(list, &to_text/1)}
-
-  defp coerce_value(%{variadic?: true}, {:json, v}), do: {:list, [to_text(v)]}
-
   defp coerce_value(_arg, {:list, list}), do: {:scalar, List.last(list)}
   defp coerce_value(_arg, {:scalar, v}), do: {:scalar, v}
-  defp coerce_value(_arg, {:json, nil}), do: {:scalar, nil}
-
-  # A `json`/`jsonb` parameter receives the JSON value itself — a string stays
-  # a JSON string — and an array or object keeps its structure for whatever
-  # type the parameter has (`{:json_value, _}` in `call_arg/2`). Only a scalar
-  # bound for a non-JSON parameter is text to be cast.
-  defp coerce_value(%{type: type}, {:json, v}) when type in ["json", "jsonb"],
-    do: {:json_value, v}
-
-  defp coerce_value(_arg, {:json, v}) when is_list(v) or is_map(v), do: {:json_value, v}
-  defp coerce_value(_arg, {:json, v}), do: {:scalar, to_text(v)}
-
-  # A JSON `null` stays `nil` and is bound as SQL NULL: encoding it would hand
-  # the function the four-character string `null`.
-  defp to_text(nil), do: nil
-  defp to_text(v) when is_binary(v), do: v
-  defp to_text(v) when is_number(v) or is_boolean(v), do: to_string(v)
-  defp to_text(v), do: Bier.json_library().encode!(v)
 
   # ---- running the resolved function ---------------------------------------
 
@@ -892,9 +876,39 @@ defmodule Bier.Rpc do
 
   # Build the positional `$n` argument list for the function call, applying
   # VARIADIC / keyword-call syntax. Variadic args are bound as a typed array.
+  #
+  # A JSON body is bound once, as `$1`, and every argument taken from it reads
+  # its own key from that one parameter; the other arguments number from `$2`.
   defp build_call_args(args) do
-    {parts, {params, _idx}} = Enum.map_reduce(args, {[], 1}, &call_arg/2)
+    {initial, start} =
+      case Enum.find_value(args, &body_raw/1) do
+        nil -> {[], 1}
+        raw -> {[raw], 2}
+      end
+
+    {parts, {params, _idx}} = Enum.map_reduce(args, {initial, start}, &call_arg/2)
     {Enum.join(parts, ", "), Enum.reverse(params)}
+  end
+
+  defp body_raw({_name, _type, _variadic?, {:body, raw, _at}}), do: raw
+  defp body_raw(_arg), do: nil
+
+  # A key of a JSON body: `json_to_record` reads it from the body as the client
+  # wrote it and converts it to the parameter's type, as upstream does for the
+  # whole body (`callPlanToQuery`). A number keeps every digit, an array becomes
+  # an array of any dimension, an object a composite, a string is read by the
+  # type's input function, `json` keeps the client's text, and JSON `null` is
+  # SQL NULL. Each argument is a scalar subquery over the one bound body, so the
+  # call can be rendered wherever `build_call_args/1`'s callers put it.
+  defp call_arg({name, type, variadic?, {:body, _raw, at}}, {params, idx}) do
+    column = QueryExecutor.quote_ident(name)
+
+    sql =
+      "(SELECT #{column} FROM json_to_record(#{body_json(at)}) " <>
+        "AS _(#{column} #{QueryExecutor.quote_type(cast_type(type))}))"
+
+    prefix = if variadic?, do: "VARIADIC ", else: ""
+    {prefix <> keyword_call(name, sql), {params, idx}}
   end
 
   # Bind the values as a `text[]` parameter and cast THAT to the parameter's
@@ -907,20 +921,6 @@ defmodule Bier.Rpc do
 
     {"VARIADIC " <> keyword_call(name, "($#{idx}::text[])::#{cast_type(type)}"),
      {[Enum.map(list, &text_param/1) | params], idx + 1}}
-  end
-
-  # A structured JSON value (or any value for a `json`/`jsonb` parameter): let
-  # `json_to_record` convert it to the parameter's type, exactly as upstream
-  # does for the whole body (`callPlanToQuery`). An array becomes an array of
-  # any dimension, an object a composite, and JSON stays JSON.
-  defp call_arg({name, type, _variadic?, {:json_value, value}}, {params, idx}) do
-    json = Bier.json_library().encode!(%{"pgrst_v" => value})
-
-    {keyword_call(
-       name,
-       "(SELECT pgrst_v FROM json_to_record(($#{idx}::text)::json) " <>
-         "AS _(pgrst_v #{cast_type(type)}))"
-     ), {[json | params], idx + 1}}
   end
 
   # Raw binary (octet-stream) bound through a real parameter and cast to the
@@ -941,6 +941,11 @@ defmodule Bier.Rpc do
      {[text_param(scalar_value(value)) | params], idx + 1}}
   end
 
+  # An array body is read from its first element; `-> 0` keeps that element's
+  # text as the client wrote it.
+  defp body_json(:object), do: "($1::text)::json"
+  defp body_json(:first), do: "(($1::text)::json) -> 0"
+
   # The type an argument is cast to. `format_type/2` names a `char(n)` or
   # `bit(n)` parameter by its bare name, which as a cast target means a length
   # of ONE: `by_country(code char(3))` was handed `U` for `USA`. Upstream maps
@@ -950,8 +955,6 @@ defmodule Bier.Rpc do
   # `varbit` and `bpchar` — the unbounded forms of the same types (#176, #177).
   defp cast_type(type), do: QueryExecutor.unmodified_type(type)
 
-  # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
-  defp text_param(nil), do: nil
   defp text_param(value), do: to_string(value)
 
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;

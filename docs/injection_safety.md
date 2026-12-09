@@ -118,10 +118,16 @@ its modifier: `bind/3` passes it through `unmodified_type/1` first, so
 `character varying(3)` reaches the cast as `character varying` and a value too
 long for the column is refused by the column rather than cut by the cast.
 `Mutation`'s `type_cast/1` does the same for a write's target columns, and
-`Rpc`'s `call_arg/2` interpolates argument types verbatim from `pg_proc`.
+`Rpc`'s `call_arg/2` interpolates argument types verbatim from `pg_proc` in
+every clause but one: query-string and form arguments, and a whole body bound
+to a single unnamed parameter (octet-stream, `text/plain`, `text/xml`, JSON).
+The exception is an argument read from a key of a JSON body, whose type goes
+through `quote_type/1`.
 None of the three ever sees a request's text — and none may: these charsets
-admit `"`, and the suffix is open-ended. (The set-returning RPC path routes its
-arguments through `QueryExecutor.bind/3`.)
+admit `"`, and the suffix is open-ended. (A call returning `SETOF` a relation
+renders its arguments in `call_arg/2` like every other call, and hands them to
+`QueryExecutor.build_function/7` as `{:prebuilt, sql, params}` —
+`prebuilt_args/1` in `Rpc`, `build_function_args/2` in `QueryExecutor`.)
 
 ## Site-by-site
 
@@ -132,26 +138,38 @@ JSON-path arrow: `->>` is `:text`, `->` is `jsonb`), and `in` lists bind
 each element individually. Domain columns with a `text` data representation
 bind `$n` and parse it through the domain's cast function.
 
-**`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A named
-scalar binds `($n::text)::<argtype>` so Postgres coerces the raw string
-server-side; a variadic one binds its values as `($n::text[])::<argtype>`; a
-raw octet-stream body binds `$n::<argtype>` (the driver sends the bytes as
-they are); and a structured JSON value, or any value for a `json`/`jsonb`
-parameter, is bound as JSON text and converted by
-`json_to_record(($n::text)::json) AS _(pgrst_v <argtype>)`. Argument names are
-rendered with `"name" => …` keyword-call syntax through
-`QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
+**`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A JSON
+body is bound once, as `$1`, the text the client sent, and each argument taken
+from it is the scalar subquery
+`(SELECT "name" FROM json_to_record(($1::text)::json) AS _("name" <argtype>))`
+(for an array body, `json_to_record((($1::text)::json) -> 0)`, its first
+element), with the name through `QueryExecutor.quote_ident/1` and the type
+through `QueryExecutor.quote_type/1`; a `VARIADIC` parameter gets `VARIADIC `
+in front. From a query string or a form body, a named scalar binds
+`($n::text)::<argtype>` so Postgres coerces the raw string server-side, and a
+variadic one binds its values as `($n::text[])::<argtype>`; a raw
+octet-stream body binds `$n::<argtype>` (the driver sends the bytes as they
+are). Argument names are rendered with `"name" => …` keyword-call syntax
+through `QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
 
-**`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`set_clause`/`where_clause`) —
-payload *values* never appear in the SQL text at all: the whole JSON body is
-encoded and bound as one `$1::text::jsonb` parameter, and each target column
-is extracted per row by `extract_expr/4` as `(_e ->> '<col>')::<type>`
-(`->` without a cast for `json`/`jsonb` columns; the write-representation
-cast function for domains). The extraction key goes through `pg_literal/1`
-and the cast through `type_cast/1`. `where_clause/3` reuses
-`QueryExecutor.render_node/2`, so mutation filters follow the read-path rules
-above. The only verbatim interpolation is the column DEFAULT used by
-`missing=default` — taken from `pg_catalog`, not the request.
+**`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`body_source`/`set_clause`/
+`where_clause`) — payload *values* never appear in the SQL text at all. An
+INSERT, an upsert, a PUT and an UPDATE bind the body once, as `$1`, the text
+the client sent (a CSV or form body: its rows encoded once as JSON), cast as
+`($1::text)::json` — or `($1::text)::jsonb` under `missing=default` — and read
+by `json_to_record`/`json_to_recordset` (`jsonb_to_record(set)` under
+`missing=default`) with a column definition list `AS _("<col>" <type>, …)`
+whose names go through `quote_ident/1` and whose types go through
+`type_cast/1` (a column with a write-representation cast is read as `json`
+and passed to that cast function). The only catalog text interpolated is the
+column DEFAULT used by `missing=default`, merged in through
+`jsonb_build_object('<col>', <default>, …)` with its key through
+`pg_literal/1` — taken from `pg_catalog`, not the request. A PUT's conditions
+are the URL's key filters, rendered against `pgrst_body` by
+`where_clause/4`, which reuses `QueryExecutor.render_node/2`, so they and every
+other mutation filter follow the read-path rules above. An UPDATE's
+`set_clause/4` only copies each column out of that source
+(`"<col>" = pgrst_body."<col>"`).
 
 ## Where `pg_literal/1` remains
 

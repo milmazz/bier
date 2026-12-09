@@ -76,6 +76,53 @@ sees:
   or `max-affected` no longer commits first; overloads a request does not tell
   apart are a 300 `PGRST203` instead of the first one found; a JSON array or
   object argument reaches the parameter as an array or a composite.
+- **A JSON value that is not an array for a `VARIADIC` parameter is a 400
+  `22P02`.** It was taken as a one-element list. JSON `null` for it is now a
+  NULL array, where it was an array of one NULL (`{"parts": null}` for
+  `join_all` answered `"∅"` and now answers `null`).
+- **A JSON string for a `VARIADIC` parameter is read as the array literal it
+  spells**: `{"parts": "{a,b}"}` was one element and is two, and a string
+  that is no array literal is a 400 `22P02`.
+- A `json` parameter receives the body's own text (key order, spacing, the
+  spelling of a number) where it received a re-serialized one.
+- A `json` column written by `POST`, `PUT` or `PATCH` stores the body's own
+  text (key order, spacing) where it stored a re-serialized one, except under
+  `Prefer: missing=default`, where the body is read as `jsonb`, and a column's
+  `DEFAULT` reaches a `json` column through `jsonb` too, so a default's key
+  order and spacing are not kept.
+- A key written twice in an object of a `POST`, `PUT` or `PATCH` body, or of
+  the body of a call (`/rpc`), is written, or passed, with its last value, as
+  PostgreSQL reads it; it was the first (`{"t": "a", "t": "b"}` for a `text`
+  parameter gave `a` and gives `b`). A
+  `PUT` still matches the URL's key against the first occurrence before the
+  write, so `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400
+  `PGRST115` (where PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400
+  `PGRST115` too, because the statement then writes no row.
+- **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
+  column is SQL NULL**, where it was stored as the JSON value `null`:
+  `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
+  (`23502`). Rows written before the upgrade keep the JSON `null`.
+- **Under `Prefer: missing=default`, the default of every column the write
+  names (`?columns=`, or else the body's keys) is computed for every element
+  of the body**, also for an element that carries the key (its value then
+  replaces the default). A `nextval`
+  default advances its sequence once per element, so a bulk insert that
+  supplies its own keys leaves a gap.
+- A `PUT` whose statement does not write exactly one row is a 400 `PGRST115`.
+- A `PUT` with an array body has every element read by PostgreSQL, also those
+  the URL does not name, so a value that does not cast in one of them is a
+  400 where it was ignored.
+- A `PUT` whose `?columns=` leaves out a key column is a 400 `42703`, where it
+  was a 400 `23502`: the URL's key is matched against a column the body is
+  not read for. PostgREST ignores `?columns=` on `PUT`.
+- A `PATCH` whose body is `[]` with `?columns=` changes no row. It set those
+  columns to NULL in every row it matched.
+- A `PATCH` with an array body still updates from the first element, but
+  every element is read by PostgreSQL first, so a value that does not cast in
+  a later element is a 400 where it was ignored.
+- A scalar for a parameter of a polymorphic type (`anyelement`) is refused
+  with 400 `42P16`, as in PostgREST: a column definition list takes no
+  pseudo-type. It used to be passed as `text`.
 - **A call's body is read by its `Content-Type`, as in PostgREST.** JSON sent
   as `text/plain` (a way to avoid a CORS preflight) is no longer parsed as
   JSON: the body is the value of a single unnamed `text` parameter, and a 404
@@ -182,6 +229,25 @@ sees:
   Overloads a request cannot tell apart answer 300 `PGRST203`; `text/plain`
   and `text/xml` bodies bind to a single unnamed parameter of that type; a
   routine's name is percent-decoded.
+- **A call reads its arguments from the JSON body as it was sent** (#192,
+  #196). The body was decoded in Elixir and re-encoded, which lost digits
+  (`12345678901234567890.123456789` reached a `numeric` parameter as
+  `12345678901234567000`, `0.10` as `0.1`), refused a number no float can hold
+  (`1e400` was a 400 `PGRST102`), re-serialized an array, an object or the
+  value for a `json` parameter (`[1, "two"]` reached a `text` parameter as
+  `[1,"two"]`), and handed a `jsonb[]` variadic or a domain over `jsonb` a bare
+  string where a JSON string was sent (a 400 `22P02`). The body is now bound
+  once and each argument read from it by `json_to_record`, as in PostgREST.
+- **`POST`, `PUT` and `PATCH` write the JSON body as it was sent** (#192).
+  The body was decoded in Elixir and re-encoded, so a number lost digits
+  (`12345678901234567890.123456789` reached a `numeric` column as
+  `12345678901234567000`), a number no float can hold (`1e400`) was a 400
+  `PGRST102`, and a JSON array or object for an array or composite column was
+  a 400 `22P02`. The body is now bound once and read by
+  `json_to_record`/`json_to_recordset`, as in PostgREST: numbers keep their
+  digits, a JSON array reaches an array column (nested ones a
+  multidimensional array) and an object a composite column, and `1e400` is
+  accepted.
 - **Request values are cast to the column's type without its modifier**
   (#177). `code=eq.abcdef` on a `varchar(3)` column matched the rows whose
   code is `abc` — on `DELETE` and `PATCH` too, where it changed a row the

@@ -13,12 +13,13 @@ defmodule Bier.Mutation do
     * `PUT`    — single-row upsert keyed by the request's PK filter
       (`INSERT ... ON CONFLICT (<pk>) DO UPDATE`).
 
-  Row values arrive as a JSON payload and are expanded into typed columns
-  through Postgres' `jsonb_array_elements` (one bound `jsonb` parameter), so a
-  string like `"{1,2,3}"` coerces to `integer[]` exactly as PostgREST does;
-  user data is never interpolated. The `?columns=` param selects which payload
-  keys become target columns (others are ignored); `Prefer: missing=default`
-  fills the column DEFAULT for keys a row omits.
+  Row values are read by Postgres from the request body itself, bound once as
+  the text the client sent and read into typed columns by
+  `json_to_record(set)` (`body_source/4`), for every write that has a body, so
+  a string like `"{1,2,3}"` or a JSON array coerces to `integer[]` exactly as
+  PostgREST does; user data is never interpolated. The `?columns=` param
+  selects which payload keys become target columns (others are ignored);
+  `Prefer: missing=default` fills the column DEFAULT for keys a row omits.
 
   The `Prefer: return=` token selects the response shape, and with it what the
   statement asks the database to return (`returning_sql/1`): nothing but a
@@ -44,13 +45,28 @@ defmodule Bier.Mutation do
     # request, bundled so it can be threaded as a single value instead of a
     # dozen positional arguments.
     #
-    #   * `mutation`  — `:insert | :update | :delete`, or the tagged forms
-    #     `{:put, row, pk}` / `{:upsert, conflict_cols, rows}` used to decide
-    #     200-vs-201 by pre-existence.
+    #   * `mutation`  — `:insert | :update | :delete | :put`, or
+    #     `{:upsert, conflict_cols}`. `:put` and `{:upsert, _}` decide
+    #     200-vs-201 by pre-existence (`existed?/3`).
+    #   * `body`      — the request body (`Bier.Mutation.Body`), `nil` for a
+    #     DELETE. The pre-existence probe reads it as the write does.
     #   * `ok_status` — the success status before GUC/pre-existence overrides.
     #   * `returning` — what is read back from the statement:
     #     `:representation`, `:key` or `:count` (`returning/3` below).
-    defstruct [:config, :relation, :plan, :media, :pref, :mutation, :ok_status, :returning]
+    defstruct [:config, :relation, :plan, :media, :pref, :mutation, :body, :ok_status, :returning]
+  end
+
+  defmodule Body do
+    @moduledoc false
+    # A write's request body.
+    #
+    #   * `rows`  — the decoded elements: their keys, the shape checks and
+    #     PUT's match against the URL. Never written.
+    #   * `raw`   — the JSON text bound as the statement's body parameter and
+    #     read by PostgreSQL. `nil` only for a CSV or form body between
+    #     `parse_body/2` and `with_raw/1`.
+    #   * `shape` — `:object` or `:array`, what `raw` is at its top level.
+    defstruct rows: [], raw: nil, shape: :array
   end
 
   @doc "Handle a mutation request after media negotiation."
@@ -80,7 +96,7 @@ defmodule Bier.Mutation do
 
   def validate_request(%Plug.Conn{method: method} = conn, plan)
       when method in ["POST", "PATCH", "PUT"] do
-    with {:ok, _rows} <- parse_body(conn, plan), do: :ok
+    with {:ok, _body} <- parse_body(conn, plan), do: :ok
   end
 
   def validate_request(_conn, _plan), do: :ok
@@ -89,44 +105,45 @@ defmodule Bier.Mutation do
 
   defp insert(conn, config, relation, media) do
     with {:ok, plan} <- ActionController.parse(conn, config),
-         {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation) do
+         {:ok, body} <- parse_body(conn, plan),
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), body.rows, relation) do
+      body = with_raw(body)
       pref = preferences(conn, relation, plan)
 
       # An empty payload (`[]`) is not special: the statement runs, inserts
       # nothing, and the role still needs the privilege to insert. It used to
       # be answered 201 without the database being asked (#180).
-      mutation = insert_mutation(relation, plan, pref, rows)
-      write = write(config, relation, plan, media, pref, mutation, 201)
-      {sql, params} = insert_sql(relation, columns, rows, plan, pref, returning_sql(write))
+      mutation = insert_mutation(relation, plan, pref)
+      write = %Write{write(config, relation, plan, media, pref, mutation, 201) | body: body}
+      {sql, params} = insert_sql(relation, columns, body, plan, pref, returning_sql(write))
       run(conn, write, sql, params)
     end
   end
 
   # A plain insert is tagged `:insert`. An upsert (resolution honored) is tagged
-  # `{:upsert, conflict_cols, rows}` so `run/10` can detect whether every row
+  # `{:upsert, conflict_cols}` so `existed?/3` can detect whether every row
   # already existed (=> 200 instead of 201).
-  defp insert_mutation(relation, plan, %{resolution: res}, rows) when res != nil do
-    {:upsert, conflict_columns(relation, plan), rows}
+  defp insert_mutation(relation, plan, %{resolution: res}) when res != nil do
+    {:upsert, conflict_columns(relation, plan)}
   end
 
-  defp insert_mutation(_relation, _plan, _pref, _rows), do: :insert
+  defp insert_mutation(_relation, _plan, _pref), do: :insert
 
   # ---- UPDATE --------------------------------------------------------------
 
   defp update(conn, config, relation, media) do
     with {:ok, plan} <- ActionController.parse(conn, config),
-         {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation) do
+         {:ok, body} <- parse_body(conn, plan),
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), body.rows, relation) do
       pref = preferences(conn, relation, plan)
-      row = single_row(rows)
 
       # An empty object body (no columns) is a no-op: PostgREST returns 204 with
       # Content-Range */* and runs no UPDATE.
       if columns == [] do
         respond_empty_update(conn, pref)
       else
-        {set_sql, body_sql, params} = set_clause(columns, row, relation, pref.missing)
+        body = with_raw(body)
+        {set_sql, body_sql, params} = set_clause(columns, body, relation, pref.missing)
         {where_sql, params} = where_clause(plan.filters, relation, params)
         write = write(config, relation, plan, media, pref, :update, 200)
 
@@ -159,14 +176,14 @@ defmodule Bier.Mutation do
   defp put(conn, config, relation, media) do
     with {:ok, plan} <- ActionController.parse(conn, config),
          :ok <- validate_put(plan, relation),
-         {:ok, rows} <- parse_body(conn, plan),
-         {:ok, columns} <- resolve_columns(body_columns(conn, plan), rows, relation),
-         {:ok, row} <- put_row(plan, rows, relation) do
+         {:ok, body} <- parse_body(conn, plan),
+         {:ok, columns} <- resolve_columns(body_columns(conn, plan), body.rows, relation),
+         :ok <- put_match(plan, body.rows, relation) do
+      body = with_raw(body)
       pref = preferences(conn, relation, plan)
-      pk = relation.primary_key
 
-      write = write(config, relation, plan, media, pref, {:put, row, pk}, 200)
-      {sql, params} = upsert_sql(relation, columns, [row], pk, pref, returning_sql(write))
+      write = %Write{write(config, relation, plan, media, pref, :put, 200) | body: body}
+      {sql, params} = upsert_sql(relation, columns, body, plan, pref, returning_sql(write))
       run(conn, write, sql, params)
     end
   end
@@ -192,17 +209,18 @@ defmodule Bier.Mutation do
     end
   end
 
-  # The row a PUT actually writes.
+  # Whether exactly one element of a PUT's body names the URL's key.
   #
   # PostgREST does not reject a multi-element payload: `mutatePlanToQuery` hangs
   # the URL's primary-key `eq` filters off the INSERT's own SELECT as
   # `putConditions` (`QueryBuilder.hs#L125`), so payload elements whose key does
   # not match the URL are simply never written. It then requires the statement to
   # have affected exactly one row — `failPut` raises `PutMatchingPkError`
-  # (PGRST115) for any other count (`MainTx.hs#L205-L214`). Selecting the single
-  # matching element here reproduces both halves: a trailing element for a
-  # different key is ignored, while a payload that matches the URL zero times (or
-  # more than once) is the PK-mismatch error.
+  # (PGRST115) for any other count (`MainTx.hs#L205-L214`). Bier does both: the
+  # statement reads the whole body under the same conditions (`upsert_sql/6`),
+  # and `enforce_put/2` refuses any count but one. This check answers PGRST115
+  # before the database is asked, for a body that names the URL's key zero
+  # times or more than once as it is decoded here.
   #
   # The MORE-THAN-ONCE half is an APPROXIMATION, not mirrored behavior (#102).
   # Upstream has no up-front check: it attempts every matching element and the
@@ -212,11 +230,11 @@ defmodule Bier.Mutation do
   # better-shaped error for the same request but a different SQLSTATE and
   # message. Nothing in the frozen suite pins that case; if a case ever does,
   # this is the branch to revisit.
-  defp put_row(plan, rows, relation) do
+  defp put_match(plan, rows, relation) do
     url_pk = Map.new(plan.filters, fn %{column: col, value: v} -> {col, v} end)
 
-    case Enum.filter(rows, &put_row_matches?(&1, relation.primary_key, url_pk)) do
-      [row] -> {:ok, row}
+    case Enum.count(rows, &put_row_matches?(&1, relation.primary_key, url_pk)) do
+      1 -> :ok
       _none_or_many -> {:error, :put_pk_mismatch}
     end
   end
@@ -470,7 +488,7 @@ defmodule Bier.Mutation do
 
     # For PUT, distinguish insert (201) from replace (200) by whether the PK
     # already existed before the upsert.
-    existed = put_existed?(tx, write.relation, write.mutation, cache?)
+    existed = existed?(tx, write, cache?)
 
     # The request's main statement (log-query); the safeupdate guard and the
     # PUT-existence probe above are internal bookkeeping and stay unlogged.
@@ -480,7 +498,8 @@ defmodule Bier.Mutation do
       {:ok, %Postgrex.Result{rows: [[body, count, meta]]}} ->
         count = count || 0
 
-        with :ok <- enforce_max_affected(write.pref, count),
+        with :ok <- enforce_put(write.mutation, count),
+             :ok <- enforce_max_affected(write.pref, count),
              :ok <- enforce_singular(write.media, count),
              # Read any response.headers / response.status GUC an INSTEAD OF
              # trigger set during the write, BEFORE the transaction ends
@@ -543,45 +562,44 @@ defmodule Bier.Mutation do
   defp safe_tables(%{db_safe_update_tables: tables}) when is_list(tables), do: tables
   defp safe_tables(_config), do: []
 
-  # Pre-existence check for PUT: the single-row case of the upsert check.
-  defp put_existed?(tx, relation, {:put, row, pk}, cache?),
-    do: all_rows_exist?(tx, relation, pk, [row], cache?)
+  # Whether the rows a PUT or an upsert writes were all there before it, which
+  # makes it a 200 where it would be a 201.
+  #
+  # A POST upsert: true only when EVERY element's conflict key already exists
+  # (so nothing is inserted). One round trip whatever the body's size: the
+  # probe reads the body through the same source the INSERT does
+  # (`body_source/4`, so the key values cast exactly as they will on insert)
+  # and ANDs a correlated EXISTS per element. The table gets an explicit alias
+  # so `pgrst_body` can never resolve to it. Over no rows at all the answer is
+  # true: nothing is there to be inserted, which is what `isInsertIfGTZero`
+  # asks (an empty merge-duplicates upsert is a 200, case 1380).
+  #
+  # A PUT: whether the row the URL names exists, read from the URL's own key
+  # filters.
+  defp existed?(tx, %Write{mutation: {:upsert, [_ | _] = cols}} = write, cache?) do
+    relation = write.relation
 
-  # Pre-existence check for a POST upsert: true only when EVERY row's conflict
-  # key already exists (so nothing is inserted and the status is 200).
-  defp put_existed?(_tx, _relation, {:upsert, [], _rows}, _cache?), do: false
-
-  defp put_existed?(tx, relation, {:upsert, conflict_cols, rows}, cache?) do
-    all_rows_exist?(tx, relation, conflict_cols, rows, cache?)
-  end
-
-  defp put_existed?(_tx, _relation, _mutation, _cache?), do: false
-
-  # One round-trip regardless of payload size: expand the payload rows through
-  # the same bound-jsonb + typed-extraction path the INSERT uses (so key values
-  # coerce exactly as they will on insert) and AND a correlated EXISTS per row.
-  # The table gets an explicit alias so `_p._e` can never resolve to it.
-  defp all_rows_exist?(tx, relation, cols, rows, cache?) do
     predicate =
-      Enum.map_join(cols, " AND ", fn col ->
-        coltype = column_type(relation, col)
-        "_t.#{q(col)} = #{extract_expr(col, coltype, relation, "_p._e")}"
-      end)
+      Enum.map_join(cols, " AND ", fn col -> "_t.#{q(col)} = pgrst_body.#{q(col)}" end)
 
-    # Over no rows at all the answer is true: nothing is there to be inserted,
-    # which is what `isInsertIfGTZero` asks (an empty merge-duplicates upsert
-    # is a 200, case 1380).
     sql =
       "SELECT COALESCE(bool_and(EXISTS(" <>
         "SELECT 1 FROM #{qrel(relation)} AS _t WHERE #{predicate}" <>
-        ")), true) FROM jsonb_array_elements($1::text::jsonb) AS _p(_e)"
+        ")), true) " <> body_source(write.body, cols, relation, defaults?: false)
 
-    case Postgrex.query(
-           tx,
-           sql,
-           [Bier.json_library().encode!(rows)],
-           Bier.StatementCache.opts(cache?, sql)
-         ) do
+    probe(tx, sql, [write.body.raw], cache?)
+  end
+
+  defp existed?(tx, %Write{mutation: :put} = write, cache?) do
+    {where_sql, params} = where_clause(write.plan.filters, write.relation, [])
+    sql = "SELECT EXISTS(SELECT 1 FROM #{qrel(write.relation)}#{where_sql})"
+    probe(tx, sql, params, cache?)
+  end
+
+  defp existed?(_tx, _write, _cache?), do: false
+
+  defp probe(tx, sql, params, cache?) do
+    case Postgrex.query(tx, sql, params, Bier.StatementCache.opts(cache?, sql)) do
       {:ok, %Postgrex.Result{rows: [[exists]]}} ->
         exists
 
@@ -595,9 +613,14 @@ defmodule Bier.Mutation do
   end
 
   # Normalize the mutation tag to its base kind.
-  defp mutation_kind({:put, _row, _pk}), do: :put
-  defp mutation_kind({:upsert, _cols, _rows}), do: :insert
+  defp mutation_kind({:upsert, _cols}), do: :insert
   defp mutation_kind(kind), do: kind
+
+  # `failPut` (`MainTx.hs`): a PUT's statement must write exactly one row. The
+  # URL's key filters restrict the rows it reads from the body (`upsert_sql/6`),
+  # so a body whose key PostgreSQL reads differently from the URL writes none.
+  defp enforce_put(:put, count) when count != 1, do: {:error, :put_pk_mismatch}
+  defp enforce_put(_mutation, _count), do: :ok
 
   # max-affected (PGRST124): with handling=strict and a max-affected cap, a
   # mutation affecting more rows than the cap is rejected (transaction rolled
@@ -899,9 +922,11 @@ defmodule Bier.Mutation do
 
   # ---- body parsing --------------------------------------------------------
 
-  # Returns `{:ok, rows}` (a list of JSON objects) or an error tagging the kind
-  # of parse failure (PGRST102 family). With an explicit `?columns=` the payload
-  # keys are not validated for uniformity (extra/missing keys are ignored).
+  # Returns `{:ok, %Body{}}` or an error tagging the kind of parse failure
+  # (PGRST102 family). With an explicit `?columns=` the payload keys are not
+  # validated for uniformity (extra/missing keys are ignored). A JSON body's
+  # `raw` is the request body; a CSV or form body's is left `nil` for
+  # `with_raw/1`.
   defp parse_body(conn, plan) do
     raw = conn.assigns[:bier_raw_body] || ""
 
@@ -922,6 +947,15 @@ defmodule Bier.Mutation do
       else: plan
   end
 
+  # `raw` for a CSV or form body: its rows, encoded once. It is built here,
+  # after `resolve_columns/3` has accepted every key, and not in `parse_body/2`:
+  # a header or field name that is not UTF-8 is refused by the column check
+  # (PGRST204), and encoding it first would raise instead.
+  defp with_raw(%Body{raw: nil, rows: rows} = body),
+    do: %{body | raw: Bier.json_library().encode!(rows)}
+
+  defp with_raw(%Body{} = body), do: body
+
   defp content_type?(conn, mime) do
     case get_req_header(conn, "content-type") do
       [value | _] -> String.contains?(String.downcase(value), mime)
@@ -939,11 +973,11 @@ defmodule Bier.Mutation do
   defp parse_form_body(raw) do
     row = URI.decode_query(raw)
 
-    # The row is re-encoded as JSON for the statement, and JSON is UTF-8. A
-    # field NAME that is not UTF-8 is left for the column check to refuse
-    # (PGRST204), like any other name that is not a column.
+    # The row is encoded as JSON for the statement (`with_raw/1`), and JSON is
+    # UTF-8. A field NAME that is not UTF-8 is left for the column check to
+    # refuse (PGRST204), like any other name that is not a column.
     if Enum.all?(row, fn {_name, value} -> String.valid?(value) end),
-      do: {:ok, [row]},
+      do: {:ok, %Body{rows: [row], raw: nil, shape: :array}},
       else: {:error, :invalid_body_encoding}
   rescue
     ArgumentError -> {:error, :invalid_json}
@@ -983,13 +1017,14 @@ defmodule Bier.Mutation do
       lines |> Enum.map(&min(length(&1), length(columns))) |> Enum.uniq() |> length() > 1 ->
         {:error, :ragged_csv}
 
-      # The rows are re-encoded as JSON for the statement, and JSON is UTF-8.
-      # (A header that is not UTF-8 goes on to the column check: PGRST204.)
+      # The rows are encoded as JSON for the statement (`with_raw/1`), and JSON
+      # is UTF-8. (A header that is not UTF-8 goes on to the column check:
+      # PGRST204.)
       not Enum.all?(lines, fn fields -> Enum.all?(fields, &String.valid?/1) end) ->
         {:error, :invalid_body_encoding}
 
       true ->
-        {:ok, Enum.map(lines, &csv_row(columns, &1))}
+        {:ok, %Body{rows: Enum.map(lines, &csv_row(columns, &1)), raw: nil, shape: :array}}
     end
   end
 
@@ -1013,9 +1048,12 @@ defmodule Bier.Mutation do
   defp parse_json_body("", _has_columns?), do: {:error, :invalid_json}
 
   defp parse_json_body(raw, has_columns?) do
-    case Bier.json_library().decode(raw) do
+    # The decoded body is only looked at (its shape, its keys); what is written
+    # is `raw`, read by PostgreSQL. `Bier.JsonBody.decode/1` also holds a number
+    # no float can (`1e400`).
+    case Bier.JsonBody.decode(raw) do
       {:ok, obj} when is_map(obj) ->
-        {:ok, [obj]}
+        {:ok, %Body{rows: [obj], raw: raw, shape: :object}}
 
       {:ok, list} when is_list(list) ->
         # `?columns=` lifts the "same keys" rule, not the "objects" one: an
@@ -1023,7 +1061,7 @@ defmodule Bier.Mutation do
         # whether or not the columns are named. `[5]` with `?columns=qty` wrote
         # NULL.
         if Enum.all?(list, &is_map/1) and (has_columns? or uniform_keys?(list)) do
-          {:ok, list}
+          {:ok, %Body{rows: list, raw: raw, shape: :array}}
         else
           {:error, :non_uniform}
         end
@@ -1046,9 +1084,6 @@ defmodule Bier.Mutation do
   end
 
   defp uniform_keys?(_not_objects), do: false
-
-  defp single_row([row | _]), do: row
-  defp single_row(_), do: %{}
 
   # ---- column resolution ---------------------------------------------------
 
@@ -1092,105 +1127,126 @@ defmodule Bier.Mutation do
 
   # ---- SQL building --------------------------------------------------------
 
-  # INSERT from a JSON payload. Values flow through one bound `jsonb` parameter
-  # expanded per-row, so text like `"{1,2,3}"` coerces to typed columns.
+  # The FROM clause a write reads its rows from: the request body, bound once
+  # as `$1` and read by PostgreSQL (`fromJsonBodyF`, `SqlFragment.hs`). It
+  # holds no value. `opts`: `defaults?` (`Prefer: missing=default`) and
+  # `limit_one?` (an UPDATE, which reads one element of an array body).
+  #
+  # With no columns there is nothing to read, only rows to count: one for an
+  # object, one per element of an array. Neither option applies there.
+  defp body_source(%Body{shape: :object}, [], _relation, _opts),
+    do: "FROM (SELECT ($1::text)::json AS json_data) pgrst_body"
+
+  defp body_source(%Body{shape: :array}, [], _relation, _opts),
+    do: "FROM json_array_elements(($1::text)::json) pgrst_body"
+
+  defp body_source(%Body{shape: shape}, columns, relation, opts) do
+    typed = Enum.map_join(columns, ", ", &"#{q(&1)} #{body_type(relation, &1)}")
+    parsed = Enum.map_join(columns, ", ", &parsed_column(relation, &1))
+    limit = if opts[:limit_one?] && shape == :array, do: " LIMIT 1", else: ""
+
+    {payload, defaults, rows} =
+      if opts[:defaults?],
+        do: defaults_source(shape, columns, relation),
+        else: plain_source(shape)
+
+    "FROM (SELECT #{payload} AS json_data) pgrst_payload, #{defaults}" <>
+      "LATERAL (SELECT #{parsed} FROM #{rows} AS _(#{typed})#{limit}) pgrst_body"
+  end
+
+  defp plain_source(:object),
+    do: {"($1::text)::json", "", "json_to_record(pgrst_payload.json_data)"}
+
+  defp plain_source(:array),
+    do: {"($1::text)::json", "", "json_to_recordset(pgrst_payload.json_data)"}
+
+  defp defaults_source(:object, columns, relation) do
+    {"($1::text)::jsonb",
+     "LATERAL (SELECT #{defaults_object(columns, relation)} || pgrst_payload.json_data AS val) " <>
+       "pgrst_json_defs, ", "jsonb_to_record(pgrst_json_defs.val)"}
+  end
+
+  defp defaults_source(:array, columns, relation) do
+    {"($1::text)::jsonb",
+     "LATERAL (SELECT jsonb_agg(#{defaults_object(columns, relation)} || elem) AS val " <>
+       "FROM jsonb_array_elements(pgrst_payload.json_data) elem) pgrst_json_defs, ",
+     "jsonb_to_recordset(pgrst_json_defs.val)"}
+  end
+
+  # Only the columns that have a default; `jsonb_build_object()` is `{}`.
+  defp defaults_object(columns, relation) do
+    pairs =
+      Enum.flat_map(columns, fn col ->
+        case column_default(relation, col) do
+          nil -> []
+          default -> ["#{pg_literal(col)}, #{default}"]
+        end
+      end)
+
+    "jsonb_build_object(#{Enum.join(pairs, ", ")})"
+  end
+
+  # A column with a `json AS <domain>` cast is read as `json` and parsed by
+  # that function (upstream's `cfTransform`); every other column as its type.
+  defp body_type(relation, col) do
+    case QueryExecutor.write_rep_fn(relation, col) do
+      {_schema, _name} -> "json"
+      nil -> type_cast(column_type(relation, col))
+    end
+  end
+
+  defp parsed_column(relation, col) do
+    case QueryExecutor.write_rep_fn(relation, col) do
+      {schema, name} -> "#{q(schema)}.#{q(name)}(#{q(col)}) AS #{q(col)}"
+      nil -> q(col)
+    end
+  end
+
+  # INSERT from the request body, read by `body_source/4`: PostgreSQL parses
+  # each value as the column's type, so a JSON array reaches an array column,
+  # an object a composite one, and a number keeps every digit it was sent with.
   #
   # With no columns to extract there is no select list, and each element of the
   # payload still becomes one row, of defaults — `fromJsonBodyF` reads them from
   # `json_array_elements` for exactly this (`QueryBuilder.hs`). So `{}` is one
   # row, `[{}, {}]` two and `[]` none, where `DEFAULT VALUES` was always one. A
   # conflict can only be skipped, there being no column to update it with.
-  defp insert_sql(relation, [], rows, plan, pref, returning) do
+  defp insert_sql(relation, [], %Body{} = body, plan, pref, returning) do
     conflict = on_conflict(relation, [], plan, if(pref.resolution, do: :ignore))
+    source = body_source(body, [], relation, [])
 
-    sql =
-      "INSERT INTO #{qrel(relation)} " <>
-        "SELECT FROM jsonb_array_elements($1::text::jsonb) AS _e#{conflict} " <> returning
-
-    {sql, [Bier.json_library().encode!(rows)]}
+    {"INSERT INTO #{qrel(relation)} SELECT #{source}#{conflict} " <> returning, [body.raw]}
   end
 
-  defp insert_sql(relation, columns, rows, plan, pref, returning) do
+  defp insert_sql(relation, columns, %Body{} = body, plan, pref, returning) do
     cols = Enum.map_join(columns, ", ", &q/1)
-    select_exprs = row_select_exprs(columns, relation, pref.missing)
-
-    source = "jsonb_array_elements($1::text::jsonb) AS _e"
-    payload = Bier.json_library().encode!(rows)
-
+    select = Enum.map_join(columns, ", ", &"pgrst_body.#{q(&1)}")
+    source = body_source(body, columns, relation, defaults?: pref.missing == :default)
     conflict = on_conflict(relation, columns, plan, pref.resolution)
 
-    sql =
-      "INSERT INTO #{qrel(relation)} (#{cols}) " <>
-        "SELECT #{select_exprs} FROM #{source}#{conflict} " <> returning
-
-    {sql, [payload]}
+    {"INSERT INTO #{qrel(relation)} (#{cols}) SELECT #{select} #{source}#{conflict} " <> returning,
+     [body.raw]}
   end
 
-  # PUT / multi-row keyed upsert from a JSON payload.
-  defp upsert_sql(relation, columns, rows, pk, pref, returning) do
+  # PUT: the INSERT above, restricted by the URL's key filters rendered against
+  # `pgrst_body` (upstream's `putConditions`), and replacing the row on its
+  # primary key. The conditions' parameters follow the body's `$1`.
+  defp upsert_sql(relation, columns, %Body{} = body, plan, pref, returning) do
     cols = Enum.map_join(columns, ", ", &q/1)
-    select_exprs = row_select_exprs(columns, relation, pref.missing)
-    payload = Bier.json_library().encode!(rows)
+    select = Enum.map_join(columns, ", ", &"pgrst_body.#{q(&1)}")
+    source = body_source(body, columns, relation, defaults?: pref.missing == :default)
+    {where_sql, params} = where_clause(plan.filters, relation, [body.raw], "pgrst_body")
 
+    pk = relation.primary_key
     target = Enum.map_join(pk, ", ", &q/1)
     updates = update_set_excluded(columns, pk)
 
     sql =
-      "INSERT INTO #{qrel(relation)} (#{cols}) " <>
-        "SELECT #{select_exprs} FROM jsonb_array_elements($1::text::jsonb) AS _e " <>
+      "INSERT INTO #{qrel(relation)} (#{cols}) SELECT #{select} #{source}#{where_sql} " <>
         "ON CONFLICT (#{target}) DO UPDATE SET #{updates} " <> returning
 
-    {sql, [payload]}
+    {sql, params}
   end
-
-  # The SELECT-list extracting each target column from the jsonb element `_e`.
-  defp row_select_exprs(columns, relation, missing) do
-    Enum.map_join(columns, ", ", &column_value_expr(&1, relation, missing, "_e"))
-  end
-
-  # The value written to `col`, read out of the jsonb source `src`. json/jsonb
-  # columns keep their JSON structure (`->`); everything else is pulled as text
-  # (`->>`) and cast to the column type so Postgres parses arrays/numbers/etc.
-  #
-  # `missing=default` substitutes the column DEFAULT for a key the payload omits.
-  # `applyDefaults` is threaded into `fromJsonBodyF` for the Update plan exactly
-  # as it is for Insert (`QueryBuilder.hs#L123` vs #L153), so the preference is
-  # not insert-only: a PATCH whose `?columns=` names a column the JSON object
-  # leaves out writes that column's DEFAULT rather than NULL.
-  defp column_value_expr(col, relation, missing, src) do
-    value_expr = extract_expr(col, column_type(relation, col), relation, src)
-
-    case missing do
-      :default ->
-        default = column_default(relation, col) || "NULL"
-        "CASE WHEN #{src} ? #{pg_literal(col)} THEN #{value_expr} ELSE #{default} END"
-
-      _ ->
-        value_expr
-    end
-  end
-
-  # The expression pulling `col` out of the jsonb source `src` (the per-row
-  # element `_e` on INSERT/upsert, the bound payload on UPDATE).
-  defp extract_expr(col, type, relation, src) do
-    case QueryExecutor.write_rep_fn(relation, col) do
-      # A DOMAIN with a `json AS <domain>` cast parses the raw JSON body value
-      # through its cast function (cases 1811-1813); a plain `::<domain>` cast
-      # would strip the domain to its base type and bypass the parser.
-      {schema, name} ->
-        "#{q(schema)}.#{q(name)}((#{src} -> #{pg_literal(col)})::json)"
-
-      nil ->
-        if json_type?(type) do
-          "(#{src} -> #{pg_literal(col)})"
-        else
-          "(#{src} ->> #{pg_literal(col)})::#{type_cast(type)}"
-        end
-    end
-  end
-
-  defp json_type?(type) when is_binary(type), do: type in ["json", "jsonb"]
-  defp json_type?(_), do: false
 
   defp on_conflict(_relation, _columns, _plan, nil), do: ""
 
@@ -1233,55 +1289,47 @@ defmodule Bier.Mutation do
     |> Enum.map_join(", ", fn c -> "#{q(c)} = EXCLUDED.#{q(c)}" end)
   end
 
-  # The `SET` list and the `FROM` item feeding it, for UPDATE. The payload is
-  # bound as one jsonb parameter and decoded in a FROM subquery — the same
-  # `fromJsonBodyF` source the insert path uses (`QueryBuilder.hs#L152-L153`
-  # threads it into the update exactly as #L123 does into the insert) — so
-  # `SET` only ever copies an already-parsed column out of `pgrst_body`.
+  # The `SET` list and the `FROM` item feeding it, for UPDATE.
   #
-  # The indirection is load-bearing, not cosmetic. Inlining the value
-  # expression into `SET` puts an IMMUTABLE parse function (a data
-  # representation's `json AS <domain>` cast) on constant arguments once the
-  # bound parameter is substituted, and the planner then FOLDS it — raising the
-  # parse error while planning, before the target rows are known. Reading the
-  # value from a set-returning `jsonb_array_elements` scan blocks that folding
-  # (an SRF is never constant-folded) and leaves the parse where PostgREST puts
-  # it: on the inner side of the join, evaluated only for rows that matched. A
-  # PATCH carrying an unparsable value that matches no row is therefore a 200,
-  # not a 400 (case 1835).
+  # The value written is a column of the `json_to_record` /
+  # `json_to_recordset` scan over the bound body (`body_source/4`), never a
+  # constant, so a column's IMMUTABLE parse function (a `json AS <domain>`
+  # cast) is not evaluated while the statement is planned. `json_to_record` is
+  # STABLE and returns a composite, and `pull_up_constant_function`
+  # (`prepjointree.c`) leaves such a function alone.
   #
-  # `LIMIT 1` keeps the cross join single-rowed: PostgREST plans an update from
-  # a single object (`includeLimitOne`).
-  defp set_clause(columns, row, relation, missing) do
-    payload = Bier.json_library().encode!(row)
+  # An object body is read without a `LIMIT`, as upstream reads it. An array
+  # body is read with `LIMIT 1`, which is Bier's: upstream passes
+  # `includeLimitOne = False` for an update (`QueryBuilder.hs`) and joins every
+  # element.
+  #
+  # Case 1835 depends on the parse not running when no row matches: a PATCH
+  # carrying an unparsable value that matches no row is a 200, not a 400.
+  defp set_clause(columns, %Body{} = body, relation, missing) do
+    set = Enum.map_join(columns, ", ", fn col -> "#{q(col)} = pgrst_body.#{q(col)}" end)
 
-    set =
-      Enum.map_join(columns, ", ", fn col -> "#{q(col)} = pgrst_body.#{q(col)}" end)
+    source =
+      body_source(body, columns, relation, defaults?: missing == :default, limit_one?: true)
 
-    body =
-      Enum.map_join(columns, ", ", fn col ->
-        "#{column_value_expr(col, relation, missing, "_e")} AS #{q(col)}"
-      end)
-
-    from =
-      " FROM (SELECT #{body} " <>
-        "FROM jsonb_array_elements(jsonb_build_array($1::text::jsonb)) AS _e LIMIT 1) pgrst_body"
-
-    {set, from, [payload]}
+    {set, " " <> source, [body.raw]}
   end
 
   # WHERE built from the request's column filters, appended after `params`.
   #
-  # Every reference is qualified with the target's own name — its implicit SQL
-  # alias — exactly as the read path renders filters (`pgFmtField`). On UPDATE
-  # that is what keeps a filter on a column the payload also writes
-  # (`?id=eq.1` with `{"id": …}`) unambiguous against the `pgrst_body` FROM item.
-  defp where_clause([], _relation, params), do: {"", params}
+  # Every reference is qualified with `alias_name`, by default the target's own
+  # name — its implicit SQL alias — exactly as the read path renders filters
+  # (`pgFmtField`). On UPDATE that is what keeps a filter on a column the
+  # payload also writes (`?id=eq.1` with `{"id": …}`) unambiguous against the
+  # `pgrst_body` FROM item. PUT names `pgrst_body` itself: its conditions
+  # restrict the rows read from the body.
+  defp where_clause(filters, relation, params, alias_name \\ nil)
 
-  defp where_clause(filters, relation, params) do
+  defp where_clause([], _relation, params, _alias_name), do: {"", params}
+
+  defp where_clause(filters, relation, params, alias_name) do
     state = %QueryExecutor.State{
       relation: relation,
-      alias_name: relation.name,
+      alias_name: alias_name || relation.name,
       params: Enum.reverse(params),
       count: length(params)
     }
