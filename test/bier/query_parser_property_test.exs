@@ -11,6 +11,14 @@ defmodule Bier.QueryParserPropertyTest do
   `Bier.QueryString.validate/1` before it parses and answers anything else with
   the 500 `PGRSTX00` envelope, so every generator here produces only input
   `validate/1` accepts, or the property is written as an implication on it.
+
+  The round-trip (P5) covers fields with an alias, a json path and a cast,
+  embeds nested three deep, `order` terms with their direction and nulls
+  modifiers, and `limit`/`offset`. It leaves out the star in its three
+  spellings, aggregates, spreads (`...rel`), hints (`rel!hint`),
+  `!inner`/`!left`, embedded filters, orders and ranges, and logic trees.
+
+  A failing property prints a seed; `mix test --seed N` reproduces it.
   """
   use ExUnit.Case, async: true
   use ExUnitProperties
@@ -235,10 +243,15 @@ defmodule Bier.QueryParserPropertyTest do
   # exactly those segments. The two splitters read quoting differently:
   # `split_top_commas/1` toggles on every `"`, `split_key/1` honours a
   # backslash escape inside quotes, so each generator stays inside the dialect
-  # of the function it feeds. Left out on purpose: an unmatched `)` (it takes
-  # the depth below zero, so no later comma splits) and an escaped quote before
-  # a comma, which `split_top_commas/1` splits inside (see "Leads to check
-  # against PostgREST" in the PR that added this file).
+  # of the function it feeds. Left out on purpose:
+  #
+  #   * an unmatched `)`: it takes the depth below zero, so no later comma
+  #     splits (`split_top_commas("a),b")` is `["a),b"]`);
+  #   * an escaped quote before a comma. `split_top_commas/1` toggles on the
+  #     `"` of `\"` and splits inside the quoted name, so `select="a\",b"` is a
+  #     parse error while `select="a,b"` and `select="a\"b"` parse. Not yet
+  #     compared with PostgREST v16.6 (`QueryParams.hs`), so not known to be a
+  #     bug; settle it there before anything in `lib/` changes.
 
   # Quoted text holding the separator, with no `"` or `\` inside.
   defp quoted_with(sep) do
@@ -332,6 +345,130 @@ defmodule Bier.QueryParserPropertyTest do
 
       assert {:ok, %{filters: [filter]}} = P.parse_request(pair(col, opval))
       assert filter == Map.put(expected, :column, col)
+    end
+  end
+
+  # ---- P5: round-trip from a generated plan --------------------------------
+  #
+  # There is no printer in `lib/`, so this carries a small one: generate the
+  # parser's own node shapes, print them as a query string, parse that, and
+  # compare with plain equality. The printer is a second statement of the
+  # grammar, so a failure here may be the printer's fault; check that first.
+
+  defp json_path do
+    list_of(
+      tuple(
+        {member_of([:arrow, :arrow_text]),
+         one_of([ident(), map(integer(0..20), &Integer.to_string/1)])}
+      ),
+      max_length: 3
+    )
+  end
+
+  defp print_path(path) do
+    Enum.map_join(path, fn
+      {:arrow, key} -> "->" <> key
+      {:arrow_text, key} -> "->>" <> key
+    end)
+  end
+
+  defp field_node do
+    gen all alias_name <- one_of([constant(nil), ident()]),
+            column <- kw_ident(),
+            path <- json_path(),
+            cast <- one_of([constant(nil), member_of(~w(text int bigint jsonb numeric))]) do
+      %{kind: :field, alias: alias_name, column: column, json_path: path, cast: cast}
+    end
+  end
+
+  # Embeds nest to `depth` levels at most.
+  defp select_node(0), do: field_node()
+
+  defp select_node(depth) do
+    embed =
+      gen all alias_name <- one_of([constant(nil), ident()]),
+              target <- ident(),
+              select <- list_of(select_node(depth - 1), min_length: 1, max_length: 3) do
+        %{
+          kind: :embed,
+          alias: alias_name,
+          target: target,
+          hint: nil,
+          join: nil,
+          spread: false,
+          empty: false,
+          select: select
+        }
+      end
+
+    frequency([{3, field_node()}, {1, embed}])
+  end
+
+  defp print_alias(nil), do: ""
+  defp print_alias(name), do: name <> ":"
+
+  defp print_select(nodes), do: Enum.map_join(nodes, ",", &print_node/1)
+
+  defp print_node(%{kind: :field} = f) do
+    cast = if f.cast, do: "::" <> f.cast, else: ""
+    print_alias(f.alias) <> f.column <> print_path(f.json_path) <> cast
+  end
+
+  defp print_node(%{kind: :embed} = e) do
+    print_alias(e.alias) <> e.target <> "(" <> print_select(e.select) <> ")"
+  end
+
+  # `a` and `a.asc` are the same node, so the printer picks either.
+  defp order_term do
+    gen all column <- kw_ident(),
+            path <- json_path(),
+            dir <- member_of([:asc, :desc]),
+            nulls <- member_of([:default, :first, :last]),
+            spell_asc <- boolean() do
+      dir_text =
+        case dir do
+          :desc -> ".desc"
+          :asc -> if spell_asc, do: ".asc", else: ""
+        end
+
+      nulls_text = %{default: "", first: ".nullsfirst", last: ".nullslast"}[nulls]
+
+      {column <> print_path(path) <> dir_text <> nulls_text,
+       %{column: column, json_path: path, dir: dir, nulls: nulls}}
+    end
+  end
+
+  # A non-negative integer, sometimes with leading zeros, with no upper bound.
+  defp count do
+    gen all n <-
+              one_of([
+                integer(0..1000),
+                map(positive_integer(), &(&1 * 10_000_000_000_000_000_000))
+              ]),
+            zeros <- integer(0..2) do
+      {String.duplicate("0", zeros) <> Integer.to_string(n), n}
+    end
+  end
+
+  property "P5 select, order, limit and offset round-trip" do
+    check all select <- list_of(select_node(3), min_length: 1, max_length: 4),
+              terms <- list_of(order_term(), max_length: 3),
+              limit <- one_of([constant(nil), count()]),
+              offset <- one_of([constant(nil), count()]),
+              max_runs: 300 do
+      params =
+        [{"select", print_select(select)}] ++
+          if(terms == [], do: [], else: [{"order", Enum.map_join(terms, ",", &elem(&1, 0))}]) ++
+          if(limit, do: [{"limit", elem(limit, 0)}], else: []) ++
+          if(offset, do: [{"offset", elem(offset, 0)}], else: [])
+
+      assert {:ok, plan} = P.parse_request(qs(params))
+      assert plan.select == select
+      assert plan.order == Enum.map(terms, &elem(&1, 1))
+      assert plan.limit == (limit && elem(limit, 1))
+      assert plan.offset == (offset && elem(offset, 1))
+      assert plan.has_limit == (limit != nil)
+      assert plan.has_offset == (offset != nil)
     end
   end
 
