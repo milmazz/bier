@@ -74,7 +74,7 @@ defmodule Bier.CustomMedia do
   (`Content-Type: text/html`). It used to be read and dropped here (#183).
   """
   def maybe_rpc(conn, config, fn_def, run_call) do
-    if media_domain?(fn_def.ret_type) do
+    if handler_mime(fn_def) do
       run_media_fn(conn, fn_def, run_call)
     else
       run_rpc_aggregate(conn, config, run_call)
@@ -195,8 +195,22 @@ defmodule Bier.CustomMedia do
   defp mime_matches?(_media_type, %MediaType{symbol: :any}), do: false
   defp mime_matches?(media_type, %MediaType{mime: mime}), do: media_type == mime
 
-  defp media_domain?(type) when is_binary(type), do: String.contains?(type, "/")
-  defp media_domain?(_), do: false
+  @doc false
+  # The media type a function is a handler for, or nil when it is none.
+  # `mediaHandlers` (`SchemaCache.hs`) registers a routine only when
+  # `NOT proretset` and its return type is the media domain itself, so a
+  # set-returning function, and a function returning an array of the domain,
+  # are ordinary calls. `format_type` renders the domain as `"name"` or
+  # `schema."name"`: the name is the quoted identifier that ends the text.
+  @spec handler_mime(map()) :: String.t() | nil
+  def handler_mime(%{retset: false, ret_type: type}) when is_binary(type) do
+    case Regex.run(~r/"([^"]*\/[^"]*)"\z/, type) do
+      [_, mime] -> mime
+      nil -> nil
+    end
+  end
+
+  def handler_mime(_fn_def), do: nil
 
   # The `*/*` domain matches any Accept; a specific domain matches its own mime.
   defp any_or_matches?(_conn, "*/*"), do: true

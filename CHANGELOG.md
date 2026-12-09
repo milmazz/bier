@@ -184,6 +184,10 @@ sees:
 - With `db_pre_request` set, `GET /` runs the hook before it answers.
 - `Accept-Profile: multi` or `headers` is a 406 `PGRST106` unless
   `db_profile_default` is set.
+- **A function returning a set of a media-type domain is no longer a media
+  handler**, as in PostgREST. It answers a JSON array of its rows, where it
+  used to answer its first row as `application/octet-stream`; return the
+  domain itself, not a set of it, to serve bytes.
 
 ### Added
 
@@ -222,6 +226,8 @@ sees:
   A `PGRST` raise naming a header that cannot be sent (a space or colon in
   the name, a line break or NUL in the value) is a 500 `PGRST121`; it was a
   bare 500.
+  A `SETOF` function over a media-type domain that returned no rows was a
+  bare 500 after its transaction had committed.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

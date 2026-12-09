@@ -692,22 +692,14 @@ defmodule Bier.Rpc do
   # mime (`SchemaCache.hs#L1080-L1086`), which is the only way it becomes
   # negotiable on a call: a routine returning plain `bytea` — or, as in case
   # 1623, plain `integer` — is not negotiable as octet-stream, and neither is a
-  # routine merely because its result is scalar. Aggregate-registered media
+  # routine merely because its result is scalar, or because it is a set of the
+  # domain (`NOT proretset` in `mediaHandlers`). Aggregate-registered media
   # types are served earlier, by `Bier.CustomMedia`.
   defp routine_producers(fn_def) do
-    if return_media_type(fn_def) == "application/octet-stream", do: [:octet], else: []
+    if Bier.CustomMedia.handler_mime(fn_def) == "application/octet-stream",
+      do: [:octet],
+      else: []
   end
-
-  # The mime a routine's return-type DOMAIN names, or nil when the return type
-  # is not a mime-named domain. `format_type` renders the domain as
-  # `schema."name"` (or bare `"name"` when the schema is in the search path), so
-  # strip the qualification and the identifier quotes before testing the shape.
-  defp return_media_type(%{ret_type: type}) when is_binary(type) do
-    name = type |> String.split(".") |> List.last() |> String.trim("\"")
-    if String.contains?(name, "/"), do: name
-  end
-
-  defp return_media_type(_fn_def), do: nil
 
   # ---- result SQL shapes ---------------------------------------------------
   #
