@@ -12,8 +12,10 @@ find the interleavings where it does not. A passing check says nothing about
 whether the Elixir matches the model: the mapping below is maintained by
 hand, and replaying model traces against the code is a later round.
 
-Design and plan: `docs/superpowers/specs/2026-12-08-quint-wal-feed-model-design.md`,
-`docs/superpowers/plans/2026-12-08-quint-wal-feed-model.md`.
+"The design" and "the plan" below are the working documents this round was
+built from. Like the project's other specs and plans they are kept out of the
+published tree (`.claude/specs/`, `.claude/plans/`, git-ignored); everything
+needed to run and read the model is in this file.
 
 ## Install and run
 
