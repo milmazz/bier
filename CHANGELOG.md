@@ -98,6 +98,57 @@ sees:
   write, so `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400
   `PGRST115` (where PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400
   `PGRST115` too, because the statement then writes no row.
+- **Functions whose only argument is a named composite now appear under
+  `/rpc` and in the OpenAPI document**, and a call naming an argument that
+  such a function shares with a same-named routine (`score(r items)` beside
+  `score(r int)`, called with `{"r": 5}`) is a 300 `PGRST203`, where it used
+  to call the routine. A routine none of whose arguments is named
+  (`f(int, int)`), other than one taking the whole body, is gone from `/rpc`
+  and from the document. It could be called only when every argument had a default, with
+  no arguments; name an argument to keep it.
+- **A computed column written with a named parameter is now a routine anyone
+  who may execute it can call with a row of their own.** `secret(u users)`
+  answers `POST /rpc/secret` with `{"u": {"id": 42}}`: a row the client wrote,
+  not one a read of `users` returned and row-level security let through. A
+  `SECURITY DEFINER` computed column, or one that trusts its row to be one the
+  caller may read, then answers for any row; functions are executable by
+  `PUBLIC` unless that is revoked. PostgREST does the same. To keep such a
+  function a computed column only, drop its parameter's name
+  (`secret(users)`); revoking `EXECUTE` takes the column away too.
+- **A `VARIADIC` parameter with no default is required.** A call that leaves it
+  out is a 404 `PGRST202`, where it was PostgreSQL's `42883`, and the OpenAPI
+  document now marks the parameter `required`, which a client generated from
+  the document sees.
+- **A body whose keys fit no named overload is passed to the whole-body
+  overload.** With `f(json)` beside `f(a int)`, a body such as `{"b": 1}` calls
+  `f(json)`; it was a 404.
+- **`response.status` is read as its leading digits**, as in PostgREST,
+  whether a routine sets it or a trigger does on a write. `'202 Accepted'` is
+  202, where it was a 500 `PGRST112`, and a value written with a plus sign
+  (`'+202'`) is a 500 `PGRST112`, where it was taken as that status; write the
+  digits alone.
+- **The headers of a `PGRST` raise are checked as PostgREST checks them.** A
+  header value must be a JSON string: `{"headers": {"X-Count": 1}}` used to
+  send `X-Count: 1` and is now a 500 `PGRST121`. A header that cannot be sent
+  (a space or colon in its name, a line break or NUL in its value) is a 500
+  `PGRST121` too; it was a bare 500.
+- **`Prefer: count=exact` or `count=estimated` on a call returning
+  `SETOF <table>` names the real total when the page is empty.** `limit=0` used
+  to answer 200 with a total of 0 (`Content-Range: */0`), and an offset at or
+  past the total a 416 saying "there are only 0 rows", also with `*/0`; both
+  now carry the real total. An offset equal to the total is still a 416: only
+  its total changes. An offset short of the total with `limit=0`
+  (`?offset=1&limit=0` over three rows) was such a 416 too, and is now a 200
+  with `*/3`. A counted
+  `limit=0` call now runs the routine, once, where it used to return without
+  running it, so a `VOLATILE` routine called that way by `POST` now does its
+  writes.
+- **A call answered 416 keeps what the routine set.** A routine returning
+  `SETOF <table>` that sets `response.status`, asked with `Prefer: count=…` for
+  an offset past its rows, used to answer 416; it now answers the status it set
+  (a 202, say), with the same `PGRST103` body and `Content-Range`, as
+  PostgREST does. A client that tells the range error by the 416 has to read
+  the body's `code` for such a routine.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -157,6 +208,23 @@ sees:
 - With `db_pre_request` set, `GET /` runs the hook before it answers.
 - `Accept-Profile: multi` or `headers` is a 406 `PGRST106` unless
   `db_profile_default` is set.
+- **A function returning a set of a media-type domain is no longer a media
+  handler**, as in PostgREST. It answers a JSON array of its rows, where it
+  used to answer its first row as `application/octet-stream`; return the
+  domain itself, not a set of it, to serve bytes.
+- **A function returning a media-type domain answers as in PostgREST.** A
+  function returning the `*/*` domain, asked with `Accept: application/json`
+  or `text/csv`, used to answer the JSON or CSV rendering of its value
+  (`"\\x6279…"`); it now answers the value itself, as
+  `application/octet-stream` or the `Content-Type` the function set. A
+  function returning a domain named after one media type (`"image/png"`),
+  asked with `Accept: */*` or with no `Accept`, used to answer its bytes as
+  `application/octet-stream`; that request is now the JSON rendering. Ask for
+  the type by name, or return the `*/*` domain. A call with a `select` other
+  than `*` is never answered by the function's own handler: it is rendered by
+  the built-in producers, whatever the function returns, which for a function
+  returning the `application/octet-stream` domain still means its bytes when
+  that type is asked for.
 
 ### Changed
 
@@ -182,6 +250,39 @@ sees:
 
 ### Fixed
 
+- **Calls, the follow-ups** (#191, #193, #196). A `VARIADIC` parameter with no
+  default is required: leaving it out is a 404 `PGRST202` (it was
+  PostgreSQL's `42883`), and the OpenAPI document marks it `required`.
+  With a whole-body overload beside named ones (`f(json)`, `f(a int)`), a
+  body whose keys fit no named overload is passed to `f(json)`; it was a 404.
+  A function whose only argument is a named composite (`norm(p point3d)`, a
+  computed field written `full_name(p people)`) is callable at `/rpc/<name>`
+  and listed in the OpenAPI document; a routine none of whose arguments is
+  named is in neither unless it takes the whole body (PostgREST's `callable`).
+  `response.status` is read as its leading digits, for a call and for a write,
+  so `'202 Accepted'` is 202 (it was a 500 `PGRST112`), and a signed value is
+  refused (`'+202'` was 202).
+  `Prefer: count=exact` (or `estimated`) on a call returning `SETOF <table>`
+  counts what the routine returned, after the request's filters and `!inner`
+  embeds, also when
+  the page is empty (`limit=0`, an offset past the last row); it counted the
+  page, 0. The routine still runs once: the count is taken in the same
+  statement, not by a second one that would call it again. A call answered 416
+  keeps the headers the routine set in `response.headers`, and its
+  `response.status` when it set one, which replaces the 416.
+  A `PGRST` raise naming a header that cannot be sent (a space or colon in
+  the name, a line break or NUL in the value) is a 500 `PGRST121`; it was a
+  bare 500.
+  A `SETOF` function over a media-type domain that returned no rows was a
+  bare 500 after its transaction had committed.
+  A function returning the `*/*` domain answers whatever the request accepts,
+  the vendored types aside (`application/vnd.pgrst.object+json`, the
+  nulls-stripped array, `application/vnd.pgrst.plan`): a type Bier does not
+  produce itself, such as `text/html`, was a 406. A function returning a domain
+  named after a media type answers a request for that type, as that type; that
+  was a 406 too, unless Bier produces the type itself. The body is the value as
+  PostgreSQL holds it: the bytes of a `bytea`, the text of a `text` or `json`,
+  and a `jsonb` value's text behind a `0x01` byte, as PostgREST sends it.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

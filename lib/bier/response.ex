@@ -28,7 +28,7 @@ defmodule Bier.Response do
     total = if count_mode == :none, do: nil, else: count
 
     if Pagination.out_of_bounds?(offset, rows, total) do
-      out_of_bounds(conn, offset, total)
+      out_of_bounds(conn, offset, total, opts[:guc])
     else
       case Render.render(media, body, columns: opts[:columns]) do
         {:ok, payload} ->
@@ -61,7 +61,12 @@ defmodule Bier.Response do
   # configured verbosity therefore reaches it too — hence `Bier.ErrorPayload`
   # rather than a local encode. (No `Proxy-Status` either, for the same reason:
   # that header is assembled by `errorResponseFor`, which never runs here.)
-  defp out_of_bounds(conn, offset, total) do
+  #
+  # `actionResponse` runs `overrideStatusHeaders` on that status like on any
+  # other: a call's `response.headers` are added, and a `response.status` the
+  # routine set replaces the 416 (the body stays the range error). `guc` is
+  # `nil` on a relation read.
+  defp out_of_bounds(conn, offset, total, guc) do
     body = %{
       message: "Requested range not satisfiable",
       code: "PGRST103",
@@ -75,7 +80,8 @@ defmodule Bier.Response do
     conn
     |> put_resp_content_type("application/json", "utf-8")
     |> put_resp_header("content-range", "*/#{total}")
-    |> send_resp(416, payload)
+    |> Bier.Guc.put_headers(guc)
+    |> send_resp(Bier.Guc.status(guc, 416), payload)
   end
 
   @doc """

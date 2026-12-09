@@ -91,6 +91,12 @@ create function api.abv_pct(api.beers) returns text
 curl "http://localhost:4040/beers?select=name,abv_pct"
 ```
 
+Written with a named parameter (`abv_pct(b api.beers)`), the function is also a
+routine, callable at `/rpc/abv_pct` with any row the client sends
+(`{"b": {"abv": 5}}`), not only rows a read returned; written with an unnamed
+one, as above, it is only a computed column. Leave the parameter unnamed for a
+function that should answer only for rows the caller may read.
+
 ### Aggregates
 
 `select=count()` returns the row count under the key `"count"`; `select=<col>.<fn>()`
@@ -758,7 +764,8 @@ curl "http://localhost:4040/rpc/top_rated_beers"
 A `VARIADIC` parameter (none of the brewery functions have one) is supplied
 via a JSON array under its name on `POST`, or repeated query params on `GET`;
 illustrative: `POST /rpc/tag_beers {"tags": ["hoppy", "juicy"]}` /
-`GET /rpc/tag_beers?tags=hoppy&tags=juicy`.
+`GET /rpc/tag_beers?tags=hoppy&tags=juicy`. It may be left out only when it
+has a `DEFAULT`; otherwise the call is a 404 `PGRST202`.
 
 In a JSON body every value is read by PostgreSQL from the body as it was
 written, through `json_to_record` as PostgREST does: a number keeps every
@@ -982,8 +989,14 @@ Both apply to every kind of call — a scalar, a set of rows, a set of a table's
 rows, a custom media handler — and to a write, where a trigger sets them. A
 header set this way replaces the response's own of the same name,
 `Content-Type` included: a function returning the `*/*` domain serves HTML by
-setting `Content-Type: text/html`, and is `application/octet-stream` when it
-sets nothing. They are not read on a plain relation `GET`. A status that is not one of the
+setting `Content-Type: text/html`, whatever the request's `Accept`, the vendored
+media types aside, and is `application/octet-stream` when it sets nothing. A
+function returning a domain named after a media type answers a request that
+names that type. Only a function returning the domain itself is such a
+handler: one returning a `SETOF` the domain, or an array of it, is an ordinary
+call answering JSON. Neither setting is read on a plain relation `GET`.
+`response.status` is read as its leading digits, for a call and for a write, so `'202 Accepted'` is 202; a
+signed value (`'+202'`) is refused. A status that is not one of the
 standard HTTP codes has no reason phrase for the server to send, so register
 it in the host application first — `config :plug, :statuses, %{498 => "Token
 Expired"}`. Otherwise a `response.status` naming it fails the request with a
@@ -993,3 +1006,6 @@ hint. A `response.headers` value
 that is not a JSON array of single-key objects, or that holds a header name or
 value that cannot go on the wire (a space in a name, a line break in a value),
 is a 500 `PGRST111` raised before the request's transaction commits.
+The headers of a `PGRST` raise are checked the same way: a value that is not a
+JSON string, or a name or value that cannot go on the wire, makes the raise a
+500 `PGRST121`.

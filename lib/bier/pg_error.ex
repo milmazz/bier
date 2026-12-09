@@ -47,7 +47,7 @@ defmodule Bier.PgError do
     detail = pg[:detail]
 
     case parse_pgrst(message, detail) do
-      {:ok, msg_json, det_json} ->
+      {:ok, msg_json, det_json, headers} ->
         body = %{
           "code" => msg_json["code"],
           "message" => msg_json["message"],
@@ -57,7 +57,6 @@ defmodule Bier.PgError do
 
         status = pgrst_status(det_json)
         status_text = det_json["status_text"]
-        headers = pgrst_headers(det_json)
         {status, body, headers, status_text}
 
       {:error, details} ->
@@ -160,10 +159,22 @@ defmodule Bier.PgError do
     end
   end
 
-  defp pgrst_headers(det_json) do
+  # `getHeaders :: Map Text Text`: a value that is not a JSON string fails the
+  # DETAIL parse, and so does a pair that cannot be sent (a Bier check, upstream
+  # has none). A missing or non-object `headers` is no headers: Bier's leniency,
+  # kept from before, and not upstream's rule, which requires the key and a
+  # `Map Text Text` and answers a PGRST121 otherwise.
+  defp pgrst_headers(det_json, raw_detail) do
     case det_json["headers"] do
-      %{} = hs -> for {k, v} <- hs, do: {to_string(k), to_string(v)}
-      _ -> []
+      %{} = hs ->
+        if Enum.all?(hs, fn {k, v} -> Bier.Guc.sendable_header?(k, v) end) do
+          {:ok, Map.to_list(hs)}
+        else
+          {:error, error_detail({:detail, raw_detail})}
+        end
+
+      _ ->
+        {:ok, []}
     end
   end
 
@@ -173,8 +184,9 @@ defmodule Bier.PgError do
   defp parse_pgrst(message, detail) do
     with {:ok, msg_json} <- decode_object(message, {:message, message}),
          {:ok, raw_detail} <- detail_present(detail),
-         {:ok, det_json} <- decode_object(raw_detail, {:detail, raw_detail}) do
-      {:ok, msg_json, det_json}
+         {:ok, det_json} <- decode_object(raw_detail, {:detail, raw_detail}),
+         {:ok, headers} <- pgrst_headers(det_json, raw_detail) do
+      {:ok, msg_json, det_json, headers}
     end
   end
 

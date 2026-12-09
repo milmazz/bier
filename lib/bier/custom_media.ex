@@ -4,12 +4,26 @@ defmodule Bier.CustomMedia do
 
   A custom media type is a `DOMAIN` whose name is the MIME string; a handler is
   an aggregate whose transition-state type is that domain. The aggregate's first
-  argument is the relation (or `anyelement`) it applies to. A function returning
-  a media-type domain is the "Any"/per-result handler.
+  argument is the relation (or `anyelement`) it applies to.
 
   When a request's `Accept` matches a handler for the target relation/RPC, the
   handler runs in SQL and its (already-serialized) output becomes the response
   body, with the domain's MIME as the `Content-Type`.
+
+  A function that is not set-returning and returns a media-type domain is its
+  own handler, as in PostgREST (`negotiateContent`, `Plan/Negotiate.hs`). The
+  accepted types are tried in the client's order and the first one anything
+  serves is the pick. A function returning the `*/*` domain serves every type
+  but the vendored ones (`application/vnd.pgrst.object+json`, the nulls-stripped
+  array, `application/vnd.pgrst.plan`), which keep their built-in handlers, and
+  answers as `application/octet-stream`. A function returning a domain named
+  after one media type serves that type only, and answers as it: `*/*`, or no
+  `Accept`, is the built-in JSON. A request with a `select` other than `*` is
+  never answered by the function: the built-in producers render it, which for a
+  function returning the `application/octet-stream` domain still means its
+  bytes when that type is asked for. The body is the value as PostgreSQL holds it: the
+  bytes of a `bytea`, the text of a `text`, `json` or `jsonb` (the last behind
+  a `0x01` byte).
   """
 
   import Plug.Conn
@@ -74,10 +88,9 @@ defmodule Bier.CustomMedia do
   (`Content-Type: text/html`). It used to be read and dropped here (#183).
   """
   def maybe_rpc(conn, config, fn_def, run_call) do
-    if media_domain?(fn_def.ret_type) do
-      run_media_fn(conn, fn_def, run_call)
-    else
-      run_rpc_aggregate(conn, config, run_call)
+    case handler_mime(fn_def) do
+      nil -> run_rpc_aggregate(conn, config, run_call)
+      mime -> run_media_fn(conn, config, fn_def, mime, run_call)
     end
   end
 
@@ -108,17 +121,22 @@ defmodule Bier.CustomMedia do
 
   # ---- function returning a media-type domain (Any handler) ---------------
 
-  defp run_media_fn(conn, fn_def, run_call) do
-    # Negotiation: the `*/*` domain matches any Accept; a specific media domain
-    # matches that Accept (or */*).
-    if any_or_matches?(conn, fn_def.ret_type) do
-      # The `*/*` domain is over bytea; selecting the value as bytea yields the
-      # raw bytes (Postgrex returns them as a binary).
-      case run_call.(fn call -> "SELECT #{call}::bytea" end, & &1.num_rows) do
+  # The function answers the request only when the walk over the accepted
+  # types (`function_handler?/3`) reaches a type it serves before one a
+  # built-in handler serves: any non-vendored type for the `*/*` domain, its
+  # own name for any other domain. Every other request is `:no_handler`, and
+  # `Bier.Rpc.run/4` renders the call with the built-in producers (or 406s).
+  #
+  # An `anyelement` aggregate is not tried for a function returning a
+  # media-type domain, which upstream's third probe (`(anyelement, type)`)
+  # would do; that is a known limit.
+  defp run_media_fn(conn, config, fn_def, mime, run_call) do
+    if function_handler?(conn, config, mime) do
+      base = fn_def.ret_base_type
+
+      case run_call.(fn call -> media_fn_sql(call, base) end, & &1.num_rows) do
         {:ok, %Postgrex.Result{rows: [[value] | _]}, guc} ->
-          # When the handler does not set response headers, PostgREST defaults
-          # the Content-Type to application/octet-stream.
-          send_body(conn, "application/octet-stream", octet(value), guc)
+          send_body(conn, media_fn_type(mime), media_fn_body(base, value), guc)
 
         {:error, _} = err ->
           err
@@ -127,6 +145,68 @@ defmodule Bier.CustomMedia do
       :no_handler
     end
   end
+
+  # `negotiateContent` (`Plan/Negotiate.hs`): the accepted types are tried in
+  # the client's order, and the first one that anything serves is the pick. The
+  # function is a candidate only under the default select (`when' defaultSelect`).
+  defp function_handler?(conn, config, mime) do
+    accepts = Negotiation.accept(conn) |> MediaType.parse_accept()
+
+    routine_default_select?(conn) and
+      Enum.find_value(accepts, &served_by(&1, mime, config.db_plan_enabled)) == :function
+  end
+
+  # `hasDefaultSelect` (`Plan.hs`) holds when the read plan selects `*` alone,
+  # and an absent `select` parses as `"*"` (`QueryParams.hs`), so `select=*`
+  # is the default too. The first `select` is the one read (`lookupParam`).
+  defp routine_default_select?(conn) do
+    conn.query_string
+    |> URI.query_decoder()
+    |> Enum.find_value("*", fn {key, value} -> if key == "select", do: value end)
+    |> Kernel.==("*")
+  end
+
+  # `matchMT`: the vendored types keep their own handlers ("they cannot be
+  # overridden"). A plan is one of them while the plan is enabled, and matches
+  # nothing when it is not.
+  defp served_by(%MediaType{symbol: symbol}, _mime, _plan?)
+       when symbol in [:singular, :array_strip],
+       do: :builtin
+
+  defp served_by(%MediaType{symbol: :plan}, _mime, plan?), do: if(plan?, do: :builtin)
+
+  # `lookupHandler`: `(routine, */*)` answers any other type, `(routine, type)`
+  # its own …
+  defp served_by(%MediaType{}, "*/*", _plan?), do: :function
+  defp served_by(%MediaType{mime: mime}, mime, _plan?), do: :function
+
+  # … and `(anyelement, type)` is a built-in handler for these four.
+  defp served_by(%MediaType{symbol: symbol}, _mime, _plan?)
+       when symbol in [:any, :json, :csv, :geojson],
+       do: :builtin
+
+  defp served_by(%MediaType{}, _mime, _plan?), do: nil
+
+  # The handler answers as its domain's name; `*/*` resolves to octet-stream
+  # (`resolved_media_type` in `mediaHandlers`). A `Content-Type` the routine
+  # set still replaces it (`send_body/4`).
+  defp media_fn_type("*/*"), do: "application/octet-stream"
+  defp media_fn_type(mime), do: content_type(mime)
+
+  # Upstream sends the value as PostgreSQL's binary protocol carries it
+  # (`customFuncF`, `standardRow`): for `text` and `json` that is their text,
+  # for `jsonb` its text behind the `0x01` of case 1636. Any other base type
+  # keeps the statement this function always ran, which is right for `bytea`
+  # (Postgrex returns its raw bytes). A domain over another domain, or over a
+  # type other than these four, keeps the `::bytea` statement too: a known
+  # limit, nothing changes for it.
+  defp media_fn_sql(call, base) when base in ["text", "json", "jsonb"],
+    do: "SELECT #{call}::text"
+
+  defp media_fn_sql(call, _base), do: "SELECT #{call}::bytea"
+
+  defp media_fn_body("jsonb", value) when is_binary(value), do: soh(value)
+  defp media_fn_body(_base, value), do: octet(value)
 
   # ---- anyelement aggregate over an RPC result (e.g. geo2json) -------------
 
@@ -195,16 +275,22 @@ defmodule Bier.CustomMedia do
   defp mime_matches?(_media_type, %MediaType{symbol: :any}), do: false
   defp mime_matches?(media_type, %MediaType{mime: mime}), do: media_type == mime
 
-  defp media_domain?(type) when is_binary(type), do: String.contains?(type, "/")
-  defp media_domain?(_), do: false
-
-  # The `*/*` domain matches any Accept; a specific domain matches its own mime.
-  defp any_or_matches?(_conn, "*/*"), do: true
-
-  defp any_or_matches?(conn, ret_type) do
-    accepts = Negotiation.accept(conn) |> MediaType.parse_accept()
-    Enum.any?(accepts, fn mt -> mt.symbol == :any or mt.mime == ret_type end)
+  @doc false
+  # The media type a function is a handler for, or nil when it is none.
+  # `mediaHandlers` (`SchemaCache.hs`) registers a routine only when
+  # `NOT proretset` and its return type is the media domain itself, so a
+  # set-returning function, and a function returning an array of the domain,
+  # are ordinary calls. `format_type` renders the domain as `"name"` or
+  # `schema."name"`: the name is the quoted identifier that ends the text.
+  @spec handler_mime(map()) :: String.t() | nil
+  def handler_mime(%{retset: false, ret_type: type}) when is_binary(type) do
+    case Regex.run(~r/"([^"]*\/[^"]*)"\z/, type) do
+      [_, mime] -> mime
+      nil -> nil
+    end
   end
+
+  def handler_mime(_fn_def), do: nil
 
   # ---- responses -----------------------------------------------------------
 

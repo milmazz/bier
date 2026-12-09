@@ -374,13 +374,26 @@ defmodule Bier.Adversary.EmbedTest do
       end
     end
 
-    @tag skip: "milmazz/bier#193"
     test "of a call's result is the count of what the function returned", %{base: base} do
       # `mainCall`: the count is taken over the source CTE, before the range.
       resp = get!(base, "/rpc/all_users?limit=0", @exact)
 
       assert ok!(resp) == []
       assert total(resp) == "3"
+    end
+
+    test "of a call's result counts the rows its filters and !inner embeds keep", %{base: base} do
+      assert total(get!(base, "/rpc/all_users?id=gt.1&limit=0", @exact)) == "2"
+      assert total(get!(base, "/rpc/all_users?select=id,orders!inner(id)&limit=0", @exact)) == "2"
+    end
+
+    test "an offset past a call's last row names the real total", %{base: base} do
+      resp = get!(base, "/rpc/all_users?offset=5", @exact)
+      body = error!(resp, 416)
+
+      assert body["code"] == "PGRST103"
+      assert body["details"] == "An offset of 5 was requested, but there are only 3 rows."
+      assert resp.headers["content-range"] == ["*/3"]
     end
   end
 

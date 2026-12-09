@@ -7,8 +7,9 @@ defmodule Bier.Guc do
       response header. The same name may appear twice (e.g. two `Set-Cookie`),
       so headers are emitted in order and never folded. A malformed value
       (anything but an array of single-key string-valued objects) is `PGRST111`.
-    * `response.status` — overrides the HTTP status. A non-integer / out-of-range
-      value is `PGRST112`.
+    * `response.status` — overrides the HTTP status, read as its leading decimal
+      digits (`'202 Accepted'` is 202; a sign or a leading space is not a
+      digit). A value with no leading digits, or out of range, is `PGRST112`.
 
   The GUCs are transaction-local (`set_config(..., true)` / `SET LOCAL`), so
   `read/1` must run on the SAME Postgrex transaction connection that executed the
@@ -76,7 +77,7 @@ defmodule Bier.Guc do
 
   defp collect_header_objects([obj | rest], acc) when is_map(obj) do
     with [{name, value}] when is_binary(name) and is_binary(value) <- Map.to_list(obj),
-         true <- header_name?(name) and header_value?(value) do
+         true <- sendable_header?(name, value) do
       collect_header_objects(rest, [{name, value} | acc])
     else
       _ -> {:error, :bad_response_headers_guc}
@@ -85,10 +86,17 @@ defmodule Bier.Guc do
 
   defp collect_header_objects(_other, _acc), do: {:error, :bad_response_headers_guc}
 
-  # RFC 9110 `token`.
-  defp header_name?(name), do: name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+  # Whether a header of this name and value can go on the wire: both are
+  # binaries, the name is an RFC 9110 `token`, and the value holds no CR, LF or
+  # NUL. Shared with the headers of a `PGRST` raise (`Bier.PgError`).
+  @doc false
+  @spec sendable_header?(term(), term()) :: boolean()
+  def sendable_header?(name, value) when is_binary(name) and is_binary(value) do
+    name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/ and
+      not String.contains?(value, ["\r", "\n", <<0>>])
+  end
 
-  defp header_value?(value), do: not String.contains?(value, ["\r", "\n", <<0>>])
+  def sendable_header?(_name, _value), do: false
 
   # Emit each header preserving order/duplicates. `Plug.Conn.put_resp_header/3`
   # replaces an existing header, so a repeatable name (Set-Cookie) that appears
@@ -129,13 +137,16 @@ defmodule Bier.Guc do
   defp parse_status(nil), do: {:ok, nil}
   defp parse_status(""), do: {:ok, nil}
 
+  # PostgREST's `decodeGucStatus` is `decimal` from `Data.Text.Read`: the
+  # leading run of unsigned ASCII digits, the rest dropped. A sign or a leading
+  # space is not a digit, so `"+202"` and `" 202"` have no leading decimal.
   defp parse_status(raw) do
-    case Integer.parse(raw) do
-      {code, ""} when code >= 100 and code <= 599 ->
-        if sendable_status?(code), do: {:ok, code}, else: {:error, :bad_response_status_guc}
-
-      _ ->
-        {:error, :bad_response_status_guc}
+    with [digits] <- Regex.run(~r/\A[0-9]+/, raw),
+         code when code >= 100 and code <= 599 <- String.to_integer(digits),
+         true <- sendable_status?(code) do
+      {:ok, code}
+    else
+      _ -> {:error, :bad_response_status_guc}
     end
   end
 

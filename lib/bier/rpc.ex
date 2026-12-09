@@ -346,7 +346,21 @@ defmodule Bier.Rpc do
     # satisfies come first; only when there is none does a single unnamed
     # parameter take the whole body. Either way, more than one candidate is not
     # a choice to make for the client — it is a 300 PGRST203.
-    case Enum.filter(overloads, &named_match?(&1, named_keys, body)) do
+    #
+    # Leftover non-param keys are result filters only for a setof/table
+    # relation result; for scalar/composite returns an unknown param is an
+    # unresolvable signature, matching PostgREST — `matchesParams` compares the
+    # whole key set, so such a request matches NO named overload. The rule sits
+    # in this first filter, before the candidates are counted: two overloads
+    # that both lack the argument are not a choice between them, and a body
+    # whose keys fit no named overload falls through to the whole-body one.
+    named_candidates =
+      Enum.filter(overloads, fn fn_def ->
+        named_match?(fn_def, named_keys, body) and
+          (no_extra_keys? or fn_def.ret_kind == :setof_rel)
+      end)
+
+    case named_candidates do
       [] ->
         case Enum.filter(overloads, &takes_body?(&1, body)) do
           [fn_def] -> {:ok, fn_def, [bind_unnamed(fn_def, body)]}
@@ -354,21 +368,12 @@ defmodule Bier.Rpc do
           candidates -> {:ambiguous, candidates}
         end
 
-      # Leftover non-param keys are result filters only for a setof/table
-      # relation result; for scalar/composite returns an unknown param is an
-      # unresolvable signature (PGRST202), matching PostgREST — `matchesParams`
-      # compares the whole key set, so such a request matches NO overload. That
-      # is judged before the candidates are counted: two overloads that both
-      # lack the argument are a 404, not a choice between them.
       candidates ->
-        candidates
-        |> Enum.filter(&(no_extra_keys? or &1.ret_kind == :setof_rel))
-        |> named_choice(named)
+        named_choice(candidates, named)
     end
   end
 
   defp named_choice([match], named), do: {:ok, match, bind_named_args(match, named)}
-  defp named_choice([], _named), do: :error
   defp named_choice(several, _named), do: {:ambiguous, several}
 
   # A single unnamed parameter takes the whole body only when its type is the
@@ -384,7 +389,7 @@ defmodule Bier.Rpc do
   defp body_types({:single_unnamed_text, _raw, kind}), do: [kind]
 
   # An overload matches when every supplied key is one of its IN params and every
-  # required (no-default, non-variadic) IN param is supplied.
+  # required (no-default) IN param is supplied.
   #
   # A body that is one whole value (`text/plain`, `text/xml`, octet-stream) is
   # not an argument list, so a routine WITHOUT parameters is not a match for it
@@ -397,9 +402,11 @@ defmodule Bier.Rpc do
   defp named_match?(fn_def, named_keys, _body) do
     param_names = MapSet.new(fn_def.args, & &1.name)
 
+    # `is_required` in `funcsSqlQuery` is `idx <= pronargs - pronargdefaults`,
+    # variadic or not: a VARIADIC parameter without a default must be sent.
     required =
       fn_def.args
-      |> Enum.reject(fn a -> a.has_default? or a.variadic? end)
+      |> Enum.reject(& &1.has_default?)
       |> MapSet.new(& &1.name)
 
     not fn_def.single_unnamed? and
@@ -685,22 +692,14 @@ defmodule Bier.Rpc do
   # mime (`SchemaCache.hs#L1080-L1086`), which is the only way it becomes
   # negotiable on a call: a routine returning plain `bytea` — or, as in case
   # 1623, plain `integer` — is not negotiable as octet-stream, and neither is a
-  # routine merely because its result is scalar. Aggregate-registered media
+  # routine merely because its result is scalar, or because it is a set of the
+  # domain (`NOT proretset` in `mediaHandlers`). Aggregate-registered media
   # types are served earlier, by `Bier.CustomMedia`.
   defp routine_producers(fn_def) do
-    if return_media_type(fn_def) == "application/octet-stream", do: [:octet], else: []
+    if Bier.CustomMedia.handler_mime(fn_def) == "application/octet-stream",
+      do: [:octet],
+      else: []
   end
-
-  # The mime a routine's return-type DOMAIN names, or nil when the return type
-  # is not a mime-named domain. `format_type` renders the domain as
-  # `schema."name"` (or bare `"name"` when the schema is in the search path), so
-  # strip the qualification and the identifier quotes before testing the shape.
-  defp return_media_type(%{ret_type: type}) when is_binary(type) do
-    name = type |> String.split(".") |> List.last() |> String.trim("\"")
-    if String.contains?(name, "/"), do: name
-  end
-
-  defp return_media_type(_fn_def), do: nil
 
   # ---- result SQL shapes ---------------------------------------------------
   #

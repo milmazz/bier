@@ -220,13 +220,20 @@ defmodule Bier.Introspection do
 
   Returns a map keyed by `{schema, function_name}` whose value is the **list of
   overloads** for that name (PostgREST dispatches an overloaded RPC by the
-  supplied argument names). Each overload carries:
+  supplied argument names). A function none of whose arguments is named is
+  listed only when it takes no argument or one `bytea`, `json`, `jsonb`, `text`
+  or `xml` argument, as in PostgREST (`callable`); so `full_name(p people)` is a
+  routine and `full_name(people)` is not. Each overload carries:
 
     * `args` — ordered IN/INOUT/VARIADIC parameters with `name`, `type`, `mode`
       (`:in | :inout | :variadic`), `variadic?`, and `has_default?` (derived from
       `pronargdefaults` vs the trailing input args).
     * `out_args` — OUT/INOUT/TABLE columns (the result shape for record returns).
     * `ret_kind` / `ret_schema` / `ret_relation` / `ret_type` — return shape.
+    * `ret_base_type` — when the return type is a domain, the `format_type`
+      text of the type it is declared over (`"bytea"`, `"text"`, `"jsonb"`, …;
+      one level only, so a domain over a domain gives the inner domain's name);
+      `nil` otherwise.
     * `volatility` — `:immutable | :stable | :volatile` (GET is rejected for a
       volatile proc, which runs in a read-only transaction).
     * `single_unnamed?` — a single unnamed scalar/json IN parameter binds the
@@ -253,6 +260,7 @@ defmodule Bier.Introspection do
       p.proretset AS retset,
       ret_t.typtype AS ret_typtype,
       format_type(p.prorettype, NULL) AS ret_type,
+      CASE WHEN ret_t.typtype = 'd' THEN format_type(ret_t.typbasetype, NULL) END AS ret_base_type,
       p.pronargs AS nargs,
       p.pronargdefaults AS ndefaults,
       p.provolatile AS volatility,
@@ -264,14 +272,15 @@ defmodule Bier.Introspection do
     LEFT JOIN pg_namespace ret_n ON ret_n.oid = ret_rel.relnamespace
     WHERE pn.nspname = ANY($1)
       AND p.prokind = 'f'
-      -- Exclude computed-member functions (single composite-typed argument that
-      -- is itself an exposed relation row); those are not /rpc targets.
-      AND NOT (
-        p.pronargs = 1
-        AND EXISTS (
-          SELECT 1 FROM pg_type at
-          WHERE at.oid = p.proargtypes[0] AND at.typtype = 'c'
-        )
+      -- PostgREST's `callable` rule (`funcsSqlQuery`): a routine with a named
+      -- argument is kept; one with none is kept only when it takes no argument
+      -- or one whole-body argument (bytea, json, jsonb, text, xml).
+      AND (
+        p.proargnames IS NOT NULL
+        OR p.pronargs = 0
+        OR (p.pronargs = 1 AND p.proargtypes[0] IN (
+              'bytea'::regtype, 'json'::regtype, 'jsonb'::regtype,
+              'text'::regtype, 'xml'::regtype))
       )
     """
 
@@ -294,6 +303,7 @@ defmodule Bier.Introspection do
          retset,
          ret_typtype,
          ret_type,
+         ret_base_type,
          _nargs,
          ndefaults,
          volatility,
@@ -342,6 +352,7 @@ defmodule Bier.Introspection do
       retset: retset,
       ret_kind: ret_kind,
       ret_type: ret_type,
+      ret_base_type: ret_base_type,
       volatility: volatility_atom(volatility),
       single_unnamed?: single_unnamed?,
       comment: comment

@@ -190,6 +190,39 @@ defmodule Bier.Adversary.RpcTest do
             PERFORM set_config('response.status', s, true);
             RETURN 'payload';
           END $$
+          """,
+
+          # ---- calls follow-ups (#191, #193, #196) ----
+          "CREATE FUNCTION #{@schema}.ov_empty() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'none' $$",
+          "CREATE FUNCTION #{@schema}.ov_empty(json) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'body:' || $1::text $$",
+          "CREATE FUNCTION #{@schema}.bag_n(#{@schema}.bag) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT ($1).n $$",
+          "CREATE FUNCTION #{@schema}.label(i #{@schema}.items) RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'item ' || (i).name $$",
+          "CREATE FUNCTION #{@schema}.label(prefix text, n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT prefix || n $$",
+          "CREATE FUNCTION #{@schema}.score(r #{@schema}.items) RETURNS int LANGUAGE sql STABLE AS $$ SELECT (r).id * 10 $$",
+          "CREATE FUNCTION #{@schema}.score(r int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT r $$",
+          """
+          CREATE FUNCTION #{@schema}.note_items(what text) RETURNS SETOF #{@schema}.items
+          LANGUAGE plpgsql VOLATILE AS $$
+          BEGIN
+            INSERT INTO #{@schema}.journal (note) VALUES (what);
+            RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
+          END $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.h_setof_rel() RETURNS SETOF #{@schema}.items
+          LANGUAGE plpgsql STABLE AS $$
+          BEGIN
+            PERFORM set_config('response.headers', '[{"X-One": "1"}]', true);
+            RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
+          END $$
+          """,
+          """
+          CREATE FUNCTION #{@schema}.raise_headers(h text) RETURNS void LANGUAGE plpgsql STABLE AS $$
+          BEGIN
+            RAISE sqlstate 'PGRST' USING
+              message = '{"code":"X1","message":"m"}',
+              detail = format('{"status":418,"headers":%s}', h);
+          END $$
           """
         ] do
       Postgrex.query!(db, sql, [])
@@ -291,7 +324,6 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "bag_desc2", %{b: %{tags: [], n: nil}, sep: ":"})) == nil
     end
 
-    @tag skip: "milmazz/bier#191"
     test "a routine whose only parameter is a named composite can be called", %{base: base} do
       # A routine whose ONE parameter is a named composite is callable: the
       # routines query (`SchemaCache.hs`, `funcsSqlQuery`) drops a routine only
@@ -357,6 +389,34 @@ defmodule Bier.Adversary.RpcTest do
         )
 
       assert ok!(resp) == [%{"id" => 2}, %{"id" => 3}]
+    end
+  end
+
+  describe "a routine whose only parameter is a composite" do
+    test "is listed and callable when the parameter is named, and neither when it is not",
+         %{base: base} do
+      # `funcsSqlQuery`, `callable`: one unnamed argument must be bytea, json,
+      # jsonb, text or xml.
+      paths = json(get!(base, "/"))["paths"]
+
+      assert Map.has_key?(paths, "/rpc/bag_desc")
+      refute Map.has_key?(paths, "/rpc/bag_n")
+      error!(call!(base, "bag_n", %{}), 404, "PGRST202")
+    end
+
+    test "a computed field is a routine too, beside a routine of the same name", %{base: base} do
+      assert ok!(get!(base, "/items?select=id,label&id=eq.1")) ==
+               [%{"id" => 1, "label" => "item one"}]
+
+      assert ok!(call!(base, "label", %{i: %{id: 1, name: "one"}})) == "item one"
+      assert ok!(call!(base, "label", %{prefix: "p", n: 1})) == "p1"
+    end
+
+    test "sharing its argument name with another overload is ambiguous", %{base: base} do
+      # `matchesParams` compares names, not types.
+      error!(call!(base, "score", %{r: 5}), 300, "PGRST203")
+
+      assert ok!(get!(base, "/items?select=id,score&id=eq.2")) == [%{"id" => 2, "score" => 20}]
     end
   end
 
@@ -437,7 +497,6 @@ defmodule Bier.Adversary.RpcTest do
              ]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "with no default is required", %{base: base} do
       # `SchemaCache.hs`: `idx <= (pronargs - pronargdefaults) -- is_required`,
       # variadic or not; `matchesParams` then needs the argument.
@@ -484,6 +543,18 @@ defmodule Bier.Adversary.RpcTest do
       assert ok!(call!(base, "ov_body", %{a: 1})) == "named"
       assert ok!(call_raw!(base, "ov_body", ~s({"z": 1}))) == ~s(body:{"z": 1})
       assert ok!(call_raw!(base, "ov_body", "[1, 2]")) == "body:[1, 2]"
+    end
+
+    test "keys that fit no named overload fall through to the one that takes the whole body",
+         %{base: base} do
+      # `matchesParams` compares the whole key set: `ov_body(a)` does not match
+      # {a, z} and `ov_empty()` does not match {k}, so `findProc` falls back.
+      assert ok!(call_raw!(base, "ov_body", ~s({"a": 1, "z": 2}))) == ~s(body:{"a": 1, "z": 2})
+      assert ok!(call_raw!(base, "ov_empty", ~s({"k": 1}))) == ~s(body:{"k": 1})
+
+      # A named match still comes first, and a GET never binds a body.
+      assert ok!(call_raw!(base, "ov_empty", "{}")) == "none"
+      assert ok!(get!(base, "/rpc/ov_empty")) == "none"
     end
 
     test "the content type picks among routines that take the whole body", %{base: base} do
@@ -574,6 +645,18 @@ defmodule Bier.Adversary.RpcTest do
       assert resp.status == 409, "got #{resp.status}: #{resp.body}"
       assert notes(db) == []
     end
+
+    test "an exact count runs the routine once", %{base: base, db: db} do
+      resp =
+        request!(:post, base <> "/rpc/note_items?limit=0",
+          json: %{what: "once"},
+          headers: [{"prefer", "count=exact"}]
+        )
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+      assert resp.headers["content-range"] == ["*/3"]
+      assert notes(db) == ["once"]
+    end
   end
 
   describe "response.headers and response.status" do
@@ -636,6 +719,22 @@ defmodule Bier.Adversary.RpcTest do
       assert resp.body == "a,b\n1,x\n2,y"
     end
 
+    test "reach a 416 too", %{base: base} do
+      exact = [{"prefer", "count=exact"}]
+
+      resp = error!(get!(base, "/rpc/h_setof_rel?offset=5", exact), 416, "PGRST103")
+      assert resp.headers["x-one"] == ["1"]
+
+      # `overrideStatusHeaders` runs on the 416 like on any other response: a
+      # status the routine set replaces it, and the body stays the range error.
+      resp = get!(base, "/rpc/g_setof_rel?offset=5", exact)
+
+      assert {resp.status, resp.headers["x-one"], resp.headers["cache-control"]} ==
+               {202, ["1"], ["no-store"]}
+
+      assert json(resp)["code"] == "PGRST103"
+    end
+
     test "a header name is matched whatever its case", %{base: base} do
       # `addHeadersIfNotIncluded` compares `HeaderName`s, which are
       # case-insensitive.
@@ -669,12 +768,18 @@ defmodule Bier.Adversary.RpcTest do
       assert resp.headers["x-multi"] == ["a", "b"]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "the status is the leading decimal of the setting", %{base: base} do
       # `decodeGucStatus`: `fmap (Just . toEnum . fst) . decimal` — `decimal`
       # reads the leading digits and the rest is dropped (`fst`).
       assert call!(base, "set_status", %{s: "201"}).status == 201
       assert call!(base, "set_status", %{s: "202 Accepted"}).status == 202
+    end
+
+    test "a sign or a leading space is not a decimal", %{base: base} do
+      # `Data.Text.Read.decimal` reads unsigned digits and nothing before them.
+      for s <- ["+202", "-202", " 202"] do
+        error!(call!(base, "set_status", %{s: s}), 500, "PGRST112")
+      end
     end
 
     test "a status that is not a number is a PGRST112, with an envelope", %{base: base} do
@@ -695,6 +800,18 @@ defmodule Bier.Adversary.RpcTest do
 
         assert resp.status == 500, "#{bad}: got #{resp.status}: #{resp.body}"
         assert json(resp)["code"] == "PGRST111", bad
+        assert resp.headers["x-injected"] in [nil, []]
+      end
+    end
+  end
+
+  describe "a PGRST raise" do
+    test "sends its headers, and is a PGRST121 when one cannot be sent", %{base: base} do
+      resp = call!(base, "raise_headers", %{h: ~s({"X-Ok": "1"})})
+      assert {resp.status, resp.headers["x-ok"], json(resp)["code"]} == {418, ["1"], "X1"}
+
+      for bad <- [~s({"X-Bad": "a\\r\\nX-Injected: 1"}), ~s({"X Bad": "v"}), ~s({"X-Bad": 1})] do
+        resp = error!(call!(base, "raise_headers", %{h: bad}), 500, "PGRST121")
         assert resp.headers["x-injected"] in [nil, []]
       end
     end
