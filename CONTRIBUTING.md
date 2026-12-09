@@ -130,12 +130,13 @@ mix hex.audit
 mix compile --warnings-as-errors
 mix credo --strict
 mix docs --warnings-as-errors
-mix test
+mix test --warnings-as-errors
 ```
 
 CI runs the same steps individually (not the alias) so each gate reports its
-result separately. The test step is a plain `mix test` with no tolerated
-baseline: the suite passes today, and any failure fails the job.
+result separately. The test step is `mix test --warnings-as-errors` with no tolerated
+baseline: the suite passes today, and any failure, or any compiler warning in
+the test files, fails the job.
 
 ## Style
 

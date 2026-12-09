@@ -104,7 +104,7 @@ jobs:
       # (spec/fixtures/01…07, via psql, preinstalled on the runner) into
       # `bier_test` before running ExUnit. The full suite passes; any failure
       # fails the job.
-      run: mix test
+      run: mix test --warnings-as-errors
     # Last so that newly published advisories against locked deps (which need
     # a `mix deps.update` to clear) still fail the job without also hiding
     # the compile/lint/docs/test results for the change under review.

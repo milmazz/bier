@@ -134,7 +134,7 @@ defmodule Bier.MixProject do
         "compile --warnings-as-errors",
         "credo --strict",
         "docs --warnings-as-errors",
-        "test"
+        "test --warnings-as-errors"
       ],
       # Regenerate the dependency-free parser module from its `.ex.exs`
       # template. Run in `:dev` (nimble_parsec is a dev/test-only dep). The

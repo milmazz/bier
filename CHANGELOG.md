@@ -162,6 +162,10 @@ sees:
 
 - CI runs the suite on PostgreSQL 17, 18 and 19; it no longer runs it on
   15 or 16.
+- CI and `mix precommit` run the tests with `--warnings-as-errors`.
+- Rebuilding an instance's router when its HTTP server starter restarts no
+  longer prints the compiler's "redefining module" warning; the rebuild is
+  deliberate. Any other compiler diagnostic is still printed.
 
 ### Added
 
