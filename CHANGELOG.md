@@ -87,9 +87,13 @@ sees:
   spelling of a number) where it received a re-serialized one.
 - A `json` column written by `POST`, `PUT` or `PATCH` stores the body's own
   text (key order, spacing) where it stored a re-serialized one, except under
-  `Prefer: missing=default`, where the body is read as `jsonb`.
-- A key written twice in an object of a `POST`, `PUT` or `PATCH` body is
-  written with its last value, as PostgreSQL reads it; it was the first. A
+  `Prefer: missing=default`, where the body is read as `jsonb`, and a column's
+  `DEFAULT` reaches a `json` column through `jsonb` too, so a default's key
+  order and spacing are not kept.
+- A key written twice in an object of a `POST`, `PUT` or `PATCH` body, or of
+  the body of a call (`/rpc`), is written, or passed, with its last value, as
+  PostgreSQL reads it; it was the first (`{"t": "a", "t": "b"}` for a `text`
+  parameter gave `a` and gives `b`). A
   `PUT` still matches the URL's key against the first occurrence before the
   write, so `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400
   `PGRST115` (where PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400

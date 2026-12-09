@@ -955,8 +955,6 @@ defmodule Bier.Rpc do
   # `varbit` and `bpchar` — the unbounded forms of the same types (#176, #177).
   defp cast_type(type), do: QueryExecutor.unmodified_type(type)
 
-  # A JSON `null` argument is bound as SQL NULL (`(NULL::text)::<type>`).
-  defp text_param(nil), do: nil
   defp text_param(value), do: to_string(value)
 
   # An unnamed parameter (single-unnamed json/jsonb body) binds positionally;

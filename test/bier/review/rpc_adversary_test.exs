@@ -86,6 +86,10 @@ defmodule Bier.Adversary.RpcTest do
           "CREATE FUNCTION #{@schema}.big_text(n bigint) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT n::text $$",
           "CREATE FUNCTION #{@schema}.text_len(t text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT length(t) $$",
           "CREATE FUNCTION #{@schema}.text_echo(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT t $$",
+          """
+          CREATE FUNCTION #{@schema}.items_from(start int) RETURNS SETOF #{@schema}.items
+          LANGUAGE sql STABLE AS $$ SELECT * FROM #{@schema}.items WHERE id >= start $$
+          """,
           "CREATE DOMAIN #{@schema}.jdoc AS jsonb",
           """
           CREATE FUNCTION #{@schema}.describe_jdoc(data #{@schema}.jdoc) RETURNS jsonb LANGUAGE sql IMMUTABLE AS
@@ -337,6 +341,22 @@ defmodule Bier.Adversary.RpcTest do
 
       assert ok!(call!(base, "describe_jdoc", %{data: "123"})) ==
                %{"type" => "string", "value" => "123"}
+    end
+  end
+
+  describe "a call with a JSON body and a query string" do
+    test "a key written twice is read with its last value", %{base: base} do
+      assert ok!(call_raw!(base, "text_echo", ~s({"t": "a", "t": "b"}))) == "b"
+    end
+
+    test "the body and the filters are bound together", %{base: base} do
+      resp =
+        request!(:post, base <> "/rpc/items_from?id=gt.1&select=id&order=id",
+          body: ~s({"start": 1}),
+          headers: [{"content-type", "application/json"}]
+        )
+
+      assert ok!(resp) == [%{"id" => 2}, %{"id" => 3}]
     end
   end
 

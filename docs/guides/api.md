@@ -673,7 +673,8 @@ Violations return:
 
 * `limit`/`offset` present — 400 `PGRST114`.
 * Filter is not exactly the PK columns with `eq` — 405 `PGRST105`.
-* Payload PK differs from the URL PK — 400 `PGRST115`.
+* Payload PK differs from the URL PK, or the statement does not write
+  exactly one row (a key written twice in the body, say) — 400 `PGRST115`.
 * Table has no primary key — 405 `PGRST105`.
 
 ### DELETE
@@ -947,7 +948,7 @@ status, `Content-Type` or `Proxy-Status`.
 | `PGRST107` | 406 | No acceptable media type for the `Accept` header. |
 | `PGRST108` | 400 | A filter/order references an embed path not present in `select`. |
 | `PGRST114` | 400 | `limit`/`offset` supplied on `PUT`. |
-| `PGRST115` | 400 | `PUT` payload primary key does not match the URL's. |
+| `PGRST115` | 400 | `PUT` payload primary key does not match the URL's, or the statement did not write exactly one row. |
 | `PGRST116` | 406 | Singular request (`vnd.pgrst.object+json`) resolved to other than exactly one row. |
 | `PGRST117` | 405 | Unsupported HTTP method on a relation. |
 | `PGRST118` | 400 | A related `order=` targets a relation that is not many-to-one/one-to-one. |
