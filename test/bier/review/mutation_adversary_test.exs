@@ -45,6 +45,7 @@ defmodule Bier.Adversary.MutationTest do
           "CREATE TABLE #{@schema}.uniq (id int PRIMARY KEY, code text UNIQUE, v int)",
           "CREATE TABLE #{@schema}.amounts (id int PRIMARY KEY, amount numeric, label text)",
           "CREATE TABLE #{@schema}.tickets (id int PRIMARY KEY, n serial, label text)",
+          "CREATE TABLE #{@schema}.raws (id int PRIMARY KEY, doc json)",
           "CREATE TYPE #{@schema}.pair AS (x int, y text)",
           "CREATE TABLE #{@schema}.arrs (id int PRIMARY KEY, nums int[], words text[], grid int[], p #{@schema}.pair, ps #{@schema}.pair[])",
           "CREATE VIEW #{@schema}.items_v AS SELECT id, upper(name) AS name, qty FROM #{@schema}.items",
@@ -101,7 +102,8 @@ defmodule Bier.Adversary.MutationTest do
     for sql <- [
           "TRUNCATE #{@schema}.tags, #{@schema}.notes, #{@schema}.items, #{@schema}.pairs, " <>
             ~s|#{@schema}.logs, #{@schema}."odd table", #{@schema}.swatches, #{@schema}.autos, | <>
-            "#{@schema}.uniq, #{@schema}.amounts, #{@schema}.arrs, #{@schema}.tickets RESTART IDENTITY CASCADE",
+            "#{@schema}.uniq, #{@schema}.amounts, #{@schema}.arrs, #{@schema}.tickets, " <>
+            "#{@schema}.raws RESTART IDENTITY CASCADE",
           """
           INSERT INTO #{@schema}.items VALUES
             (1, 'one', 1, '{"rank": 2, "k": "v1"}'),
@@ -581,6 +583,21 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 400))["code"] == "PGRST115"
       assert count(db, "items", "name = 'twice'") == 0
     end
+
+    test "an array body is read whole: an element the URL does not name must cast too",
+         %{base: base, db: db} do
+      # Only the element the URL names is written (`putConditions`), but
+      # `json_to_recordset` reads every element first, so `"x"` for the `int`
+      # column of row 2 is refused and row 1 is left as it was.
+      raw =
+        ~s([{"id": 1, "name": "uno", "qty": 1, "meta": null}, ) <>
+          ~s({"id": 2, "name": "dos", "qty": "x", "meta": null}])
+
+      resp = write!(:put, base, "/items?id=eq.1", nil, raw: raw)
+
+      assert json(status!(resp, 400))["code"] == "22P02"
+      assert count(db, "items", "id = 1 AND name = 'one'") == 1
+    end
   end
 
   describe "missing=default with columns=" do
@@ -925,6 +942,48 @@ defmodule Bier.Adversary.MutationTest do
     test "a JSON null for a jsonb column is SQL NULL, on PATCH", %{base: base, db: db} do
       status!(write!(:patch, base, "/items?id=eq.1", nil, raw: ~s({"meta": null})), 204)
       assert count(db, "items", "id = 1 AND meta IS NULL") == 1
+    end
+  end
+
+  describe "a JSON value for a json column" do
+    # `json_to_record(…) AS _(doc json)` hands the column the value's own text:
+    # spacing, key order and a key written twice all survive, where a `jsonb`
+    # column would normalize them.
+    @doc_text ~s({"b":  1, "a": [1.0, 2e0], "b": 2})
+
+    defp doc_text(db, id) do
+      %{rows: [[text]]} =
+        Postgrex.query!(db, "SELECT doc::text FROM #{@schema}.raws WHERE id = #{id}", [])
+
+      text
+    end
+
+    test "is stored as the body's own text, on POST", %{base: base, db: db} do
+      status!(write!(:post, base, "/raws", nil, raw: ~s({"id": 1, "doc": #{@doc_text}})), 201)
+      assert doc_text(db, 1) == @doc_text
+    end
+
+    test "is stored as the body's own text, on PATCH", %{base: base, db: db} do
+      Postgrex.query!(db, "INSERT INTO #{@schema}.raws VALUES (1, '{}')", [])
+
+      status!(write!(:patch, base, "/raws?id=eq.1", nil, raw: ~s({"doc": #{@doc_text}})), 204)
+      assert doc_text(db, 1) == @doc_text
+    end
+
+    test "goes through jsonb under missing=default, which normalizes it", %{base: base, db: db} do
+      # `fromJsonBodyF` merges the defaults into each element as `jsonb`, so the
+      # value reaches the column as jsonb prints it: keys ordered, the last of a
+      # repeated key, one space after each separator, numbers as `numeric`
+      # prints them.
+      status!(
+        write!(:post, base, "/raws?columns=id,doc", nil,
+          raw: ~s({"id": 1, "doc": #{@doc_text}}),
+          prefer: "missing=default"
+        ),
+        201
+      )
+
+      assert doc_text(db, 1) == ~s({"a": [1.0, 2], "b": 2})
     end
   end
 

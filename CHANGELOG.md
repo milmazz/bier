@@ -112,6 +112,9 @@ sees:
 - A `PUT` with an array body has every element read by PostgreSQL, also those
   the URL does not name, so a value that does not cast in one of them is a
   400 where it was ignored.
+- A `PUT` whose `?columns=` leaves out a key column is a 400 `42703`, where it
+  was a 400 `23502`: the URL's key is matched against a column the body is
+  not read for. PostgREST ignores `?columns=` on `PUT`.
 - A `PATCH` whose body is `[]` with `?columns=` changes no row. It set those
   columns to NULL in every row it matched.
 - A `PATCH` with an array body still updates from the first element, but
