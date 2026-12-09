@@ -189,6 +189,7 @@ of that group with the core is covered and every run finishes. Every one has
 | `wf_txs` | 1 | 3 | 2 | 0 | 0 | 1 | {1} | none |
 | `wf_subs` | 2 | 2 | 1 | 0 | 0 | 0 | {1} | `give_up` |
 | `wf_faults` | 1 | 2 | 1 | 1 | 1 | 1 | {1, 2} | `slot_failure` |
+| `wf_giveup` (liveness only) | 1 | 2 | 1 | 0 | 0 | 1 | {1} | `give_up` |
 | `wal_feed_tiny` (plan) | 1 | 2 | 1 | 1 | 1 | 1 | {1} | all six |
 | `wal_feed_small` (plan) | 2 | 3 | 2 | 2 | 1 | 2 | {1, 2} | all six |
 
@@ -265,7 +266,19 @@ is reachable.
 
 ### The plan's instances
 
-Running; the results are added by the next commit.
+| Run | Result | States explored | Depth reached | Wall |
+|---|---|---|---|---|
+| `wal_feed_tiny`, S1 | FAIL: F1, 15 states | 24,607,006 | 18 | 97 s |
+| `wal_feed_tiny_repaired`, `safety` | not finished: stopped at 30 min, no violation so far | 364.6 M+ | 26+ | 30 min |
+| `wal_feed_small_repaired`, `safety` | not finished: stopped by the disk guard after 17 min (TLC's queue had filled the disk to 10 GB free), no violation so far | 224.7 M+ | 13+ | 1,000 s |
+
+Neither repaired instance finished, so they are not results: they only say
+that nothing went wrong in the part of the space TLC reached. The plan's
+fallback (lower `MAX_RECONNECTS`, then `MAX_TXS`, then `SUBS`, never below
+`wal_feed_tiny`) ends at `wal_feed_tiny`, which itself does not finish, so
+the focused configurations above stand in for it: each covers a slice of
+`wal_feed_small`'s behaviours exhaustively, at the cost of the combinations
+listed under "Bounds checked".
 
 ### Liveness
 
@@ -316,6 +329,18 @@ exists, the `stream_restarted` announcement goes out before the stream
 registers, and from then on the client is owed that transaction's event for
 ever, with every process at rest and nothing left to send it a reset. With
 the repairs it holds.
+
+### What was not checked
+
+- Two subscribers together with consumer restarts, Buffer crashes, failovers
+  or three transactions, in one run: the plan's `wal_feed_small` does not
+  finish, and no focused configuration combines them.
+- Liveness with two subscribers (both runs stopped at 30 minutes).
+- `npm run simulate` is the random simulator: cheap, but it does not
+  backtrack and rarely reaches the deep states, so a clean run of it means
+  little. Every result above is from TLC.
+- Whether the Elixir matches the model. The action-to-code map is kept by
+  hand; nothing replays model traces against the code yet.
 
 ## Mutation checks
 
