@@ -154,8 +154,8 @@ through `QueryExecutor.quote_ident/1`, and the types come from `pg_proc`.
 
 **`Bier.Mutation`** (`insert_sql`/`upsert_sql`/`body_source`/`set_clause`/
 `where_clause`) — payload *values* never appear in the SQL text at all. An
-INSERT, an upsert and a PUT bind the body once, as `$1`, the text the client
-sent (a CSV or form body: its rows encoded once as JSON), cast as
+INSERT, an upsert, a PUT and an UPDATE bind the body once, as `$1`, the text
+the client sent (a CSV or form body: its rows encoded once as JSON), cast as
 `($1::text)::json` — or `($1::text)::jsonb` under `missing=default` — and read
 by `json_to_record`/`json_to_recordset` (`jsonb_to_record(set)` under
 `missing=default`) with a column definition list `AS _("<col>" <type>, …)`
@@ -168,10 +168,8 @@ column DEFAULT used by `missing=default`, merged in through
 are the URL's key filters, rendered against `pgrst_body` by
 `where_clause/4`, which reuses `QueryExecutor.render_node/2`, so they and every
 other mutation filter follow the read-path rules above. An UPDATE's
-`set_clause/4` still extracts each column from a re-encoded `jsonb` body with
-`extract_expr/4`, as `(_e ->> '<col>')::<type>` (`->` without a cast for
-`json`/`jsonb` columns), the key through `pg_literal/1` and the cast through
-`type_cast/1`.
+`set_clause/4` only copies each column out of that source
+(`"<col>" = pgrst_body."<col>"`).
 
 ## Where `pg_literal/1` remains
 

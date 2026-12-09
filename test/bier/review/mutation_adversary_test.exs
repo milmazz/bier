@@ -611,6 +611,22 @@ defmodule Bier.Adversary.MutationTest do
       assert rows == [[100], [200], [3]]
     end
 
+    test "an empty array with columns= updates nothing", %{base: base, db: db} do
+      # `json_to_recordset` of `[]` has no row to update from (`mutatePlanToQuery`).
+      status!(write!(:patch, base, "/items?id=eq.1&columns=name", nil, raw: "[]"), 204)
+      assert count(db, "items", "id = 1 AND name = 'one'") == 1
+    end
+
+    test "an array body is read whole: a later element that does not cast is a 400",
+         %{base: base, db: db} do
+      # The update takes the first element (`LIMIT 1`), but `json_to_recordset`
+      # reads every element first, so the second one's `"x"` for an `int`
+      # column is refused and nothing is written.
+      resp = write!(:patch, base, "/items?id=eq.1", nil, raw: ~s([{"qty": 5}, {"qty": "x"}]))
+      assert json(status!(resp, 400))["code"] == "22P02"
+      assert count(db, "items", "id = 1 AND qty = 1") == 1
+    end
+
     @tag skip: "milmazz/bier#193"
     test "an identity column's default is its sequence", %{base: base} do
       # `SchemaCache.hs`, the `columns` CTE: `WHEN a.attidentity = 'd' THEN
@@ -888,6 +904,11 @@ defmodule Bier.Adversary.MutationTest do
       status!(write!(:post, base, "/items", nil, raw: ~s({"id": 60, "meta": null})), 201)
       assert count(db, "items", "id = 60 AND meta IS NULL") == 1
     end
+
+    test "a JSON null for a jsonb column is SQL NULL, on PATCH", %{base: base, db: db} do
+      status!(write!(:patch, base, "/items?id=eq.1", nil, raw: ~s({"meta": null})), 204)
+      assert count(db, "items", "id = 1 AND meta IS NULL") == 1
+    end
   end
 
   describe "a structured JSON value for a structured column" do
@@ -912,7 +933,6 @@ defmodule Bier.Adversary.MutationTest do
                [%{"id" => 1, "nums" => [1, 2, 3], "words" => ["a b", "c,d", nil]}]
     end
 
-    @tag skip: "milmazz/bier#192"
     test "a JSON array for an array column, on PATCH", %{base: base, db: db} do
       Postgrex.query!(db, "INSERT INTO #{@schema}.arrs (id) VALUES (1)", [])
 

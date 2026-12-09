@@ -13,14 +13,13 @@ defmodule Bier.Mutation do
     * `PUT`    — single-row upsert keyed by the request's PK filter
       (`INSERT ... ON CONFLICT (<pk>) DO UPDATE`).
 
-  Row values arrive as a JSON payload, bound once as the text the client sent
-  and read into typed columns by Postgres' `json_to_record(set)`
-  (`body_source/4`), so a string like `"{1,2,3}"` or a JSON array coerces to
-  `integer[]` exactly as PostgREST does; user data is never interpolated.
-  (`PATCH` still extracts each column from a re-encoded `jsonb` body,
-  `set_clause/4`.) The `?columns=` param selects which payload
-  keys become target columns (others are ignored); `Prefer: missing=default`
-  fills the column DEFAULT for keys a row omits.
+  Row values are read by Postgres from the request body itself, bound once as
+  the text the client sent and read into typed columns by
+  `json_to_record(set)` (`body_source/4`), for every write that has a body, so
+  a string like `"{1,2,3}"` or a JSON array coerces to `integer[]` exactly as
+  PostgREST does; user data is never interpolated. The `?columns=` param
+  selects which payload keys become target columns (others are ignored);
+  `Prefer: missing=default` fills the column DEFAULT for keys a row omits.
 
   The `Prefer: return=` token selects the response shape, and with it what the
   statement asks the database to return (`returning_sql/1`): nothing but a
@@ -137,14 +136,14 @@ defmodule Bier.Mutation do
          {:ok, body} <- parse_body(conn, plan),
          {:ok, columns} <- resolve_columns(body_columns(conn, plan), body.rows, relation) do
       pref = preferences(conn, relation, plan)
-      row = single_row(body.rows)
 
       # An empty object body (no columns) is a no-op: PostgREST returns 204 with
       # Content-Range */* and runs no UPDATE.
       if columns == [] do
         respond_empty_update(conn, pref)
       else
-        {set_sql, body_sql, params} = set_clause(columns, row, relation, pref.missing)
+        body = with_raw(body)
+        {set_sql, body_sql, params} = set_clause(columns, body, relation, pref.missing)
         {where_sql, params} = where_clause(plan.filters, relation, params)
         write = write(config, relation, plan, media, pref, :update, 200)
 
@@ -1086,9 +1085,6 @@ defmodule Bier.Mutation do
 
   defp uniform_keys?(_not_objects), do: false
 
-  defp single_row([row | _]), do: row
-  defp single_row(_), do: %{}
-
   # ---- column resolution ---------------------------------------------------
 
   # Determine the target columns for a write. With `?columns=` the listed
@@ -1252,50 +1248,6 @@ defmodule Bier.Mutation do
     {sql, params}
   end
 
-  # The value written to `col`, read out of the jsonb source `src`. json/jsonb
-  # columns keep their JSON structure (`->`); everything else is pulled as text
-  # (`->>`) and cast to the column type so Postgres parses arrays/numbers/etc.
-  #
-  # `missing=default` substitutes the column DEFAULT for a key the payload omits.
-  # `applyDefaults` is threaded into `fromJsonBodyF` for the Update plan exactly
-  # as it is for Insert (`QueryBuilder.hs#L123` vs #L153), so the preference is
-  # not insert-only: a PATCH whose `?columns=` names a column the JSON object
-  # leaves out writes that column's DEFAULT rather than NULL.
-  defp column_value_expr(col, relation, missing, src) do
-    value_expr = extract_expr(col, column_type(relation, col), relation, src)
-
-    case missing do
-      :default ->
-        default = column_default(relation, col) || "NULL"
-        "CASE WHEN #{src} ? #{pg_literal(col)} THEN #{value_expr} ELSE #{default} END"
-
-      _ ->
-        value_expr
-    end
-  end
-
-  # The expression pulling `col` out of the jsonb source `src` (the bound
-  # payload's element `_e` on UPDATE).
-  defp extract_expr(col, type, relation, src) do
-    case QueryExecutor.write_rep_fn(relation, col) do
-      # A DOMAIN with a `json AS <domain>` cast parses the raw JSON body value
-      # through its cast function (cases 1811-1813); a plain `::<domain>` cast
-      # would strip the domain to its base type and bypass the parser.
-      {schema, name} ->
-        "#{q(schema)}.#{q(name)}((#{src} -> #{pg_literal(col)})::json)"
-
-      nil ->
-        if json_type?(type) do
-          "(#{src} -> #{pg_literal(col)})"
-        else
-          "(#{src} ->> #{pg_literal(col)})::#{type_cast(type)}"
-        end
-    end
-  end
-
-  defp json_type?(type) when is_binary(type), do: type in ["json", "jsonb"]
-  defp json_type?(_), do: false
-
   defp on_conflict(_relation, _columns, _plan, nil), do: ""
 
   defp on_conflict(relation, _columns, plan, :ignore) do
@@ -1337,41 +1289,29 @@ defmodule Bier.Mutation do
     |> Enum.map_join(", ", fn c -> "#{q(c)} = EXCLUDED.#{q(c)}" end)
   end
 
-  # The `SET` list and the `FROM` item feeding it, for UPDATE. The payload is
-  # bound as one jsonb parameter and decoded in a FROM subquery — the same
-  # `fromJsonBodyF` source the insert path uses (`QueryBuilder.hs#L152-L153`
-  # threads it into the update exactly as #L123 does into the insert) — so
-  # `SET` only ever copies an already-parsed column out of `pgrst_body`.
+  # The `SET` list and the `FROM` item feeding it, for UPDATE.
   #
-  # The indirection is load-bearing, not cosmetic. Inlining the value
-  # expression into `SET` puts an IMMUTABLE parse function (a data
-  # representation's `json AS <domain>` cast) on constant arguments once the
-  # bound parameter is substituted, and the planner then FOLDS it — raising the
-  # parse error while planning, before the target rows are known. Reading the
-  # value from a set-returning `jsonb_array_elements` scan blocks that folding
-  # (an SRF is never constant-folded) and leaves the parse where PostgREST puts
-  # it: on the inner side of the join, evaluated only for rows that matched. A
-  # PATCH carrying an unparsable value that matches no row is therefore a 200,
-  # not a 400 (case 1835).
+  # The value written is a column of the `json_to_record` /
+  # `json_to_recordset` scan over the bound body (`body_source/4`), never a
+  # constant, so a column's IMMUTABLE parse function (a `json AS <domain>`
+  # cast) is not evaluated while the statement is planned. `json_to_record` is
+  # STABLE and returns a composite, and `pull_up_constant_function`
+  # (`prepjointree.c`) leaves such a function alone.
   #
-  # `LIMIT 1` keeps the cross join single-rowed: PostgREST plans an update from
-  # a single object (`includeLimitOne`).
-  defp set_clause(columns, row, relation, missing) do
-    payload = Bier.json_library().encode!(row)
+  # An object body is read without a `LIMIT`, as upstream reads it. An array
+  # body is read with `LIMIT 1`, which is Bier's: upstream passes
+  # `includeLimitOne = False` for an update (`QueryBuilder.hs`) and joins every
+  # element.
+  #
+  # Case 1835 depends on the parse not running when no row matches: a PATCH
+  # carrying an unparsable value that matches no row is a 200, not a 400.
+  defp set_clause(columns, %Body{} = body, relation, missing) do
+    set = Enum.map_join(columns, ", ", fn col -> "#{q(col)} = pgrst_body.#{q(col)}" end)
 
-    set =
-      Enum.map_join(columns, ", ", fn col -> "#{q(col)} = pgrst_body.#{q(col)}" end)
+    source =
+      body_source(body, columns, relation, defaults?: missing == :default, limit_one?: true)
 
-    body =
-      Enum.map_join(columns, ", ", fn col ->
-        "#{column_value_expr(col, relation, missing, "_e")} AS #{q(col)}"
-      end)
-
-    from =
-      " FROM (SELECT #{body} " <>
-        "FROM jsonb_array_elements(jsonb_build_array($1::text::jsonb)) AS _e LIMIT 1) pgrst_body"
-
-    {set, from, [payload]}
+    {set, " " <> source, [body.raw]}
   end
 
   # WHERE built from the request's column filters, appended after `params`.

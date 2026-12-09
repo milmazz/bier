@@ -85,19 +85,19 @@ sees:
   that is no array literal is a 400 `22P02`.
 - A `json` parameter receives the body's own text (key order, spacing, the
   spelling of a number) where it received a re-serialized one.
-- A `json` column written by `POST` or `PUT` stores the body's own text (key
-  order, spacing) where it stored a re-serialized one, except under
+- A `json` column written by `POST`, `PUT` or `PATCH` stores the body's own
+  text (key order, spacing) where it stored a re-serialized one, except under
   `Prefer: missing=default`, where the body is read as `jsonb`.
-- A key written twice in an object of a `POST` or `PUT` body is written with
-  its last value, as PostgreSQL reads it; it was the first. A `PUT` still
-  matches the URL's key against the first occurrence before the write, so
-  `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400 `PGRST115` (where
-  PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400 `PGRST115` too,
-  because the statement then writes no row.
-- **A JSON `null` written by `POST` or `PUT` to a `json` or `jsonb` column is
-  SQL NULL**, where it was stored as the JSON value `null`: `col=is.null` now
-  matches such a row, and a `NOT NULL` column refuses it (`23502`). Rows
-  written before the upgrade keep the JSON `null`.
+- A key written twice in an object of a `POST`, `PUT` or `PATCH` body is
+  written with its last value, as PostgreSQL reads it; it was the first. A
+  `PUT` still matches the URL's key against the first occurrence before the
+  write, so `PUT /items?id=eq.1` with `{"id": 2, "id": 1}` is a 400
+  `PGRST115` (where PostgREST writes row 1), and `{"id": 1, "id": 2}` is a 400
+  `PGRST115` too, because the statement then writes no row.
+- **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
+  column is SQL NULL**, where it was stored as the JSON value `null`:
+  `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
+  (`23502`). Rows written before the upgrade keep the JSON `null`.
 - **Under `Prefer: missing=default`, the default of every column named in
   `?columns=` is computed for every element of the body**, also for an element
   that carries the key (its value then replaces the default). A `nextval`
@@ -107,6 +107,11 @@ sees:
 - A `PUT` with an array body has every element read by PostgreSQL, also those
   the URL does not name, so a value that does not cast in one of them is a
   400 where it was ignored.
+- A `PATCH` whose body is `[]` with `?columns=` changes no row. It set those
+  columns to NULL in every row it matched.
+- A `PATCH` with an array body still updates from the first element, but
+  every element is read by PostgreSQL first, so a value that does not cast in
+  a later element is a 400 where it was ignored.
 - A scalar for a parameter of a polymorphic type (`anyelement`) is refused
   with 400 `42P16`, as in PostgREST: a column definition list takes no
   pseudo-type. It used to be passed as `text`.
@@ -225,8 +230,8 @@ sees:
   `[1,"two"]`), and handed a `jsonb[]` variadic or a domain over `jsonb` a bare
   string where a JSON string was sent (a 400 `22P02`). The body is now bound
   once and each argument read from it by `json_to_record`, as in PostgREST.
-- **`POST` and `PUT` write the JSON body as it was sent** (#192). The body was
-  decoded in Elixir and re-encoded, so a number lost digits
+- **`POST`, `PUT` and `PATCH` write the JSON body as it was sent** (#192).
+  The body was decoded in Elixir and re-encoded, so a number lost digits
   (`12345678901234567890.123456789` reached a `numeric` column as
   `12345678901234567000`), a number no float can hold (`1e400`) was a 400
   `PGRST102`, and a JSON array or object for an array or composite column was
