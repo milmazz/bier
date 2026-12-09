@@ -661,7 +661,6 @@ defmodule Bier.Adversary.MutationTest do
       assert count(db, "items", "id = 1 AND qty = 1") == 1
     end
 
-    @tag skip: "milmazz/bier#193"
     test "an identity column's default is its sequence", %{base: base} do
       # `SchemaCache.hs`, the `columns` CTE: `WHEN a.attidentity = 'd' THEN
       # format('nextval(%L)', seq.objid::regclass)` is the column's default, so
@@ -673,6 +672,41 @@ defmodule Bier.Adversary.MutationTest do
         )
 
       assert json(status!(resp, 201)) == [%{"id" => 1, "name" => "a", "kind" => "std"}]
+    end
+
+    test "a row that names the identity column keeps its value", %{base: base} do
+      resp =
+        write!(:post, base, "/autos?columns=id,name,kind", [%{id: 50, name: "b"}, %{name: "c"}],
+          prefer: "missing=default, return=representation"
+        )
+
+      # The defaults object is built for every element, so the row that names its
+      # id still takes a value from the sequence: the second row gets 2, not 1.
+      assert json(status!(resp, 201)) == [
+               %{"id" => 50, "name" => "b", "kind" => "std"},
+               %{"id" => 2, "name" => "c", "kind" => "std"}
+             ]
+    end
+
+    test "the request's role needs USAGE on the identity sequence", %{anon: anon, db: db} do
+      Postgrex.query!(db, "GRANT INSERT, SELECT ON #{@schema}.autos TO #{@role}", [])
+
+      post = fn ->
+        write!(:post, anon, "/autos?columns=id,name,kind", [%{id: 60, name: "d"}],
+          prefer: "missing=default, return=representation"
+        )
+      end
+
+      try do
+        # The row names its id; the sequence is read all the same.
+        assert json(status!(post.(), 401))["code"] == "42501"
+
+        Postgrex.query!(db, "GRANT USAGE ON SEQUENCE #{@schema}.autos_id_seq TO #{@role}", [])
+        assert json(status!(post.(), 201)) == [%{"id" => 60, "name" => "d", "kind" => "std"}]
+      after
+        Postgrex.query!(db, "REVOKE ALL ON #{@schema}.autos FROM #{@role}", [])
+        Postgrex.query!(db, "REVOKE ALL ON SEQUENCE #{@schema}.autos_id_seq FROM #{@role}", [])
+      end
     end
   end
 

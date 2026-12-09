@@ -173,7 +173,9 @@ whose names go through `quote_ident/1` and whose types go through
 and passed to that cast function). The only catalog text interpolated is the
 column DEFAULT used by `missing=default`, merged in through
 `jsonb_build_object('<col>', <default>, …)` with its key through
-`pg_literal/1` — taken from `pg_catalog`, not the request. A PUT's conditions
+`pg_literal/1` — taken from `pg_catalog`, not the request. For an identity
+column that text is `nextval('<sequence>')`, built in the catalog query by
+`format('%L')` over the sequence's `regclass`. A PUT's conditions
 are the URL's key filters, rendered against `pgrst_body` by
 `where_clause/4`, which reuses `QueryExecutor.render_node/2`, so they and every
 other mutation filter follow the read-path rules above. An UPDATE's
