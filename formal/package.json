@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "scripts": {
+    "typecheck": "quint typecheck wal_feed.qnt && quint typecheck wal_feed_test.qnt",
+    "test": "quint test wal_feed_test.qnt --main=wal_feed_test",
+    "smoke": "quint verify toy_liveness.qnt --temporal=fairReachesThree --backend=tlc"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

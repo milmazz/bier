@@ -42,3 +42,9 @@ bier-*.tar
 # published tree by choice — see the v0.2.0 cleanup that removed docs/superpowers)
 .claude/specs/
 .claude/plans/
+
+# Quint model of the WAL change feed (formal/): npm deps and checker output
+formal/node_modules/
+formal/_apalache-out/
+formal/traces/
+formal/states/
