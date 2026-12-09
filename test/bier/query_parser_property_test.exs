@@ -16,7 +16,10 @@ defmodule Bier.QueryParserPropertyTest do
   embeds nested three deep, `order` terms with their direction and nulls
   modifiers, and `limit`/`offset`. It leaves out the star in its three
   spellings, aggregates, spreads (`...rel`), hints (`rel!hint`),
-  `!inner`/`!left`, embedded filters, orders and ranges, and logic trees.
+  `!inner`/`!left`, embedded filters, orders and ranges, and logic trees. It
+  also leaves out every name that is not a plain identifier (quoted names,
+  and names with a space, a hyphen or a non-ASCII letter), related order
+  terms (`rel(col).desc`) and whitespace around a field.
 
   A failing property prints a seed; `mix test --seed N` reproduces it.
   """
@@ -128,10 +131,11 @@ defmodule Bier.QueryParserPropertyTest do
   @embed_keys ~w(order limit offset)
 
   # A key that reaches the logic-tree and embed code: a logic key, at the top
-  # level or scoped to a relation, or an embed-scoped `order`/`limit`/`offset`.
-  # Each gets a well-formed value half the time and noise (`(…)`-shaped for
-  # the logic keys) otherwise; with noise alone, under one request in fifty
-  # parsed and the code past the first error was hardly reached.
+  # level or scoped to a relation, an embed-scoped `order`/`limit`/`offset`,
+  # or an embed-scoped column filter (`rel.col=eq.…`). Each gets a well-formed
+  # value half the time and noise (`(…)`-shaped for the logic keys) otherwise;
+  # with noise alone, under one request in fifty parsed and the code past the
+  # first error was hardly reached.
   defp logic_or_embed_pair do
     logic = one_of([logic_value(), good_logic()])
 
@@ -146,7 +150,8 @@ defmodule Bier.QueryParserPropertyTest do
               one_of([
                 map(member_of(@logic_keys), &{&1, logic}),
                 map(member_of(@logic_keys), &{rel <> "." <> &1, logic}),
-                map(member_of(@embed_keys), &{rel <> "." <> &1, embed_value[&1]})
+                map(member_of(@embed_keys), &{rel <> "." <> &1, embed_value[&1]}),
+                map(filter_col(), &{rel <> "." <> &1, map(noise(), fn v -> "eq." <> v end)})
               ]),
             value <- value_gen do
       {key, value}
@@ -374,7 +379,7 @@ defmodule Bier.QueryParserPropertyTest do
   end
 
   defp field_node do
-    gen all alias_name <- one_of([constant(nil), ident()]),
+    gen all alias_name <- one_of([constant(nil), kw_ident()]),
             column <- kw_ident(),
             path <- json_path(),
             cast <- one_of([constant(nil), member_of(~w(text int bigint jsonb numeric))]) do
@@ -382,13 +387,14 @@ defmodule Bier.QueryParserPropertyTest do
     end
   end
 
-  # Embeds nest to `depth` levels at most.
+  # Embeds nest to `depth` levels at most. Aliases and targets draw on the
+  # keywords too: `count(a)` and `sum:max(x)` are embeds, not aggregates.
   defp select_node(0), do: field_node()
 
   defp select_node(depth) do
     embed =
-      gen all alias_name <- one_of([constant(nil), ident()]),
-              target <- ident(),
+      gen all alias_name <- one_of([constant(nil), kw_ident()]),
+              target <- kw_ident(),
               select <- list_of(select_node(depth - 1), min_length: 1, max_length: 3) do
         %{
           kind: :embed,
@@ -494,17 +500,43 @@ defmodule Bier.QueryParserPropertyTest do
     end) == :deep
   end
 
-  defp parens do
+  # The model walks graphemes and the parser bytes. They agree because `(` and
+  # `)` are single bytes that no multi-byte character contains; `é` and `😀`
+  # are here to hold the model to "every other byte is ignored".
+  defp paren_soup do
     [
       {6, constant("(")},
       {2, constant(")")},
       {2, constant("a")},
       {1, constant(",")},
-      {1, constant("\"")}
+      {1, constant("\"")},
+      {1, member_of(["é", "😀"])}
     ]
     |> frequency()
     |> list_of(max_length: 120)
     |> map(&Enum.join/1)
+  end
+
+  # Soup alone reaches the limit only once it is about a hundred characters
+  # long, which the first hundred runs never are, so half the values open with
+  # a tower that ends within two of the limit on either side.
+  defp parens do
+    tower =
+      gen all height <- integer(30..34), rest <- paren_soup() do
+        String.duplicate("(", height) <> rest
+      end
+
+    one_of([paren_soup(), tower])
+  end
+
+  # A plain filter key that looks like a logic key from the end: only a last
+  # segment that is exactly `and` or `or` makes a key nested, so `color`,
+  # `brand` and `t.vendor` are plain filters.
+  defp lookalike_col do
+    one_of([
+      member_of(~w(color brand floor vendor band t.color t.u.brand)),
+      map(tuple({ident(), member_of(~w(and or))}), fn {name, suffix} -> name <> suffix end)
+    ])
   end
 
   test "P6 the model's limit is the parser's" do
@@ -525,7 +557,9 @@ defmodule Bier.QueryParserPropertyTest do
   # A plain filter's value is never parsed recursively, so its parentheses are
   # not nesting, however many there are.
   property "P6 a plain filter is never refused for nesting" do
-    check all col <- filter_col(), value <- parens(), max_runs: 300 do
+    check all col <- one_of([filter_col(), lookalike_col()]),
+              value <- parens(),
+              max_runs: 300 do
       refute match?(
                {:error, {:nesting_too_deep, _}},
                P.parse_request(pair(col, "eq." <> value))
@@ -644,6 +678,20 @@ defmodule Bier.QueryParserPropertyTest do
   # `limit` and `offset` count, and every occurrence of a filter or a logic
   # tree applies.
 
+  # "Ignored" has one exception, which the property below stays clear of: the
+  # nesting check reads every value of a repeated key, so a second `select`
+  # that is too deep refuses the request it would otherwise not affect. The
+  # property cannot produce one: its second value is `noise/0`, at most 30
+  # elements with at most one `(` each, under the limit of 32.
+  test "P7 a second select is ignored unless it is nested too deep" do
+    too_deep = String.duplicate("(", P.max_nesting() + 1)
+
+    assert P.parse_request("select=a&select=((") == P.parse_request("select=a")
+
+    assert P.parse_request("select=a&select=" <> too_deep) ==
+             {:error, {:nesting_too_deep, "select"}}
+  end
+
   property "P7 a second select, columns or on_conflict is ignored" do
     check all pairs <- distinct_params(),
               key <- member_of(~w(select columns on_conflict)),
@@ -692,6 +740,36 @@ defmodule Bier.QueryParserPropertyTest do
         {:error, _} = error ->
           assert P.parse_request(qs(base ++ [{key, second}])) == error
       end
+    end
+  end
+
+  # The same for a filter or a logic tree scoped to an embed, which land under
+  # the embed's path in `:embed_filters`. A repeated one used to keep only its
+  # last value (see the comment above `reduce_embed_filters/1`).
+  property "P7 a repeated embed-scoped filter or logic tree adds its node" do
+    opval = map(filter_opval(), &elem(&1, 0))
+
+    check all path <- list_of(ident(), min_length: 1, max_length: 2),
+              {name, values} <-
+                one_of([
+                  tuple({filter_col(), list_of(opval, min_length: 2, max_length: 3)}),
+                  tuple(
+                    {member_of(~w(and or)), list_of(good_logic(), min_length: 2, max_length: 3)}
+                  )
+                ]),
+              max_runs: 300 do
+      key = Enum.join(path ++ [name], ".")
+
+      alone =
+        for value <- values do
+          assert {:ok, %{filters: [node]}} = P.parse_request(pair(name, value))
+          node
+        end
+
+      assert {:ok, plan} = P.parse_request(qs(Enum.map(values, &{key, &1})))
+      assert plan.filters == []
+      assert Map.keys(plan.embed_filters) == [path]
+      assert Enum.sort(plan.embed_filters[path]) == Enum.sort(alone)
     end
   end
 
