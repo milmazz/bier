@@ -108,6 +108,14 @@ sees:
 - **A `response.status` written with a plus sign (`'+202'`) is a 500
   `PGRST112`**, as in PostgREST, whether a routine sets it or a trigger does
   on a write. It used to be taken as that status; write the digits alone.
+- **`Prefer: count=exact` on a call returning `SETOF <table>` names the real
+  total when the page is empty.** `limit=0` used to answer 200 with a total of
+  0 (`Content-Range: */0`), and an offset at or past the last row a 416 saying
+  "there are only 0 rows", also with `*/0`; both now carry the real total. An
+  offset equal to the total is still a 416: only its total changes. A counted
+  `limit=0` call now runs the routine, once, where it used to return without
+  running it, so a `VOLATILE` routine called that way by `POST` now does its
+  writes.
 - **A JSON `null` written by `POST`, `PUT` or `PATCH` to a `json` or `jsonb`
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
@@ -195,6 +203,11 @@ sees:
   `response.status` is read as its leading digits, for a call and for a write,
   so `'202 Accepted'` is 202 (it was a 500 `PGRST112`), and a signed value is
   refused (`'+202'` was 202).
+  `Prefer: count=exact` on a call returning `SETOF <table>` counts what the
+  routine returned, after the request's filters and `!inner` embeds, also when
+  the page is empty (`limit=0`, an offset past the last row); it counted the
+  page, 0. The routine still runs once: the count is taken in the same
+  statement, not by a second one that would call it again.
 - **A JWK Set in `jwt_secret` verifies with any of its keys** (#182). Only the
   first was used, so a token signed by the second key — the normal state
   during a key rotation — was a 401. A symmetric JWK (`"kty": "oct"`) is an

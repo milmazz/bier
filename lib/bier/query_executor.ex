@@ -14,6 +14,12 @@ defmodule Bier.QueryExecutor do
   The window count (`count(*) OVER()`) is emitted only for `Prefer: count=exact|estimated`,
   avoiding a WindowAgg materialization when not needed (`:none` and `:planned` modes).
 
+  A counted call (`/rpc/<fn>` with any `Prefer: count=`) is the exception: its
+  projection is the CTE `_bier_cols`, the page and `(SELECT count(*) FROM
+  _bier_cols)` both read it, and the routine runs once. The count of an empty
+  page cannot come from a second statement there, as it does for a relation
+  read, because that statement would call the routine again.
+
   User-supplied values are always passed as bound parameters (`$1`, `$2`, …);
   identifiers (columns) are validated by the parser and quoted here.
   """
@@ -59,7 +65,14 @@ defmodule Bier.QueryExecutor do
               # `count(*) OVER()`. Only `Prefer: count=exact|estimated` consume
               # it; emitting it unconditionally forces the whole filtered set
               # through a WindowAgg before LIMIT, defeating top-N plans.
-              full_count?: true
+              full_count?: true,
+              # Where that count is taken, when `full_count?` is on. `:window`
+              # is the window above, and a relation read recovers the total of
+              # an empty page with a second `count(*)` statement. A call cannot:
+              # that statement would run the routine again. `:cte` calls it
+              # once, in the CTE `_bier_cols`, and counts over it
+              # (`paged_statement/4`).
+              count_source: :window
   end
 
   @doc """
@@ -495,9 +508,14 @@ defmodule Bier.QueryExecutor do
             Bier.RequestLog.record(sql)
 
             statement_in_context(conn, {sql, params}, auth, context, fn db, result ->
-              # planned/estimated counts are not needed by the RPC pagination
-              # cases; exact reuses the window count, which (with a non-empty
-              # window) is the full count. Empty RPC windows are not exercised.
+              # A counted call's total is the statement's own second column:
+              # `count(*)` over the CTE that called the routine, taken before
+              # the range, so an empty page (`limit=0`, an offset past the
+              # last row) still carries it. There is no second statement, as
+              # there is for a relation read: it would run the routine again.
+              # The CTE is read for the count, so a counted `limit=0` call
+              # runs the routine, as upstream's does. planned/estimated take
+              # the same exact count.
               outcome = function_result(result, count_mode)
 
               # The routine's `response.headers` / `response.status` are
@@ -536,8 +554,9 @@ defmodule Bier.QueryExecutor do
   defp count_for(_mode, exact), do: exact
 
   @doc false
-  # RPC reads consume the window count for every non-:none mode (`count_for/2`
+  # RPC reads consume the count for every non-:none mode (`count_for/2`
   # returns it for :exact/:planned/:estimated alike), so gate on :none only.
+  # It is taken over the CTE that calls the routine (`count_source: :cte`).
   def build_function(fn_def, ret_relation, args, plan, relations, format, count_mode \\ :none) do
     # Bind the function arguments first so their params lead the parameter list;
     # the function call becomes the FROM source for the read builder.
@@ -568,7 +587,8 @@ defmodule Bier.QueryExecutor do
       params: arg_state.params,
       count: arg_state.count,
       format: format,
-      full_count?: count_mode != :none
+      full_count?: count_mode != :none,
+      count_source: :cte
     }
 
     with :ok <- validate_embed_filters(plan) do
@@ -858,16 +878,41 @@ defmodule Bier.QueryExecutor do
     cols =
       "SELECT #{select_sql} FROM #{aliased_from(relation, state)}" <> where_sql <> order_sql
 
-    paged =
-      "SELECT #{row_json(state.format)} AS _bier_row#{window_count_col(state)} " <>
-        "FROM (#{cols}) _bier_cols" <> limit_sql
-
-    sql =
-      "SELECT #{aggregate_body(state.format)} AS body, " <>
-        "#{full_count_col(state)} " <>
-        "FROM (#{paged}) _postgrest_t"
+    sql = paged_statement(cols, row_json(state.format), limit_sql, state)
 
     {:ok, sql, Enum.reverse(state.params)}
+  end
+
+  # The statement around a projection (`inner_sql`, filtered and ordered): its
+  # rows, `row_expr` each, are paged by `limit_sql` and aggregated into the
+  # body, with the count beside it.
+  #
+  # A counted call takes its count over what the routine returned, as
+  # `mainCall` does over `pgrst_source` (`Query/Statements.hs`): the projection
+  # is the CTE `_bier_cols`, which PostgreSQL evaluates once however often it
+  # is referenced, so the routine runs once; the page reads the CTE in the
+  # order its ORDER BY produced, and the count reads all of it, range not
+  # applied. A relation read, and a call with no count, keep the window
+  # (`count(*) OVER()` when counted).
+  defp paged_statement(inner_sql, row_expr, limit_sql, %State{
+         full_count?: true,
+         count_source: :cte,
+         format: format
+       }) do
+    "WITH _bier_cols AS (#{inner_sql}) " <>
+      "SELECT #{aggregate_body(format)} AS body, " <>
+      "(SELECT count(*) FROM _bier_cols) AS full_count " <>
+      "FROM (SELECT #{row_expr} AS _bier_row FROM _bier_cols#{limit_sql}) _postgrest_t"
+  end
+
+  defp paged_statement(inner_sql, row_expr, limit_sql, %State{} = state) do
+    paged =
+      "SELECT #{row_expr} AS _bier_row#{window_count_col(state)} " <>
+        "FROM (#{inner_sql}) _bier_cols" <> limit_sql
+
+    "SELECT #{aggregate_body(state.format)} AS body, " <>
+      "#{full_count_col(state)} " <>
+      "FROM (#{paged}) _postgrest_t"
   end
 
   # GeoJSON (Accept: application/geo+json) renders each row with PostGIS's
@@ -1008,14 +1053,7 @@ defmodule Bier.QueryExecutor do
       "SELECT #{select_list} FROM #{aliased_from}#{Enum.join(laterals, "")}" <>
         where_sql <> group_sql <> having <> order_sql
 
-    paged =
-      "SELECT #{row_expr} AS _bier_row#{window_count_col(state)} " <>
-        "FROM (#{inner}) _bier_cols" <> limit_sql
-
-    sql =
-      "SELECT #{aggregate_body(state.format)} AS body, " <>
-        "#{full_count_col(state)} " <>
-        "FROM (#{paged}) _postgrest_t"
+    sql = paged_statement(inner, row_expr, limit_sql, state)
 
     {:ok, sql, Enum.reverse(state.params)}
   end

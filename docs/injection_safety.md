@@ -136,7 +136,9 @@ renders its arguments in `call_arg/2` like every other call, and hands them to
 `bind_filter_value/3` picks the type from the introspected column (or the
 JSON-path arrow: `->>` is `:text`, `->` is `jsonb`), and `in` lists bind
 each element individually. Domain columns with a `text` data representation
-bind `$n` and parse it through the domain's cast function.
+bind `$n` and parse it through the domain's cast function. A counted call
+(`/rpc/<fn>` with `Prefer: count=`) wraps its projection in the CTE
+`_bier_cols`, a fixed name, with the same bound parameters in the same order.
 
 **`Rpc`, `call_arg/2`** — every argument value is a bound parameter. A JSON
 body is bound once, as `$1`, the text the client sent, and each argument taken

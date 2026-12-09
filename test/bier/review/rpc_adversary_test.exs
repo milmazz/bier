@@ -199,7 +199,15 @@ defmodule Bier.Adversary.RpcTest do
           "CREATE FUNCTION #{@schema}.label(i #{@schema}.items) RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'item ' || (i).name $$",
           "CREATE FUNCTION #{@schema}.label(prefix text, n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT prefix || n $$",
           "CREATE FUNCTION #{@schema}.score(r #{@schema}.items) RETURNS int LANGUAGE sql STABLE AS $$ SELECT (r).id * 10 $$",
-          "CREATE FUNCTION #{@schema}.score(r int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT r $$"
+          "CREATE FUNCTION #{@schema}.score(r int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT r $$",
+          """
+          CREATE FUNCTION #{@schema}.note_items(what text) RETURNS SETOF #{@schema}.items
+          LANGUAGE plpgsql VOLATILE AS $$
+          BEGIN
+            INSERT INTO #{@schema}.journal (note) VALUES (what);
+            RETURN QUERY SELECT * FROM #{@schema}.items ORDER BY id;
+          END $$
+          """
         ] do
       Postgrex.query!(db, sql, [])
     end
@@ -620,6 +628,18 @@ defmodule Bier.Adversary.RpcTest do
       resp = call!(base, "note_then_fail", %{what: "x"})
       assert resp.status == 409, "got #{resp.status}: #{resp.body}"
       assert notes(db) == []
+    end
+
+    test "an exact count runs the routine once", %{base: base, db: db} do
+      resp =
+        request!(:post, base <> "/rpc/note_items?limit=0",
+          json: %{what: "once"},
+          headers: [{"prefer", "count=exact"}]
+        )
+
+      assert resp.status == 200, "got #{resp.status}: #{resp.body}"
+      assert resp.headers["content-range"] == ["*/3"]
+      assert notes(db) == ["once"]
     end
   end
 

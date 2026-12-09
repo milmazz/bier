@@ -88,7 +88,9 @@ defmodule Bier.QueryExecutorCountTest do
     assert {:ok, exact_sql, _} =
              Bier.QueryExecutor.build_function(fn_def, projects, [], plan, rels, :json, :exact)
 
-    assert exact_sql =~ "count(*) OVER() AS _bier_full_count"
+    refute exact_sql =~ "OVER()"
+    assert exact_sql =~ "WITH _bier_cols AS ("
+    assert exact_sql =~ "(SELECT count(*) FROM _bier_cols) AS full_count"
   end
 
   test "mutation representation never carries a window count", %{projects: projects, rels: rels} do
