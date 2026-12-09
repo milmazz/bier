@@ -884,7 +884,6 @@ defmodule Bier.Adversary.MutationTest do
       assert json(status!(resp, 201)) == [%{"t" => "a", "n" => "1"}]
     end
 
-    @tag skip: "milmazz/bier#193"
     test "can embed through a readable foreign key", %{anon: anon} do
       # `inferColsEmbedNeeds`: the selected fields, the embed's foreign key
       # columns and the primary key — `RETURNING id, item_id`, never `secret`.
@@ -894,6 +893,30 @@ defmodule Bier.Adversary.MutationTest do
         )
 
       assert json(status!(resp, 201)) == [%{"id" => 1, "items" => %{"name" => "one"}}]
+    end
+
+    test "can spread it, and embed on PATCH", %{anon: anon} do
+      resp =
+        write!(:post, anon, "/notes?select=title,...items(name)", %{title: "a", item_id: 2},
+          prefer: @rep
+        )
+
+      assert json(status!(resp, 201)) == [%{"title" => "a", "name" => "two"}]
+
+      resp =
+        write!(:patch, anon, "/notes?id=eq.1&select=title,items(name)", %{title: "b"},
+          prefer: @rep
+        )
+
+      assert json(status!(resp, 200)) == [%{"title" => "b", "items" => %{"name" => "two"}}]
+    end
+
+    test "an embed that does not exist is refused before anything is written",
+         %{anon: anon, db: db} do
+      resp = write!(:post, anon, "/notes?select=id,nope(x)", %{title: "a"}, prefer: @rep)
+
+      assert json(status!(resp, 400))["code"] == "PGRST200"
+      assert count(db, "notes") == 0
     end
 
     test "headers-only returns the selected columns and the key, on PATCH and DELETE too",

@@ -122,6 +122,31 @@ defmodule Bier.Embed do
     {:not_embedded, reason} -> {:error, reason}
   end
 
+  @doc """
+  The columns of `source` that the embed `embed` (a `%{kind: :embed}` select
+  node) joins on, as `{:ok, columns}`: for a many-to-one, one-to-many or
+  one-to-one relationship the source side of its foreign key, for a
+  many-to-many one the columns the junction references in `source`
+  (`junColsSource`). Upstream's `inferColsEmbedNeeds` (`Plan.hs`) adds them to
+  a write's `RETURNING`, so the representation can join the written rows.
+
+  `:all` for a computed relationship — a function of the whole row — and for
+  an embed that resolves to no relationship or to several. It never throws:
+  the representation's read reports that error (PGRST200 / PGRST201) before
+  any statement is sent.
+  """
+  @spec source_join_columns(map(), Relation.t(), map()) :: {:ok, [String.t()]} | :all
+  def source_join_columns(embed, %Relation{} = source, relations) do
+    case resolve_relationship(embed, source, relations) do
+      %{join_cond: {:direct, pairs}} -> {:ok, Enum.map(pairs, fn {_other, col} -> col end)}
+      %{join_cond: {:via, jpairs, _tpairs}} -> {:ok, Enum.map(jpairs, fn {_jun, col} -> col end)}
+      %{join_cond: :computed} -> :all
+    end
+  catch
+    {:embed_error, _reason} -> :all
+    {:embed_error_raw, _reason} -> :all
+  end
+
   defp collision_rule(:embed_filters), do: :concat
   defp collision_rule(_key), do: :canonical_wins
 

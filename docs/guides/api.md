@@ -565,8 +565,11 @@ table behind a contact form — can post to it. The same holds for `PATCH`,
 `PUT` and `DELETE`, apart from the columns their filters name.
 `Prefer: return=representation` returns the same status with the inserted
 row(s) as the body, and needs `SELECT` on what it returns: the columns
-`?select=` names (and the key) when those are plain columns, every column
-otherwise. The body is every row that was written: `limit`, `offset` and
+`?select=` names and the key, and for each embedded resource the columns of
+the written table that its relationship joins on. It needs every column when
+`?select=` is absent or holds `*`, a computed field or an aggregate, when an
+embed goes through a computed relationship, and when the rows are ordered by
+a computed field or by a column of an embedded resource. The body is every row that was written: `limit`, `offset` and
 `db_max_rows` do not apply to a write or to what it returns.
 
 ```bash
