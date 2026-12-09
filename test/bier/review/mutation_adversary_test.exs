@@ -611,6 +611,23 @@ defmodule Bier.Adversary.MutationTest do
       assert rows == [[100], [200], [3]]
     end
 
+    test "without columns= the body's keys are the columns", %{base: base, db: db} do
+      # The default is computed for `n` though the body carries it, so the
+      # sequence advanced and the next plain insert gets its second value.
+      status!(
+        write!(:post, base, "/tickets", nil,
+          raw: ~s({"id": 1, "n": 100}),
+          prefer: "missing=default"
+        ),
+        201
+      )
+
+      status!(write!(:post, base, "/tickets", nil, raw: ~s({"id": 2})), 201)
+
+      %{rows: rows} = Postgrex.query!(db, "SELECT n FROM #{@schema}.tickets ORDER BY id", [])
+      assert rows == [[100], [2]]
+    end
+
     test "an empty array with columns= updates nothing", %{base: base, db: db} do
       # `json_to_recordset` of `[]` has no row to update from (`mutatePlanToQuery`).
       status!(write!(:patch, base, "/items?id=eq.1&columns=name", nil, raw: "[]"), 204)

@@ -102,9 +102,10 @@ sees:
   column is SQL NULL**, where it was stored as the JSON value `null`:
   `col=is.null` now matches such a row, and a `NOT NULL` column refuses it
   (`23502`). Rows written before the upgrade keep the JSON `null`.
-- **Under `Prefer: missing=default`, the default of every column named in
-  `?columns=` is computed for every element of the body**, also for an element
-  that carries the key (its value then replaces the default). A `nextval`
+- **Under `Prefer: missing=default`, the default of every column the write
+  names (`?columns=`, or else the body's keys) is computed for every element
+  of the body**, also for an element that carries the key (its value then
+  replaces the default). A `nextval`
   default advances its sequence once per element, so a bulk insert that
   supplies its own keys leaves a gap.
 - A `PUT` whose statement does not write exactly one row is a 400 `PGRST115`.
