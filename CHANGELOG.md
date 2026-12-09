@@ -105,9 +105,9 @@ sees:
   `/rpc` and in the OpenAPI document**, and a call naming an argument that
   such a function shares with a same-named routine (`score(r items)` beside
   `score(r int)`, called with `{"r": 5}`) is a 300 `PGRST203`, where it used
-  to call the routine. A routine none of whose arguments is named, other
-  than one taking the whole body (`f(int, int)`), is gone from `/rpc` and from
-  the document. It could be called only when every argument had a default, with
+  to call the routine. A routine none of whose arguments is named
+  (`f(int, int)`), other than one taking the whole body, is gone from `/rpc`
+  and from the document. It could be called only when every argument had a default, with
   no arguments; name an argument to keep it.
 - **A `response.status` written with a plus sign (`'+202'`) is a 500
   `PGRST112`**, as in PostgREST, whether a routine sets it or a trigger does
